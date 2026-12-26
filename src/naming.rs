@@ -21,6 +21,9 @@ static ISSUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*#\s*\d.*$").unw
 static NUMBER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\s+((vol\.?|volume|v)\s*\d+|\d{1,3}|0\d+|1[01]\d\d|of \d+)$").unwrap());
 
+/// The same without a bare number, which belongs to the name if a "#16" followed it: "Area 51 #1"
+static VOLUME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+((vol\.?|volume|v)\s*\d+|of \d+)$").unwrap());
+
 /// A release holding a week's comics, which belong to no one series
 static WEEKLY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bweekly\s+pack\b|\bweek\+?\s*[(\[]?\s*(\d{1,4}[./-]\d|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))")
@@ -102,10 +105,11 @@ pub fn clean_name(name: &str) -> String {
 /// The series a comic belongs to, from its title: "Saga #3 (2012)" is "Saga"
 pub fn series_name(title: &str) -> Option<String> {
     let plain = GROUP.replace_all(title, "");
+    let number: &Regex = if ISSUE.is_match(&plain) { &VOLUME } else { &NUMBER };
     let mut series = ISSUE.replace(&plain, "").into_owned();
     loop {
         let trimmed = series.trim().trim_end_matches(['-', '–', '_', ':', ',']).trim_end();
-        let shorter = NUMBER.replace(trimmed, "").into_owned();
+        let shorter = number.replace(trimmed, "").into_owned();
         if shorter == series {
             break;
         }
@@ -186,6 +190,9 @@ mod tests {
             ("Spider-Man 2099 #4", "Spider-Man 2099"),
             ("Batman – Faces (TPB) (1995)", "Batman – Faces"),
             ("100 Bullets", "100 Bullets"),
+            ("Area 51 #1 (2020)", "Area 51"),
+            ("Section 8 #3 (2015)", "Section 8"),
+            ("Section 8 Vol. 2 #3 (2015)", "Section 8"),
         ] {
             assert_eq!(series_name(title).as_deref(), Some(series), "{title}");
         }
