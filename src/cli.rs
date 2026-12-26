@@ -626,6 +626,11 @@ impl Sync<'_> {
                 let title = column(&task.title);
                 let files = task.saved.as_ref().map(|s| s.paths.clone()).unwrap_or_default();
                 note(&format!("{} {title}", if self.dry_run { "Checking" } else { "Syncing" }));
+                // Deleted or moved by the user, which no later run would change
+                if !files.iter().any(|f| f.exists()) {
+                    note(&format!("Skipping {title}: its files are no longer here"));
+                    continue;
+                }
                 task.sync = match rsync::push(&config, task.options.config.output_path(), &files).await {
                     Ok(()) => SyncState::Synced,
                     Err(why) => {
@@ -901,7 +906,7 @@ mod tests {
         let to = Targets { rsync: false, komga: Some((url, "key".into())) };
         assert!(sync(&config, &to, false).run(&mut History::default(), &mut Vec::new()).await.is_err());
 
-        // Only the first is finished, shown and not synced. Its file is gone, so rsync is not run.
+        // Only the first is finished, shown and not synced. Its file is gone, which is no failure.
         let dir = temp_dir();
         let (mut history, _) = History::load(dir.join("history.json"));
         for (id, state, sync, cleared_from_ui) in [
@@ -918,11 +923,10 @@ mod tests {
         let states = |history: &History| history.entries.iter().map(|e| e.sync.clone()).collect::<Vec<_>>();
         let before = states(&history);
         let mut out = Vec::new();
-        assert!(sync(&config, &to, true).run(&mut history, &mut out).await.is_err());
+        sync(&config, &to, true).run(&mut history, &mut out).await.unwrap();
         assert_eq!(states(&history), before);
-        assert!(sync(&config, &to, false).run(&mut history, &mut out).await.is_err());
-        let gone = SyncState::Failed("The local files are gone".into());
-        assert_eq!(states(&history), [gone, SyncState::Synced, SyncState::None, SyncState::None]);
+        sync(&config, &to, false).run(&mut history, &mut out).await.unwrap();
+        assert_eq!(states(&history), before);
         assert!(out.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
