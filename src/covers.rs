@@ -42,6 +42,13 @@ impl Covers {
         std::thread::spawn(move || old.evict(max));
     }
 
+    /// Change the size cap of the cache on disk, if there is one
+    pub fn limit_disk(&mut self, max: u64) {
+        if let Some((disk, _)) = self.disk.take() {
+            self.use_disk(disk, max);
+        }
+    }
+
     /// The cover at `url`, from disk or else the network, scaled down to at most
     /// 600x900. Dropping the future stops the fetch.
     pub async fn load(&self, url: &str) -> Result<DynamicImage> {
@@ -165,6 +172,26 @@ mod tests {
         disk.write(&url, b"junk");
         assert!(covers.load(&url).await.is_ok());
         assert_eq!(std::fs::read(disk.path(&url)).unwrap(), png(40, 60));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_size_cap_can_change() {
+        let dir = crate::download::tests::temp_dir();
+        let disk = DiskCache { dir: dir.clone(), extension: "img" };
+        let mut covers = covers();
+        // Without a cache there is nothing to limit
+        covers.limit_disk(5);
+        assert!(covers.disk.is_none());
+        covers.disk = Some((disk.clone(), 100));
+        disk.write("a", &[0; 10]);
+        covers.limit_disk(5);
+        assert_eq!(covers.disk.as_ref().unwrap().1, 5);
+        let cut = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            !disk.path("a").exists()
+        });
+        assert!(cut, "what is over the new cap goes at once");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -105,6 +105,15 @@ pub fn error_bar(_: &Theme) -> container::Style {
     container::Style::default().background(color!(0x3a1f24)).color(color!(0xffc9cd))
 }
 
+pub fn success_bar(_: &Theme) -> container::Style {
+    container::Style::default().background(color!(0x1b3328)).color(color!(0xb9ecd0))
+}
+
+/// A small mark next to a label
+pub fn dot(_: &Theme) -> container::Style {
+    container::Style::default().background(ACCENT).border(border::rounded(4))
+}
+
 /// An overlay that hides all behind it
 pub fn page(_: &Theme) -> container::Style {
     container::Style::default().background(BACKGROUND)

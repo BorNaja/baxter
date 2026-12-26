@@ -206,7 +206,7 @@ fn about(details: &ComicDetails) -> Element<'_, Action> {
 fn comicvine<'a>(app: &App, state: &'a VineState) -> Element<'a, Action> {
     let mut section = column![heading("ComicVine")].spacing(6);
     if app.vine.is_none() {
-        return section.push(muted("Off. It needs comicvine_enabled and an API key in config.toml.")).into();
+        return section.push(muted("Off. Turn it on in the settings, with an API key.")).into();
     }
     if state.loading {
         section = section.push(muted("Looking for a match..."));

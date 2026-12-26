@@ -109,7 +109,7 @@ impl App {
         self.record(&[]);
     }
 
-    fn can_rsync(&self) -> bool {
+    pub(super) fn can_rsync(&self) -> bool {
         !self.config.rsync_destination.trim().is_empty()
     }
 

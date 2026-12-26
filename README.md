@@ -2,7 +2,7 @@
 
 Search for and download comics from [getcomics.org](https://getcomics.org/). Baxter is the engine and command line of [RustComic](https://github.com/BorNaja/RustComic) without its terminal UI, with a desktop GUI on top.
 
-**Status:** early. The `search`, `get` and `sync` commands work. The GUI browses, downloads, syncs and shows the pages of finished `.cbz` downloads; it has no settings form yet.
+**Status:** early. The `search`, `get` and `sync` commands work. The GUI browses, downloads, syncs and shows the pages of finished `.cbz` downloads, and has a form for the settings.
 
 ## Build
 
@@ -34,7 +34,9 @@ baxter sync
 
 ## Settings
 
-Settings are read from `~/.config/baxter/config.toml`; every key is optional. A `config.toml` from RustComic works as it is: keys that only its terminal UI used are ignored.
+The GUI has a Settings tab. Saving there applies at once, except to downloads that are already queued or running.
+
+Settings are kept in `~/.config/baxter/config.toml`; every key is optional. A `config.toml` from RustComic works as it is: keys that only its terminal UI used are ignored, and kept when the GUI saves. Comments are not kept.
 
 ```toml
 output_dir = "~/Comics"

@@ -177,6 +177,11 @@ impl AppConfig {
         (!url.is_empty() && !key.is_empty()).then(|| (url.into(), key.into()))
     }
 
+    /// The size cap of the cover cache in bytes
+    pub fn cover_cache_bytes(&self) -> u64 {
+        self.max_cover_cache_mb.saturating_mul(1024 * 1024)
+    }
+
     pub fn output_path(&self) -> PathBuf {
         if self.output_dir.trim().is_empty() { absolute(&Self::default().output_dir) } else { absolute(&self.output_dir) }
     }
@@ -255,9 +260,35 @@ pub fn load(path: &Path) -> Result<Option<AppConfig>> {
     Ok(Some(toml::from_str(&text)?))
 }
 
-/// Replace the file as a whole, so that it is never left half written
-pub fn save(path: &Path, config: &AppConfig) -> Result<()> {
-    Ok(write_atomic(path, toml::to_string_pretty(config)?.as_bytes())?)
+/// Replace the file as a whole, so that it is never left half written. Keys that are not
+/// ours, such as those of rustcomic, stay; comments do not. A file that [`load`] cannot use
+/// is kept under another name, which is returned.
+pub fn save(path: &Path, config: &AppConfig) -> Result<Option<PathBuf>> {
+    let mut text = toml::to_string_pretty(config)?;
+    let old = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).context("Cannot read the old file"),
+    };
+    let mut kept = None;
+    match std::str::from_utf8(&old).ok().filter(|old| toml::from_str::<AppConfig>(old).is_ok()) {
+        Some(old) => {
+            let mut others: toml::Table = toml::from_str(old)?;
+            // As JSON, since TOML leaves out the options that are not set
+            let ours = serde_json::to_value(config)?;
+            others.retain(|key, _| ours.get(key).is_none());
+            // All of ours are plain values, so that no table is open here
+            text += &toml::to_string_pretty(&others)?;
+        }
+        None => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let backup = path.with_extension(format!("corrupt-{now}.toml"));
+            write_atomic(&backup, &old).context("Cannot keep the broken file")?;
+            kept = Some(backup);
+        }
+    }
+    write_atomic(path, text.as_bytes())?;
+    Ok(kept)
 }
 
 /// Write to a file beside `path`, then rename it over `path`
@@ -353,7 +384,8 @@ pub mod tests {
     use super::*;
     use crate::download::tests::temp_dir;
 
-    fn changed() -> AppConfig {
+    /// Every setting differs from its default, but for the highest issue
+    pub fn changed() -> AppConfig {
         AppConfig {
             output_dir: "~/Comics é".into(),
             staging_dir: "/tmp/stage".into(),
@@ -409,6 +441,31 @@ pub mod tests {
             fs::write(&path, broken).unwrap();
             assert!(load(&path).is_err(), "{broken}");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_keeps_foreign_keys_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        fs::write(&path, "theme = \"nord\"\nkomga_url = \"http://old\"\nmax = 9\n[extra]\na = 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        // Set in the file, but no longer in the settings
+        let config = AppConfig { komga_url: None, max: None, ..changed() };
+        assert_eq!(save(&path, &config).unwrap(), None);
+        assert_eq!((load(&path).unwrap(), mode(&path)), (Some(config), 0o600));
+        let table: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((table["theme"].as_str(), table["extra"]["a"].as_integer()), (Some("nord"), Some(1)));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+
+        // What cannot be read may still hold a key that the user wants back
+        let broken = "komga_api_key = \"k\"\nauto_unzip = 3\n";
+        fs::write(&path, broken).unwrap();
+        let kept = save(&path, &AppConfig::default()).unwrap().unwrap();
+        assert_eq!((fs::read_to_string(&kept).unwrap().as_str(), mode(&kept)), (broken, 0o600));
+        assert_eq!(load(&path).unwrap(), Some(AppConfig::default()));
         fs::remove_dir_all(dir).unwrap();
     }
 

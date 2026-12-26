@@ -3,11 +3,12 @@
 
 use super::downloads::events;
 use super::peek::{Book, Page, Turn, Viewer};
+use super::settings::{Edit, Field};
 use super::state::{Action, App, Message, Setup, View};
 use crate::archive::tests::zip_of;
 use crate::cbz::tests::page;
 use crate::comicvine::ComicVine;
-use crate::config::{AppConfig, NotifyMode, ViewMode};
+use crate::config::{self, AppConfig, NotifyMode, ViewMode};
 use crate::covers::Covers;
 use crate::download::tests::{gated_server, into_dir, temp_dir, wait_for_parts};
 use crate::download::{DownloadEvent, DownloadStatus, Outcome, Saved, http_client};
@@ -27,7 +28,8 @@ fn app(dir: &Path, config: AppConfig) -> App {
     let config = AppConfig { output_dir: into_dir(dir).config.output_dir, use_local_staging: false, ..config };
     let client = http_client().unwrap();
     let (vine, covers) = (ComicVine::new(client.clone()), Covers::new(client.clone()));
-    App::new(Setup { config, client, vine, covers, history: Some(dir.join("history.json")), warning: None }).0
+    let config_path = Some(dir.join("config.toml"));
+    App::new(Setup { config, config_path, client, vine, covers, history: Some(dir.join("history.json")), warning: None }).0
 }
 
 fn act(app: &mut App, action: Action) {
@@ -504,4 +506,217 @@ async fn closing_keeps_the_partial_file_and_cancelling_removes_it() {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+fn edit(a: &mut App, edit: Edit) {
+    act(a, Action::Settings(edit));
+}
+
+fn type_in(a: &mut App, field: Field, value: &str) {
+    edit(a, Edit::Type(field, value.into()));
+}
+
+fn wrong(a: &App) -> Vec<Field> {
+    a.settings.errors.iter().map(|(field, _)| *field).collect()
+}
+
+#[test]
+fn settings_are_checked_as_they_are_typed() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    std::fs::write(dir.join("file"), "").unwrap();
+    let file = dir.join("file/below").display().to_string();
+    let new = dir.join("new/folder").display().to_string();
+    let cases: [(Field, &[&str], &[&str]); 14] = [
+        (Field::OutputDir, &["", "~/Comics", &new], &["Comics", "~other/x", &file]),
+        (Field::StagingDir, &["", "/tmp"], &["./x", &file]),
+        (Field::Concurrent, &["1", " 5 "], &["", "0", "6", "x", "-1"]),
+        (Field::CoverCache, &["0", "100"], &["", "1.5", "99999999999999999999"]),
+        (Field::Year, &["", "2020"], &["20", "abc"]),
+        (Field::MinIssue, &["", "0", "12"], &["-1", "1000000"]),
+        (Field::MaxIssue, &["", "12"], &["x"]),
+        (Field::Dimension, &["512", "8192"], &["", "511", "8193"]),
+        (Field::Quality, &["50", "98"], &["", "49", "99", "300"]),
+        (Field::VineKey, &["", "abc"], &[]),
+        (Field::KomgaUrl, &["", "http://nas:25600", "https://x/komga/"], &["nas:25600", "nas", "ftp://nas", "http://nas/?a=1"]),
+        (Field::KomgaKey, &["", "abc-1"], &["secret key", "secrét"]),
+        (Field::Destination, &["", "nas:/comics", "rsync://h/m", "h::m", "~/x", "/mnt/x"], &["nas", "./x", &file]),
+        (Field::ExtraArgs, &["", "-e 'ssh -p 2'"], &["-e 'ssh", "x\\"]),
+    ];
+    for (field, good, bad) in cases {
+        for value in good {
+            type_in(&mut a, field, value);
+            assert_eq!(wrong(&a), [], "{field:?} {value}");
+        }
+        for value in bad {
+            type_in(&mut a, field, value);
+            assert_eq!(wrong(&a), [field], "{field:?} {value}");
+            // What is wrong is not saved
+            edit(&mut a, Edit::Save);
+            assert!(a.settings.is_dirty() && !dir.join("config.toml").exists());
+        }
+        if field == Field::KomgaKey {
+            assert!(!a.settings.errors[0].1.contains("secr"), "a key is not repeated");
+        }
+        edit(&mut a, Edit::Discard);
+    }
+    type_in(&mut a, Field::MinIssue, "5");
+    type_in(&mut a, Field::MaxIssue, "4");
+    assert_eq!(wrong(&a), [Field::MaxIssue]);
+    let typed = Action::Settings(Edit::Type(Field::KomgaKey, "secret".into()));
+    assert!(!format!("{typed:?}").contains("secret"));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn edits_wait_for_save_and_can_be_taken_back() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { comicvine_api_key: "key".into(), ..AppConfig::default() });
+    let before = a.config.clone();
+    assert!(!a.settings.is_dirty());
+    // Typed and undone by hand
+    type_in(&mut a, Field::Quality, "7");
+    assert!(a.settings.is_dirty());
+    type_in(&mut a, Field::Quality, "85");
+    assert!(!a.settings.is_dirty());
+    edit(&mut a, Edit::Set(|c| c.convert_cbr ^= true));
+    act(&mut a, Action::Show(View::Browse));
+    act(&mut a, Action::Show(View::Settings));
+    assert!(a.settings.is_dirty() && a.config == before);
+    type_in(&mut a, Field::Quality, "7");
+    edit(&mut a, Edit::Discard);
+    assert!(!a.settings.is_dirty() && a.settings.errors.is_empty());
+
+    // Resetting is asked about first, and does not reach the file by itself
+    edit(&mut a, Edit::AskReset);
+    assert!(a.settings.asking && !a.settings.is_dirty());
+    edit(&mut a, Edit::KeepAll);
+    assert!(!a.settings.asking && !a.settings.is_dirty());
+    edit(&mut a, Edit::AskReset);
+    edit(&mut a, Edit::Reset);
+    assert!(!a.settings.asking && a.settings.is_dirty() && a.config == before && !dir.join("config.toml").exists());
+    edit(&mut a, Edit::Discard);
+    assert!(!a.settings.is_dirty() && a.config == before);
+    edit(&mut a, Edit::Reset);
+    edit(&mut a, Edit::Save);
+    assert_eq!((config::load(&dir.join("config.toml")).unwrap(), &a.config), (Some(AppConfig::default()), &AppConfig::default()));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn saving_writes_every_setting_and_says_how_it_went() {
+    let dir = temp_dir();
+    let path = dir.join("config.toml");
+    let changed = AppConfig { max: Some(9), ..config::tests::changed() };
+    let mut a = app(&dir, changed.clone());
+    type_in(&mut a, Field::Quality, "71");
+    edit(&mut a, Edit::Save);
+    let expected =
+        AppConfig { optimize_quality: 71, output_dir: a.config.output_dir.clone(), use_local_staging: false, ..changed };
+    assert_eq!((config::load(&path).unwrap(), &a.config), (Some(expected.clone()), &expected));
+    let (id, note) = a.settings.note.clone().unwrap();
+    assert_eq!(note.as_deref(), Ok("Settings saved"));
+    // An older timer does not take the note away
+    let _ = a.update(Message::SettingsNoteOver(id - 1));
+    assert!(a.settings.note.is_some() && !a.settings.is_dirty());
+    let _ = a.update(Message::SettingsNoteOver(id));
+    assert!(a.settings.note.is_none());
+
+    // Nothing changes if the file cannot be written
+    a.config_path = Some(dir.clone());
+    type_in(&mut a, Field::Quality, "72");
+    type_in(&mut a, Field::KomgaKey, "secret");
+    edit(&mut a, Edit::Save);
+    let (_, note) = a.settings.note.clone().unwrap();
+    assert!(note.as_ref().is_err_and(|why| why.contains("not saved") && !why.contains("secret")), "{note:?}");
+    assert!(a.settings.is_dirty() && a.config == expected);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn saved_settings_apply_at_once() {
+    use DownloadStatus::{Downloading, Pending};
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    bring(&mut a, 1..13, 2, false);
+    open(&mut a, &["Book 1", "Book 2"]);
+    act(&mut a, Action::TickAll);
+    act(&mut a, Action::Download);
+    assert_eq!(statuses(&a), [Downloading, Pending]);
+    assert!(a.vine.is_none() && !a.can_rsync());
+
+    act(&mut a, Action::Show(View::Settings));
+    type_in(&mut a, Field::Concurrent, "2");
+    type_in(&mut a, Field::VineKey, "one");
+    edit(&mut a, Edit::Set(|c| c.comicvine_enabled = true));
+    edit(&mut a, Edit::Set(|c| c.view = ViewMode::List));
+    edit(&mut a, Edit::Set(|c| c.convert_cbr = true));
+    type_in(&mut a, Field::Destination, "nas:/comics");
+    edit(&mut a, Edit::Save);
+    assert_eq!(statuses(&a), [Downloading, Downloading]);
+    assert_eq!(a.vine.as_ref().unwrap().key, "one");
+    assert_eq!((a.browse.view, a.view), (ViewMode::List, View::Settings));
+    assert!(a.can_rsync());
+    // Queued before, so with the settings of then
+    assert!(!a.downloads[1].options.config.convert_cbr);
+    assert!(a.options_for("", a.config.output_dir.clone(), None).config.convert_cbr);
+
+    // A view and filters picked for the session outlast other changes
+    act(&mut a, Action::ViewAs(ViewMode::Grid));
+    act(&mut a, Action::Filter(0, "2001".into()));
+    type_in(&mut a, Field::VineKey, "two");
+    type_in(&mut a, Field::Destination, "");
+    let feed = a.browse.loading.is_some();
+    edit(&mut a, Edit::Save);
+    assert_eq!(a.vine.as_ref().unwrap().key, "two");
+    assert_eq!((a.browse.view, a.browse.typed[0].as_str(), a.browse.loading.is_some()), (ViewMode::Grid, "2001", feed));
+    assert!(!a.can_rsync());
+    // New filters fetch anew, without leaving the settings
+    type_in(&mut a, Field::Year, "2015");
+    edit(&mut a, Edit::Set(|c| c.comicvine_enabled = false));
+    edit(&mut a, Edit::Save);
+    assert_eq!((a.browse.typed[0].as_str(), a.browse.loading.is_some(), a.view), ("2015", true, View::Settings));
+    assert!(a.vine.is_none());
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_new_komga_replaces_the_badges_of_the_old() {
+    let dir = temp_dir();
+    let mut a = app(
+        &dir,
+        AppConfig { komga_url: Some("http://127.0.0.1:1".into()), komga_api_key: Some("old".into()), ..AppConfig::default() },
+    );
+    let old = a.last_id;
+    let owned = |a: &App| a.owned("Saga #60 (2022)", "").is_some();
+    let _ = a.update(Message::Komga { id: old, result: Err("Komga refused the API key".into()) });
+    assert!(a.komga_note.is_some());
+
+    let (url, _) = crate::komga::tests::mock("200 OK").await;
+    type_in(&mut a, Field::KomgaUrl, &url);
+    type_in(&mut a, Field::KomgaKey, "new");
+    edit(&mut a, Edit::Save);
+    assert!(a.komga_note.is_none());
+    let library = async |a: &App| {
+        let (url, key) = a.config.komga().unwrap();
+        crate::komga::fetch(&url, &key).await
+    };
+    // The old server answers late
+    let _ = a.update(Message::Komga { id: old, result: library(&a).await });
+    assert!(!owned(&a));
+    let _ = a.update(Message::Komga { id: a.last_id, result: library(&a).await });
+    assert!(owned(&a));
+    // Other settings leave them alone, and without a server they go
+    type_in(&mut a, Field::Quality, "80");
+    edit(&mut a, Edit::Save);
+    assert!(owned(&a));
+    type_in(&mut a, Field::KomgaUrl, "");
+    edit(&mut a, Edit::Save);
+    assert!(!owned(&a));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
 }

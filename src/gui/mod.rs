@@ -5,6 +5,7 @@ mod browse;
 mod detail;
 mod downloads;
 mod peek;
+mod settings;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -35,7 +36,7 @@ pub fn run() -> Result<()> {
     let client = download::http_client()?;
     let mut covers = Covers::new(client.clone());
     if let Some(dir) = config::cache_dir("covers") {
-        covers.use_disk(DiskCache { dir, extension: "img" }, config.max_cover_cache_mb.saturating_mul(1024 * 1024));
+        covers.use_disk(DiskCache { dir, extension: "img" }, config.cover_cache_bytes());
     }
     let mut vine = ComicVine::new(client.clone());
     vine.cache = comicvine::cache();
@@ -45,7 +46,8 @@ pub fn run() -> Result<()> {
         vine.overrides = Arc::new(Mutex::new(overrides));
         unread = warning;
     }
-    let setup = Setup { config, client, vine, covers, history: history::path(), warning: warning.or(unread) };
+    let warning = warning.or(unread);
+    let setup = Setup { config, config_path: config::path(), client, vine, covers, history: history::path(), warning };
     let boot = move || {
         let (app, task) = App::new(setup.clone());
         (app, Task::batch([task, Task::future(told_to_stop()).map(|()| Message::Close)]))
@@ -117,6 +119,7 @@ fn view(app: &App) -> Element<'_, Message> {
     let page = match app.view {
         View::Browse => browse::view(app),
         View::Downloads => downloads::view(app),
+        View::Settings => settings::view(app),
     };
     let mut content = column![header(app)];
     if let Some(error) = &app.error {
@@ -137,7 +140,11 @@ fn view(app: &App) -> Element<'_, Message> {
 
 fn header(app: &App) -> Element<'_, Action> {
     let tab = |label: String, view: View| {
-        button(text(label).size(15)).padding([7, 14]).style(theme::nav(app.view == view)).on_press(Action::Show(view))
+        // What is not saved yet is marked
+        let dot =
+            (view == View::Settings && app.settings.is_dirty()).then(|| container(space()).width(7).height(7).style(theme::dot));
+        let label = row![text(label).size(15)].push(dot).spacing(7).align_y(iced::Center);
+        button(label).padding([7, 14]).style(theme::nav(app.view == view)).on_press(Action::Show(view))
     };
     let downloads = match app.unfinished() {
         0 => "Downloads".to_string(),
@@ -148,6 +155,7 @@ fn header(app: &App) -> Element<'_, Action> {
         space().width(12),
         tab("Browse".into(), View::Browse),
         tab(downloads, View::Downloads),
+        tab("Settings".into(), View::Settings),
         space().width(Fill),
         text(app.komga_note.as_deref().unwrap_or_default()).size(12).color(theme::MUTED),
     ];

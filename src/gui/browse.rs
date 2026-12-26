@@ -90,9 +90,13 @@ impl Browse {
             top: 0,
             near: 0..0,
             query: String::new(),
-            typed: [config.date, config.min, config.max].map(|n| n.map(|n| n.to_string()).unwrap_or_default()),
+            typed: Self::saved_filters(config),
             filters_open: false,
         }
+    }
+
+    fn saved_filters(config: &AppConfig) -> [String; 3] {
+        [config.date, config.min, config.max].map(|n| n.map(|n| n.to_string()).unwrap_or_default())
     }
 
     pub fn type_filter(&mut self, index: usize, value: String) {
@@ -306,6 +310,24 @@ impl App {
         };
         self.mark_owned();
         Task::batch([scroll, self.load_covers()])
+    }
+
+    /// Take over what the settings now say about the results. What did not change there may
+    /// differ here, as the user chose it for this session.
+    pub fn reload_browse(&mut self, old: &AppConfig) -> Task<Message> {
+        let mut tasks = Vec::new();
+        if self.config.view != old.view {
+            tasks.push(self.set_view(self.config.view));
+        }
+        let filters = Browse::saved_filters(&self.config);
+        if filters != Browse::saved_filters(old) {
+            self.browse.typed = filters;
+            // Not the user's own search, so that the view stays
+            let view = self.view;
+            tasks.push(self.apply_filters());
+            self.view = view;
+        }
+        Task::batch(tasks)
     }
 
     /// Look up anew which comics are owned

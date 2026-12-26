@@ -51,6 +51,11 @@ fn kind(destination: &str) -> Kind {
     }
 }
 
+/// Whether it is a directory of this machine
+pub fn is_local(destination: &str) -> bool {
+    kind(destination) == Kind::Local
+}
+
 /// The extra arguments, split as a shell would
 pub fn split_args(extra: &str) -> Result<Vec<String>, String> {
     shlex::split(extra).ok_or_else(|| "Unbalanced quote or trailing backslash in the rsync arguments".into())

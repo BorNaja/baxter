@@ -4,6 +4,7 @@ use super::browse::Browse;
 use super::detail::Detail;
 use super::downloads::{Active, SHUTDOWN_TIMEOUT};
 use super::peek::{self, Fit, Turn, Viewer, Zoom};
+use super::settings::{Edit, SettingsForm};
 use crate::archive::Extractor;
 use crate::comicvine::ComicVine;
 use crate::config::{AppConfig, ViewMode};
@@ -30,6 +31,7 @@ const MAX_COVERS: usize = 150;
 pub enum View {
     Browse,
     Downloads,
+    Settings,
 }
 
 /// What the user does
@@ -78,20 +80,51 @@ pub enum Action {
     Turn(Turn),
     Fit(Fit),
     Zoom(Zoom),
+    Settings(Edit),
 }
 
 /// What reaches the app: from the user, the system or background work
 pub enum Message {
     Action(Action),
-    Feed { id: u64, result: Result<Batch> },
-    Cover { url: String, result: Result<image::Handle> },
-    Details { id: u64, result: Result<ComicDetails> },
-    Vine { id: u64, result: Result<VineAnswer> },
-    Komga(Result<Library, String>),
-    Download { id: u64, event: DownloadEvent },
-    Synced { id: u64, result: Result<(), String> },
-    PeekOpened { id: u64, result: Result<Peek> },
-    PeekPage { id: u64, index: usize, page: peek::Page },
+    Feed {
+        id: u64,
+        result: Result<Batch>,
+    },
+    Cover {
+        url: String,
+        result: Result<image::Handle>,
+    },
+    Details {
+        id: u64,
+        result: Result<ComicDetails>,
+    },
+    Vine {
+        id: u64,
+        result: Result<VineAnswer>,
+    },
+    Komga {
+        id: u64,
+        result: Result<Library, String>,
+    },
+    Download {
+        id: u64,
+        event: DownloadEvent,
+    },
+    Synced {
+        id: u64,
+        result: Result<(), String>,
+    },
+    PeekOpened {
+        id: u64,
+        result: Result<Peek>,
+    },
+    PeekPage {
+        id: u64,
+        index: usize,
+        page: peek::Page,
+    },
+    /// The note with this id was up long enough
+    SettingsNoteOver(u64),
     Close,
     ShutdownTimeout,
 }
@@ -109,6 +142,8 @@ pub enum Cover {
 #[derive(Clone)]
 pub struct Setup {
     pub config: AppConfig,
+    /// The file that `config` is saved to
+    pub config_path: Option<PathBuf>,
     pub client: Client,
     /// Whether it is used is up to `config`
     pub vine: ComicVine,
@@ -120,8 +155,14 @@ pub struct Setup {
 }
 
 pub struct App {
+    /// As saved
     pub config: AppConfig,
+    pub config_path: Option<PathBuf>,
+    /// The settings as they are being edited
+    pub settings: SettingsForm,
     pub client: Client,
+    /// What `vine` is made from
+    comicvine: ComicVine,
     /// Set if ComicVine is enabled and has a key
     pub vine: Option<ComicVine>,
     pub extractor: Option<Extractor>,
@@ -147,6 +188,8 @@ pub struct App {
     pub notices: Vec<Notice>,
 
     library: Library,
+    /// Only the answer to the last request counts
+    komga_request: u64,
     ledger: Ledger,
     pub komga_note: Option<String>,
 
@@ -159,11 +202,14 @@ pub struct App {
 impl App {
     /// Goes on with the recorded downloads
     pub fn new(setup: Setup) -> (Self, Task<Message>) {
-        let Setup { config, client, vine, covers, history, warning } = setup;
+        let Setup { config, config_path, client, vine, covers, history, warning } = setup;
         let (history, unread) = history.map(History::load).unwrap_or_default();
 
         let mut app = Self {
             vine: vine.enabled(&config),
+            comicvine: vine,
+            settings: SettingsForm::new(&config),
+            config_path,
             extractor: Extractor::find(),
             view: View::Browse,
             browse: Browse::new(&config),
@@ -181,6 +227,7 @@ impl App {
             batch: notify::Batch::default(),
             notices: Vec::new(),
             library: Library::default(),
+            komga_request: 0,
             ledger: Ledger::default(),
             komga_note: None,
             closing: false,
@@ -219,7 +266,8 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Komga(result) => {
+            Message::Komga { id, .. } if id != self.komga_request => Task::none(),
+            Message::Komga { result, .. } => {
                 self.komga_note = result.as_ref().err().map(|why| format!("{why}; badges show the history only"));
                 self.library = result.unwrap_or_default();
                 self.mark_owned();
@@ -232,6 +280,10 @@ impl App {
             }
             Message::PeekOpened { id, result } => self.peek_opened(id, result),
             Message::PeekPage { id, index, page } => self.peek_page(id, index, page),
+            Message::SettingsNoteOver(id) => {
+                self.settings.end_note(id);
+                Task::none()
+            }
             Message::Close => self.close(),
             Message::ShutdownTimeout => Task::none(),
         }
@@ -240,6 +292,7 @@ impl App {
     fn act(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Show(view) => {
+                self.settings.leave();
                 self.view = view;
                 return match view {
                     View::Browse => self.browse.scroll_back(),
@@ -248,6 +301,7 @@ impl App {
                         self.find_peekable();
                         Task::none()
                     }
+                    View::Settings => Task::none(),
                 };
             }
             Action::DismissError => self.error = None,
@@ -295,6 +349,7 @@ impl App {
             Action::Turn(turn) => return self.turn(turn),
             Action::Fit(fit) => self.fit(fit),
             Action::Zoom(zoom) => self.zoom(zoom),
+            Action::Settings(edit) => return self.edit_settings(edit),
         }
         Task::none()
     }
@@ -320,9 +375,31 @@ impl App {
         self.library.find(title).or_else(|| self.ledger.find(title, url))
     }
 
-    fn list_komga(&self) -> Task<Message> {
+    fn list_komga(&mut self) -> Task<Message> {
         let Some((url, key)) = self.config.komga() else { return Task::none() };
-        Task::perform(async move { komga::fetch(&url, &key).await }, Message::Komga)
+        let id = self.next_id();
+        self.komga_request = id;
+        Task::perform(async move { komga::fetch(&url, &key).await }, move |result| Message::Komga { id, result })
+    }
+
+    /// Go on with `config` in place of the settings so far. Downloads that are queued or
+    /// running keep those they were queued with.
+    pub fn reload(&mut self, config: AppConfig) -> Task<Message> {
+        let old = std::mem::replace(&mut self.config, config);
+        self.vine = self.comicvine.enabled(&self.config);
+        if self.config.max_cover_cache_mb != old.max_cover_cache_mb {
+            self.covers.limit_disk(self.config.cover_cache_bytes());
+        }
+        let mut tasks = vec![self.reload_browse(&old)];
+        if self.config.komga() != old.komga() {
+            // Neither what the old server has, nor an answer of it still on its way
+            (self.library, self.komga_note, self.komga_request) = (Library::default(), None, 0);
+            self.mark_owned();
+            tasks.push(self.list_komga());
+        }
+        // More may run at once now
+        tasks.push(self.start_downloads());
+        Task::batch(tasks)
     }
 
     pub fn cover(&self, url: &str) -> Option<&Cover> {
