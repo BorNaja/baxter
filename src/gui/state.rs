@@ -3,21 +3,24 @@
 use super::browse::Browse;
 use super::detail::Detail;
 use super::downloads::{Active, SHUTDOWN_TIMEOUT};
+use super::peek::{self, Fit, Turn, Viewer, Zoom};
 use crate::archive::Extractor;
 use crate::comicvine::ComicVine;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ViewMode};
 use crate::covers::Covers;
 use crate::download::{DownloadEvent, DownloadTask};
 use crate::history::History;
 use crate::info::VineAnswer;
 use crate::komga;
+use crate::notify::{self, Notice};
 use crate::ownership::{Ledger, Library, Owned};
+use crate::peek::Peek;
 use crate::scraper::{Batch, ComicDetails, FeedSource};
 use anyhow::Result;
 use iced::widget::image;
 use iced::{Task, task};
 use reqwest::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Covers kept in memory, at about 2 MB each, before those not shown are dropped
@@ -42,9 +45,17 @@ pub enum Action {
     Filter(usize, String),
     ApplyFilters,
     ClearFilters,
+    ToggleFilters,
+    ViewAs(ViewMode),
+    /// The results show from `y` on, `height` of all their `content`, in pixels
+    Scrolled {
+        y: f32,
+        height: f32,
+        content: f32,
+    },
     PreviousPage,
     NextPage,
-    /// Open the comic at this index of the page
+    /// Open the comic at this index
     Open(usize),
     CloseDetail,
     RetryDetails,
@@ -52,9 +63,21 @@ pub enum Action {
     TickAll,
     Download,
     Cancel(u64),
+    Retry(u64),
+    /// Take an ended download off the list
+    Dismiss(u64),
+    ClearFinished,
     /// Pick from the books that this download found on its page
     ChooseBooks(u64),
     Sync,
+    /// Look at the pages of this download
+    Peek(u64),
+    /// Switch to the file at this index
+    PeekFile(usize),
+    ClosePeek,
+    Turn(Turn),
+    Fit(Fit),
+    Zoom(Zoom),
 }
 
 /// What reaches the app: from the user, the system or background work
@@ -67,6 +90,8 @@ pub enum Message {
     Komga(Result<Library, String>),
     Download { id: u64, event: DownloadEvent },
     Synced { id: u64, result: Result<(), String> },
+    PeekOpened { id: u64, result: Result<Peek> },
+    PeekPage { id: u64, index: usize, page: peek::Page },
     Close,
     ShutdownTimeout,
 }
@@ -103,6 +128,7 @@ pub struct App {
     pub view: View,
     pub browse: Browse,
     pub detail: Option<Detail>,
+    pub peek: Option<Viewer>,
     pub error: Option<String>,
 
     covers: Covers,
@@ -114,6 +140,11 @@ pub struct App {
     /// The one rsync that is running; the others wait as `Queued`
     pub syncing: Option<task::Handle>,
     pub history: History,
+    /// The listed downloads that have pages to look at
+    pub peekable: HashSet<u64>,
+    pub batch: notify::Batch,
+    /// Still to be sent
+    pub notices: Vec<Notice>,
 
     library: Library,
     ledger: Ledger,
@@ -137,6 +168,7 @@ impl App {
             view: View::Browse,
             browse: Browse::new(&config),
             detail: None,
+            peek: None,
             error: warning.or(unread),
             covers,
             images: HashMap::new(),
@@ -145,6 +177,9 @@ impl App {
             syncing: None,
             last_id: history.last_id(),
             history,
+            peekable: HashSet::new(),
+            batch: notify::Batch::default(),
+            notices: Vec::new(),
             library: Library::default(),
             ledger: Ledger::default(),
             komga_note: None,
@@ -162,6 +197,14 @@ impl App {
         if self.closing {
             return self.update_closing(message);
         }
+        let task = self.handle(message);
+        let notices = self.take_notices().into_iter();
+        // Nothing to do if there is no notifier
+        let notices = notices.map(|notice| Task::future(async move { notify::run(notify::desktop(&notice)).await }).discard());
+        Task::batch(std::iter::once(task).chain(notices))
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Action(action) => self.act(action),
             Message::Feed { id, result } => self.show_feed(id, result),
@@ -187,6 +230,8 @@ impl App {
                 self.finish_sync(id, result);
                 Task::batch([self.start_sync(), self.list_komga()])
             }
+            Message::PeekOpened { id, result } => self.peek_opened(id, result),
+            Message::PeekPage { id, index, page } => self.peek_page(id, index, page),
             Message::Close => self.close(),
             Message::ShutdownTimeout => Task::none(),
         }
@@ -194,7 +239,17 @@ impl App {
 
     fn act(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::Show(view) => self.view = view,
+            Action::Show(view) => {
+                self.view = view;
+                return match view {
+                    View::Browse => self.browse.scroll_back(),
+                    View::Downloads => {
+                        // Files may have been moved since
+                        self.find_peekable();
+                        Task::none()
+                    }
+                };
+            }
             Action::DismissError => self.error = None,
             Action::Feed(feed) => return self.open_feed(feed),
             Action::Query(query) => self.browse.query = query,
@@ -205,6 +260,9 @@ impl App {
                 self.browse.typed = Default::default();
                 return self.apply_filters();
             }
+            Action::ToggleFilters => self.browse.filters_open = !self.browse.filters_open,
+            Action::ViewAs(view) => return self.set_view(view),
+            Action::Scrolled { y, height, content } => return self.scrolled(y, height, content),
             Action::PreviousPage => return self.previous_page(),
             Action::NextPage => return self.next_page(),
             Action::Open(index) => return self.open_comic(index),
@@ -223,11 +281,20 @@ impl App {
             }
             Action::Download => return self.download(),
             Action::Cancel(id) => self.cancel(id),
+            Action::Retry(id) => return self.retry(id),
+            Action::Dismiss(id) => self.clear(|t| t.id == id),
+            Action::ClearFinished => self.clear(DownloadTask::is_finished),
             Action::ChooseBooks(id) => return self.choose_books(id),
             Action::Sync => {
                 self.queue_syncs();
                 return self.start_sync();
             }
+            Action::Peek(id) => return self.open_peek(id),
+            Action::PeekFile(file) => return self.peek_file(file),
+            Action::ClosePeek => self.peek = None,
+            Action::Turn(turn) => return self.turn(turn),
+            Action::Fit(fit) => self.fit(fit),
+            Action::Zoom(zoom) => self.zoom(zoom),
         }
         Task::none()
     }
@@ -238,13 +305,14 @@ impl App {
     }
 
     /// Write the state of the downloads to the history. Called on every change of
-    /// state, not of progress.
-    pub fn record(&mut self) {
-        if let Err(e) = self.history.record(&self.downloads, &[]) {
+    /// state, not of progress. Those `cleared` stay there, but are not listed again.
+    pub fn record(&mut self, cleared: &[u64]) {
+        if let Err(e) = self.history.record(&self.downloads, cleared) {
             self.error = Some(format!("Cannot save the download history: {e}"));
         }
         self.ledger = Ledger::new(&self.history.entries);
         self.mark_owned();
+        self.find_peekable();
     }
 
     /// Komga says before the history
@@ -261,17 +329,16 @@ impl App {
         self.images.get(url)
     }
 
-    /// Load the covers of the page and the open comic, unless they are there. Those
-    /// still on their way for another page are given up.
+    /// Load the covers near the screen and of the open comic, unless they are there.
+    /// Those still on their way for others are given up.
     pub fn load_covers(&mut self) -> Task<Message> {
         let detail = self.detail.iter().filter_map(|d| d.cover_url());
-        let wanted: Vec<String> =
-            self.browse.comics.iter().filter_map(|c| c.thumbnail_url.as_deref()).chain(detail).map(String::from).collect();
+        let wanted: Vec<String> = self.browse.covers().chain(detail).map(String::from).collect();
         let full = self.images.len() > MAX_COVERS;
         self.images.retain(|url, cover| match cover {
             Cover::Ready(_) => !full || wanted.contains(url),
-            Cover::Loading { .. } => wanted.contains(url),
-            Cover::Failed => false,
+            // Tried again once it is back on screen, not on every step of scrolling
+            Cover::Loading { .. } | Cover::Failed => wanted.contains(url),
         });
         let mut tasks = Vec::new();
         for url in wanted {
@@ -298,6 +365,7 @@ impl App {
     fn close(&mut self) -> Task<Message> {
         self.closing = true;
         self.browse.loading = None;
+        self.peek = None;
         self.images.clear();
         // Kills the rsync
         if let Some(sync) = self.syncing.take() {

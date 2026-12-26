@@ -2,16 +2,22 @@
 //! tasks would do is fed in by hand, or by running the events of a download.
 
 use super::downloads::events;
+use super::peek::{Book, Page, Turn, Viewer};
 use super::state::{Action, App, Message, Setup, View};
+use crate::archive::tests::zip_of;
+use crate::cbz::tests::page;
 use crate::comicvine::ComicVine;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, NotifyMode, ViewMode};
 use crate::covers::Covers;
 use crate::download::tests::{gated_server, into_dir, temp_dir, wait_for_parts};
 use crate::download::{DownloadEvent, DownloadStatus, Outcome, Saved, http_client};
 use crate::history::{History, State};
+use crate::notify::Notice;
+use crate::peek::Peek;
 use crate::rsync::SyncState;
 use crate::scraper::{Batch, ComicDetails, ComicResult, DownloadGroup, FeedSource};
 use futures_util::StreamExt;
+use image::ImageFormat;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -58,35 +64,314 @@ fn saved(dir: &Path) -> DownloadEvent {
     DownloadEvent::Finished(Ok(Outcome::Saved(saved)))
 }
 
+/// Answer the last request with these comics
+fn bring(app: &mut App, numbers: std::ops::Range<u32>, next: u32, end: bool) {
+    let batch = Batch { comics: numbers.map(comic).collect(), next, end };
+    let _ = app.update(Message::Feed { id: app.last_id, result: Ok(batch) });
+}
+
+fn config(view: ViewMode) -> AppConfig {
+    AppConfig { view, ..AppConfig::default() }
+}
+
 #[test]
 fn pages_turn_and_late_answers_are_ignored() {
     let dir = temp_dir();
-    let mut a = app(&dir, AppConfig::default());
-    show(&mut a, 1, 3, false);
+    let mut a = app(&dir, config(ViewMode::Grid));
+    // More than a page: the rest is kept for the next one
+    bring(&mut a, 0..18, 3, false);
+    assert_eq!(a.browse.shown(), 0..12);
     act(&mut a, Action::NextPage);
     let stale = a.last_id;
+    assert_eq!((a.browse.shown(), a.browse.loading.is_some()), (12..18, true));
     act(&mut a, Action::Feed(FeedSource::Marvel));
-    let _ = a.update(Message::Feed { id: stale, result: Ok(Batch { comics: vec![comic(9)], next: 9, end: false }) });
-    assert_eq!(a.browse.comics, [comic(1)]);
+    let _ = a.update(Message::Feed { id: stale, result: Ok(Batch { comics: vec![comic(99)], next: 9, end: false }) });
+    assert_eq!(a.browse.comics.len(), 18);
 
-    show(&mut a, 2, 2, false);
+    bring(&mut a, 0..12, 2, false);
     act(&mut a, Action::NextPage);
-    show(&mut a, 3, 5, true);
-    assert_eq!(a.browse.comics, [comic(3)]);
+    // The page stays until there is something of the next one
+    assert_eq!(a.browse.shown(), 0..12);
+    bring(&mut a, 12..15, 5, true);
+    assert_eq!(a.browse.shown(), 12..15);
     // The last page has no next one
     act(&mut a, Action::NextPage);
     assert!(a.browse.loading.is_none());
-    act(&mut a, Action::PreviousPage);
-    show(&mut a, 2, 2, false);
-    // Nor has the first a previous one
-    act(&mut a, Action::PreviousPage);
-    assert!(a.browse.loading.is_none());
+    // Turning back needs no request, and the first has no previous one
+    for _ in 0..2 {
+        act(&mut a, Action::PreviousPage);
+        assert_eq!((a.browse.shown(), a.browse.loading.is_some()), (0..12, false));
+    }
 
     // An error leaves what is shown
+    act(&mut a, Action::Feed(FeedSource::DC));
+    let _ = a.update(Message::Feed { id: a.last_id, result: Err(anyhow::anyhow!("offline")) });
+    assert_eq!(a.browse.comics.len(), 15);
+    assert!(a.error.as_deref().unwrap().contains("offline"));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_short_page_is_filled_up_first() {
+    let dir = temp_dir();
+    let mut a = app(&dir, config(ViewMode::Grid));
+    bring(&mut a, 0..5, 13, false);
+    act(&mut a, Action::NextPage);
+    bring(&mut a, 5..14, 20, true);
+    assert_eq!(a.browse.shown(), 0..12);
+    act(&mut a, Action::NextPage);
+    assert_eq!((a.browse.shown(), a.browse.loading.is_some()), (12..14, false));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn scrolling_adds_below_until_the_end() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..12, 2, false);
+    act(&mut a, Action::NextPage);
+    let first = a.last_id;
+    // The end is still near, but one request at a time is enough
+    act(&mut a, Action::NextPage);
+    assert_eq!(a.last_id, first);
+    bring(&mut a, 12..24, 3, false);
+    assert_eq!(a.browse.shown(), 0..24);
+    // An error can be tried again
     act(&mut a, Action::NextPage);
     let _ = a.update(Message::Feed { id: a.last_id, result: Err(anyhow::anyhow!("offline")) });
-    assert_eq!(a.browse.comics, [comic(2)]);
-    assert!(a.error.as_deref().unwrap().contains("offline"));
+    assert_eq!(a.browse.shown(), 0..24);
+    act(&mut a, Action::NextPage);
+    bring(&mut a, 24..26, 4, true);
+    assert_eq!(a.browse.shown(), 0..26);
+    act(&mut a, Action::NextPage);
+    assert!(a.browse.loading.is_none());
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_covers_near_the_screen_are_loaded() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    let comics = (0..100).map(|n| ComicResult { thumbnail_url: Some(n.to_string()), ..comic(n) }).collect();
+    let _ = a.update(Message::Feed { id: a.last_id, result: Ok(Batch { comics, next: 2, end: true }) });
+    act(&mut a, Action::Scrolled { y: 5000.0, height: 1000.0, content: 10_000.0 });
+    let covers: Vec<&str> = a.browse.covers().collect();
+    assert_eq!((covers[0], covers.len()), ("40", 30));
+    assert!(a.cover("50").is_some() && a.cover("0").is_none());
+    // The list has none
+    act(&mut a, Action::ViewAs(ViewMode::List));
+    assert_eq!(a.browse.covers().count(), 0);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn switching_the_view_stays_near_the_same_comic() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..50, 5, false);
+    // Comic 30 is on top
+    act(&mut a, Action::Scrolled { y: 3000.0, height: 1000.0, content: 5000.0 });
+    act(&mut a, Action::ViewAs(ViewMode::Grid));
+    assert_eq!((a.browse.shown(), a.browse.loading.is_some()), (24..36, false));
+    act(&mut a, Action::ViewAs(ViewMode::List));
+    assert_eq!(a.browse.shown(), 24..48);
+    act(&mut a, Action::ViewAs(ViewMode::Scroll));
+    assert_eq!(a.browse.shown(), 0..50);
+    assert!(a.browse.covers().count() == 0 && a.browse.loading.is_none());
+    // A feed on its way is asked for again, as pages have another size
+    act(&mut a, Action::Feed(FeedSource::Marvel));
+    let stale = a.last_id;
+    act(&mut a, Action::ViewAs(ViewMode::List));
+    assert!(a.last_id > stale && a.browse.loading.is_some());
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failed_and_cancelled_downloads_are_retried_once_stopped() {
+    use DownloadStatus::{Cancelled, Downloading, Failed};
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    show(&mut a, 1, 2, true);
+    open(&mut a, &["Saga"]);
+    act(&mut a, Action::Download);
+    let id = a.downloads[0].id;
+    // Neither while it runs, nor before a cancelled one has stopped
+    act(&mut a, Action::Retry(id));
+    act(&mut a, Action::Cancel(id));
+    act(&mut a, Action::Retry(id));
+    act(&mut a, Action::Dismiss(id));
+    assert_eq!(statuses(&a), [Cancelled]);
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
+    act(&mut a, Action::Retry(id));
+    assert_eq!((statuses(&a), a.active.len()), (vec![Downloading], 1));
+
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Err(anyhow::anyhow!("offline"))) });
+    assert_eq!((statuses(&a), a.downloads[0].error.as_deref()), (vec![Failed], Some("offline")));
+    act(&mut a, Action::Retry(id));
+    assert_eq!((statuses(&a), a.downloads[0].error.as_deref()), (vec![Downloading], None));
+    let _ = a.update(Message::Download { id, event: saved(&dir) });
+    // Nothing to retry
+    act(&mut a, Action::Retry(id));
+    assert_eq!(statuses(&a), [DownloadStatus::Completed]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cleared_downloads_leave_the_list_but_not_the_history() {
+    use DownloadStatus::{Downloading, Failed};
+    let dir = temp_dir();
+    let config = AppConfig { rsync_destination: "/nowhere".into(), max_concurrent_downloads: 4, ..AppConfig::default() };
+    let mut a = app(&dir, config);
+    show(&mut a, 1, 2, true);
+    open(&mut a, &["Saga #1 (2012)", "2", "3", "4"]);
+    act(&mut a, Action::TickAll);
+    act(&mut a, Action::Download);
+    let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
+    for id in &ids[..2] {
+        let _ = a.update(Message::Download { id: *id, event: saved(&dir) });
+    }
+    let _ = a.update(Message::Download { id: ids[2], event: DownloadEvent::Finished(Err(anyhow::anyhow!("offline"))) });
+    a.downloads[1].sync = SyncState::Syncing;
+
+    // Neither the failed one, nor what still syncs or runs
+    act(&mut a, Action::ClearFinished);
+    let left = |a: &App| a.downloads.iter().map(|t| t.id).collect::<Vec<_>>();
+    assert_eq!(left(&a), ids[1..]);
+    act(&mut a, Action::Dismiss(ids[1]));
+    act(&mut a, Action::Dismiss(ids[3]));
+    assert_eq!(left(&a), ids[1..]);
+    act(&mut a, Action::Dismiss(ids[2]));
+    assert_eq!(left(&a), [ids[1], ids[3]]);
+    // The comic still counts as owned, on any page but the one it is a part of
+    assert!(a.owned("Saga #1 (2012)", "http://127.0.0.1:1/other").is_some());
+    assert!(!History::load(dir.join("history.json")).0.is_recorded(), "the lock is still held");
+    drop(a);
+
+    let (history, _) = History::load(dir.join("history.json"));
+    let cleared: Vec<bool> = history.entries.iter().map(|e| e.cleared_from_ui).collect();
+    assert_eq!(cleared, [true, false, true, false]);
+    assert_eq!((history.entries[2].task().status, history.entries[2].part.clone()), (Failed, None));
+    drop(history);
+    let a = app(&dir, AppConfig::default());
+    assert_eq!((left(&a), a.downloads[1].status.clone()), (vec![ids[1], ids[3]], Downloading));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn notices_follow_the_settings() {
+    let failed = || DownloadEvent::Finished(Err(anyhow::anyhow!("offline")));
+    // What is told after the first download, and after both
+    let cases = [
+        (true, NotifyMode::QueueComplete, vec![], vec!["1 finished & synced, 1 failed"]),
+        (true, NotifyMode::PerDownload, vec!["Download failed"], vec!["Download finished & synced"]),
+        (false, NotifyMode::QueueComplete, vec![], vec![]),
+        (false, NotifyMode::PerDownload, vec![], vec![]),
+    ];
+    for (notifications, notify_mode, first, second) in cases {
+        let dir = temp_dir();
+        let config = AppConfig { rsync_destination: "/nowhere".into(), rsync_auto_sync: true, ..AppConfig::default() };
+        let mut a = app(&dir, AppConfig { notifications, notify_mode, ..config });
+        show(&mut a, 1, 2, true);
+        open(&mut a, &["1", "2"]);
+        act(&mut a, Action::TickAll);
+        act(&mut a, Action::Download);
+        let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
+        let told = |a: &mut App| {
+            let text = |n: Notice| if notify_mode == NotifyMode::PerDownload { n.title } else { n.body };
+            a.take_notices().into_iter().map(text).collect::<Vec<_>>()
+        };
+        let _ = a.download_event(ids[0], failed());
+        assert_eq!(told(&mut a), first);
+        let _ = a.download_event(ids[1], saved(&dir));
+        assert!(told(&mut a).is_empty(), "its sync still runs");
+        a.finish_sync(ids[1], Ok(()));
+        assert_eq!(told(&mut a), second);
+        assert!(told(&mut a).is_empty());
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Answer all that the viewer asks for, as its tasks would
+async fn settle(a: &mut App, path: &Path) {
+    if let Some(Viewer { book: Book::Opening, .. }) = &a.peek {
+        let _ = a.update(Message::PeekOpened { id: a.last_id, result: Peek::open(path.into()).await });
+    }
+    while let Some(Viewer { book: Book::Open(book), decoding: Some(index), .. }) = &a.peek {
+        let (index, page) = (*index, Page::decode(book, *index).await);
+        let _ = a.update(Message::PeekPage { id: a.last_id, index, page });
+    }
+}
+
+#[tokio::test]
+async fn peek_keeps_only_the_pages_around() {
+    let dir = temp_dir();
+    let image = page(4, 6, ImageFormat::Png);
+    let names: Vec<String> = (0..6).map(|n| format!("{n}.png")).collect();
+    let mut pages: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &image[..])).collect();
+    pages[3].1 = b"junk";
+    std::fs::write(dir.join("a.cbz"), zip_of(&pages)).unwrap();
+    std::fs::write(dir.join("b.cbz"), b"no zip").unwrap();
+
+    let mut a = app(&dir, AppConfig::default());
+    show(&mut a, 1, 2, true);
+    open(&mut a, &["Saga"]);
+    act(&mut a, Action::Download);
+    let id = a.downloads[0].id;
+    act(&mut a, Action::Peek(id));
+    assert!(a.peek.is_none() && !a.peekable.contains(&id));
+    a.error = None;
+    let paths = vec![dir.join("a.cbz"), dir.join("b.cbz")];
+    let files = Saved { size: 1, folder: dir.clone(), files: None, note: None, paths };
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Saved(files))) });
+    assert!(a.peekable.contains(&id));
+
+    let there = |a: &App| {
+        let viewer = a.peek.as_ref().unwrap();
+        (viewer.index, viewer.pages.keys().copied().collect::<Vec<_>>())
+    };
+    let steps = [
+        (Action::Peek(id), 0, vec![0, 1]),
+        (Action::Turn(Turn::Previous), 0, vec![0, 1]),
+        (Action::Turn(Turn::Next), 1, vec![0, 1, 2]),
+        (Action::Turn(Turn::Next), 2, vec![1, 2, 3]),
+        (Action::Turn(Turn::Last), 5, vec![4, 5]),
+        (Action::Turn(Turn::Next), 5, vec![4, 5]),
+        (Action::Turn(Turn::First), 0, vec![0, 1]),
+    ];
+    for (action, index, cached) in steps {
+        act(&mut a, action);
+        settle(&mut a, &dir.join("a.cbz")).await;
+        assert_eq!(there(&a), (index, cached));
+    }
+    // Leafing on does not wait for the page, nor does it queue up those passed
+    for _ in 0..3 {
+        act(&mut a, Action::Turn(Turn::Next));
+    }
+    let viewer = a.peek.as_ref().unwrap();
+    assert_eq!((viewer.index, viewer.decoding), (3, Some(2)));
+
+    // A broken page or file is said to be so, and does not crash
+    act(&mut a, Action::PeekFile(0));
+    settle(&mut a, &dir.join("a.cbz")).await;
+    for _ in 0..3 {
+        act(&mut a, Action::Turn(Turn::Next));
+        settle(&mut a, &dir.join("a.cbz")).await;
+    }
+    assert!(a.peek.as_ref().unwrap().pages[&3].image.is_err());
+    act(&mut a, Action::PeekFile(1));
+    settle(&mut a, &dir.join("b.cbz")).await;
+    assert_eq!(there(&a), (0, vec![]));
+    act(&mut a, Action::Turn(Turn::Last));
+    act(&mut a, Action::ClosePeek);
+    assert!(a.peek.is_none());
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }

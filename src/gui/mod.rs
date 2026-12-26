@@ -4,10 +4,12 @@
 mod browse;
 mod detail;
 mod downloads;
+mod peek;
 mod state;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod title;
 
 use crate::comicvine::{self, ComicVine};
 use crate::config::{self, AppConfig};
@@ -90,14 +92,21 @@ async fn told_to_stop() {
     }
 }
 
-fn subscription(_: &App) -> Subscription<Message> {
-    let escape = keyboard::listen().filter_map(|event| match event {
-        keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. } => {
-            Some(Message::Action(Action::CloseDetail))
-        }
-        _ => None,
-    });
-    Subscription::batch([window::close_requests().map(|_| Message::Close), escape])
+fn subscription(app: &App) -> Subscription<Message> {
+    let keys = keyboard::listen();
+    let keys = match &app.peek {
+        Some(_) => keys.filter_map(|event| match event {
+            keyboard::Event::KeyPressed { modified_key, .. } => peek::on_key(&modified_key).map(Message::Action),
+            _ => None,
+        }),
+        None => keys.filter_map(|event| match event {
+            keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. } => {
+                Some(Message::Action(Action::CloseDetail))
+            }
+            _ => None,
+        }),
+    };
+    Subscription::batch([window::close_requests().map(|_| Message::Close), keys])
 }
 
 fn view(app: &App) -> Element<'_, Message> {
@@ -116,19 +125,19 @@ fn view(app: &App) -> Element<'_, Message> {
         content = content.push(container(line).padding([8, 20]).width(Fill).style(theme::error_bar));
     }
     let base = content.push(page);
-    let view: Element<'_, Action> = match &app.detail {
-        None => base.into(),
-        Some(detail) => {
-            let panel = container(opaque(detail::view(app, detail))).center(Fill).padding(28).style(theme::scrim);
-            stack![base, opaque(mouse_area(panel).on_press(Action::CloseDetail))].into()
-        }
-    };
+    let detail = app.detail.as_ref().map(|detail| {
+        let panel = container(opaque(detail::view(app, detail))).center(Fill).padding(28).style(theme::scrim);
+        opaque(mouse_area(panel).on_press(Action::CloseDetail))
+    });
+    let peek = app.peek.as_ref().map(|viewer| opaque(container(peek::view(viewer)).style(theme::page)));
+    // A stack in any case: without the same root, `base` would lose its scroll position
+    let view: Element<'_, Action> = stack([Some(base.into()), detail, peek].into_iter().flatten()).into();
     view.map(Message::Action)
 }
 
 fn header(app: &App) -> Element<'_, Action> {
     let tab = |label: String, view: View| {
-        button(text(label).size(15)).padding([7, 14]).style(theme::tab(app.view == view)).on_press(Action::Show(view))
+        button(text(label).size(15)).padding([7, 14]).style(theme::nav(app.view == view)).on_press(Action::Show(view))
     };
     let downloads = match app.unfinished() {
         0 => "Downloads".to_string(),

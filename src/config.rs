@@ -40,6 +40,9 @@ pub struct AppConfig {
     pub date: Option<u32>,
     pub min: Option<u32>,
     pub max: Option<u32>,
+    /// The view that results open in
+    #[serde(deserialize_with = "view_mode")]
+    pub view: ViewMode,
     /// Size cap of the cover cache on disk, in MiB
     pub max_cover_cache_mb: u64,
     /// Experimental: look comics up on ComicVine
@@ -85,6 +88,7 @@ impl Default for AppConfig {
             date: None,
             min: None,
             max: None,
+            view: ViewMode::Scroll,
             max_cover_cache_mb: 100,
             comicvine_enabled: false,
             comicvine_api_key: String::new(),
@@ -99,6 +103,23 @@ impl Default for AppConfig {
             notify_mode: NotifyMode::QueueComplete,
         }
     }
+}
+
+/// How the results are shown
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    /// Without covers
+    List,
+    Grid,
+    /// The grid, with each next page added below as its end nears
+    #[default]
+    Scroll,
+}
+
+/// Anything but a known view is the default: a typo here must not cost the other settings
+fn view_mode<'de, D: serde::Deserializer<'de>>(input: D) -> Result<ViewMode, D::Error> {
+    Ok(toml::Value::deserialize(input)?.try_into().unwrap_or_default())
 }
 
 /// What optimized pages are encoded as
@@ -352,6 +373,7 @@ pub mod tests {
             date: Some(2020),
             min: Some(2),
             max: None,
+            view: ViewMode::List,
             max_cover_cache_mb: 5,
             comicvine_enabled: true,
             komga_url: Some("http://nas:25600".into()),
@@ -449,18 +471,21 @@ pub mod tests {
         assert_eq!([0, 1, 3, 5, 99].map(clamped), [1, 1, 3, 5, 5]);
     }
 
-    /// Keys of the terminal UI are ignored whatever they hold, and the rest is kept
+    /// Keys that only the terminal UI has are ignored whatever they hold, and the rest is kept
     #[test]
     fn a_rustcomic_config_still_loads() {
         let dir = temp_dir();
         let path = dir.join("config.toml");
-        let shared = toml::to_string_pretty(&changed()).unwrap();
-        for ui in [
-            "view = \"scroll\"\ngrid_results = 30\nlist_results = 48\nmax_grid_columns = 3\ntheme = \"nord\"\nnotify_terminal = true\n",
-            "view = 3\ngrid_results = \"x\"\ntheme = [\"nord\"]\n",
+        let shared = toml::to_string_pretty(&changed()).unwrap().replace("view = \"list\"\n", "");
+        for (view, ui) in [
+            (
+                ViewMode::Grid,
+                "view = \"grid\"\ngrid_results = 30\nlist_results = 48\nmax_grid_columns = 3\ntheme = \"nord\"\nnotify_terminal = true\n",
+            ),
+            (ViewMode::Scroll, "view = 3\ngrid_results = \"x\"\ntheme = [\"nord\"]\n"),
         ] {
             fs::write(&path, format!("{ui}{shared}")).unwrap();
-            assert_eq!(load(&path).unwrap(), Some(changed()));
+            assert_eq!(load(&path).unwrap(), Some(AppConfig { view, ..changed() }));
         }
         fs::remove_dir_all(dir).unwrap();
     }

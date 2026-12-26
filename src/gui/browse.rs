@@ -1,64 +1,97 @@
-//! The Browse view: feeds, search, filters and the grid of covers.
+//! The Browse view: feeds, search, filters and the results, as a list, pages of
+//! covers, or one grid that grows as it is scrolled.
 
 use super::state::{Action, App, Cover, Message, View};
 use super::theme;
-use crate::config::AppConfig;
+use super::title::title;
+use crate::config::{AppConfig, ViewMode};
 use crate::filter;
 use crate::ownership::{Owned, Source};
 use crate::scraper::{self, Batch, ComicResult, FeedSource};
 use anyhow::Result;
 use iced::widget::{
-    button, center, column, container, grid, image, operation, row, scrollable, space, text, text_input, tooltip,
+    button, center, column, container, grid, image, operation, responsive, row, scrollable, sensor, space, text, text_input,
+    tooltip,
 };
 use iced::{Center, ContentFit, Element, Fill, Task, task};
 use std::collections::HashSet;
+use std::ops::Range;
 
-/// Fetch pages of the site until this many comics are there
-const PAGE_SIZE: usize = 12;
-const GRID: &str = "grid";
+/// Comics on a page of the grid, also the least that scrolling adds
+const GRID_PAGE: usize = 12;
+/// Comics on a page of the list
+const LIST_PAGE: usize = 24;
+const RESULTS: &str = "results";
+/// How far below the window the end may be, in pixels, when more is loaded
+const NEAR_END: f32 = 500.0;
+/// Below this width the search gets a row of its own
+const NARROW: f32 = 960.0;
 
 /// The earliest year, and the lowest and highest issue
 type Filters = [Option<u32>; 3];
 
-/// A page on its way
+/// Comics on their way
 pub struct Load {
     id: u64,
     feed: FeedSource,
     filters: Filters,
-    starts: Vec<u32>,
+    /// They replace those that are there
+    fresh: bool,
+    /// The page to turn to
+    page: usize,
     _task: task::Handle,
 }
 
 pub struct Browse {
-    /// The feed whose page is shown, with which filters
+    pub view: ViewMode,
+    /// The feed that is shown, with which filters
     feed: FeedSource,
     filters: Filters,
+    /// All that was fetched of the feed. Pages are parts of it, so turning back needs
+    /// no request.
     pub comics: Vec<ComicResult>,
     /// For each comic
     owned: Vec<Option<Owned>>,
-    /// The page of the site that each page up to this one starts from: filters, and
-    /// posts that are no comics, make them differ
-    starts: Vec<u32>,
-    /// The one the next page starts from, unless this is the last
-    next: Option<u32>,
+    /// The page of the site to go on from
+    next: u32,
+    /// The feed has nothing past `comics`
+    end: bool,
+    /// The page shown, from 1; 0 before anything is loaded
+    page: usize,
+    /// The load that last brought comics
+    grown: u64,
     pub loading: Option<Load>,
+    /// How far down the results are scrolled, in pixels
+    offset: f32,
+    /// The first comic on screen
+    top: usize,
+    /// The comics on screen and around it, whose covers are loaded
+    near: Range<usize>,
     pub query: String,
     /// The text of the filters
     pub typed: [String; 3],
+    pub filters_open: bool,
 }
 
 impl Browse {
     pub fn new(config: &AppConfig) -> Self {
         Self {
+            view: config.view,
             feed: FeedSource::Latest,
             filters: Filters::default(),
             comics: Vec::new(),
             owned: Vec::new(),
-            starts: Vec::new(),
-            next: None,
+            next: 1,
+            end: false,
+            page: 0,
+            grown: 0,
             loading: None,
+            offset: 0.0,
+            top: 0,
+            near: 0..0,
             query: String::new(),
             typed: [config.date, config.min, config.max].map(|n| n.map(|n| n.to_string()).unwrap_or_default()),
+            filters_open: false,
         }
     }
 
@@ -72,13 +105,66 @@ impl Browse {
     fn target(&self) -> &FeedSource {
         self.loading.as_ref().map_or(&self.feed, |l| &l.feed)
     }
+
+    /// How many filters the comics shown, or on their way, had to pass
+    fn filter_count(&self) -> usize {
+        self.loading.as_ref().map_or(&self.filters, |l| &l.filters).iter().flatten().count()
+    }
+
+    fn page_size(&self) -> usize {
+        if self.view == ViewMode::List { LIST_PAGE } else { GRID_PAGE }
+    }
+
+    /// The comics of this page, or all of them if they scroll
+    pub fn shown(&self) -> Range<usize> {
+        let len = self.comics.len();
+        match self.view {
+            ViewMode::Scroll => 0..len,
+            _ => (self.page.saturating_sub(1) * self.page_size()).min(len)..(self.page * self.page_size()).min(len),
+        }
+    }
+
+    fn has_next(&self) -> bool {
+        self.page > 0 && (!self.end || self.shown().end < self.comics.len())
+    }
+
+    /// Go to `page` if there is any of it, and to its top
+    fn show_page(&mut self, page: usize) -> Task<Message> {
+        if page > 1 && (page - 1) * self.page_size() >= self.comics.len() {
+            return Task::none();
+        }
+        self.page = page;
+        self.offset = 0.0;
+        self.near = self.shown();
+        self.top = self.near.start;
+        self.scroll_back()
+    }
+
+    /// Scroll to where the results were, such as after another view was up
+    pub fn scroll_back(&self) -> Task<Message> {
+        operation::scroll_to(RESULTS, scrollable::AbsoluteOffset { x: 0.0, y: self.offset })
+    }
+
+    /// The covers to have in memory
+    pub fn covers(&self) -> impl Iterator<Item = &str> {
+        let near = if self.view == ViewMode::List { 0..0 } else { self.near.clone() };
+        self.comics.get(near).unwrap_or_default().iter().filter_map(|c| c.thumbnail_url.as_deref())
+    }
+}
+
+/// Which of `len` comics in rows of one height are on screen, or up to a screen away.
+/// The results are `content` high, and `height` of that shows from `y` on.
+fn near(y: f32, height: f32, content: f32, len: usize) -> Range<usize> {
+    let at = |y: f32| y.max(0.0) / content.max(1.0) * len as f32;
+    let end = (at(y + 2.0 * height).ceil() as usize).min(len);
+    (at(y - height) as usize).min(end)..end
 }
 
 impl App {
     pub fn open_feed(&mut self, feed: FeedSource) -> Task<Message> {
         self.view = View::Browse;
         let filters = [0, 1, 2].map(|i| self.browse.typed[i].parse().ok());
-        self.load_feed(feed, filters, vec![1])
+        self.fetch_feed(feed, filters, true, 1)
     }
 
     pub fn search(&mut self) -> Task<Message> {
@@ -93,42 +179,103 @@ impl App {
     }
 
     pub fn previous_page(&mut self) -> Task<Message> {
-        let mut starts = self.browse.starts.clone();
-        starts.pop();
-        if starts.is_empty() {
+        if self.browse.page < 2 || self.browse.loading.is_some() || self.browse.view == ViewMode::Scroll {
             return Task::none();
         }
-        self.load_feed(self.browse.feed.clone(), self.browse.filters, starts)
+        let top = self.browse.show_page(self.browse.page - 1);
+        Task::batch([top, self.load_covers()])
     }
 
+    /// The next page, or the rest of this one if it came up short. Scrolling adds to it.
     pub fn next_page(&mut self) -> Task<Message> {
-        let Some(next) = self.browse.next else { return Task::none() };
-        let starts = [&self.browse.starts[..], &[next]].concat();
-        self.load_feed(self.browse.feed.clone(), self.browse.filters, starts)
+        let browse = &self.browse;
+        if browse.loading.is_some() || !browse.has_next() {
+            return Task::none();
+        }
+        let short = !browse.end && browse.comics.len() < browse.page * browse.page_size();
+        match browse.view {
+            ViewMode::Scroll => self.fetch_feed(browse.feed.clone(), browse.filters, false, 1),
+            _ => self.turn_to(browse.page + usize::from(!short)),
+        }
     }
 
-    /// Load the page that starts from the last of `starts`, instead of one on its way
-    fn load_feed(&mut self, feed: FeedSource, filters: Filters, starts: Vec<u32>) -> Task<Message> {
-        let id = self.next_id();
-        let from = starts.last().copied().unwrap_or(1);
-        // New posts push old ones onto the next page
-        let seen: HashSet<String> = match starts.len() > self.browse.starts.len() && feed == self.browse.feed {
-            true => self.browse.comics.iter().map(|c| c.page_url.clone()).collect(),
-            false => HashSet::new(),
+    /// Show what there is of a page, and fetch what it lacks
+    fn turn_to(&mut self, page: usize) -> Task<Message> {
+        let browse = &mut self.browse;
+        let shown = if page == browse.page { Task::none() } else { browse.show_page(page) };
+        let whole = browse.end || browse.comics.len() >= page * browse.page_size();
+        let rest = match whole {
+            true => Task::none(),
+            false => self.fetch_feed(self.browse.feed.clone(), self.browse.filters, false, page),
         };
+        Task::batch([shown, self.load_covers(), rest])
+    }
+
+    /// Switch the view, and stay near the comic that is on top
+    pub fn set_view(&mut self, view: ViewMode) -> Task<Message> {
+        if view == self.browse.view {
+            return Task::none();
+        }
+        self.browse.view = view;
+        match self.browse.loading.take() {
+            // It was to fill a page of another size
+            Some(load) if load.fresh => return self.fetch_feed(load.feed, load.filters, true, 1),
+            _ if self.browse.page == 0 => return Task::none(),
+            _ => {}
+        }
+        let (top, len) = (self.browse.top, self.browse.comics.len());
+        if view != ViewMode::Scroll {
+            self.browse.page = 0;
+            return self.turn_to(top / self.browse.page_size() + 1);
+        }
+        self.browse.page = 1;
+        self.browse.near = top..(top + 2 * GRID_PAGE).min(len);
+        // The height is not known yet. This far down, the comic is on screen.
+        let y = top as f32 / len.max(1) as f32;
+        let there = operation::snap_to(RESULTS, scrollable::RelativeOffset { x: 0.0, y });
+        Task::batch([there, self.load_covers()])
+    }
+
+    /// The results show from `y` on, `height` of all their `content`
+    pub fn scrolled(&mut self, y: f32, height: f32, content: f32) -> Task<Message> {
+        let browse = &mut self.browse;
+        let shown = browse.shown();
+        browse.offset = y;
+        browse.top = shown.start + near(y, 0.0, content, shown.len()).start;
+        let near = near(y, height, content, shown.len());
+        let near = shown.start + near.start..shown.start + near.end;
+        if near == browse.near {
+            return Task::none();
+        }
+        browse.near = near;
+        self.load_covers()
+    }
+
+    /// Fetch comics until `page` is whole, instead of what is on its way. If `fresh`,
+    /// from the start of the feed, or else from where the last ones ended.
+    fn fetch_feed(&mut self, feed: FeedSource, filters: Filters, fresh: bool, page: usize) -> Task<Message> {
+        let id = self.next_id();
+        let browse = &self.browse;
+        let (from, there) = if fresh { (1, &[][..]) } else { (browse.next, &browse.comics[..]) };
+        let need = match browse.view {
+            ViewMode::Scroll => GRID_PAGE,
+            _ => (page * browse.page_size()).saturating_sub(there.len()),
+        };
+        // New posts push old ones onto the next page
+        let seen: HashSet<String> = there.iter().map(|c| c.page_url.clone()).collect();
         let (client, source) = (self.client.clone(), feed.clone());
         let fetch = async move {
             let [year, min, max] = filters;
             let keep = |c: &ComicResult| filter::matches(&c.title, year, min, max);
-            let result = scraper::gather(from, PAGE_SIZE, seen, keep, |page| scraper::fetch_feed(&client, &source, page)).await;
+            let result = scraper::gather(from, need, seen, keep, |page| scraper::fetch_feed(&client, &source, page)).await;
             Message::Feed { id, result }
         };
         let (task, handle) = Task::future(fetch).abortable();
-        self.browse.loading = Some(Load { id, feed, filters, starts, _task: handle.abort_on_drop() });
+        self.browse.loading = Some(Load { id, feed, filters, fresh, page, _task: handle.abort_on_drop() });
         task
     }
 
-    /// An error leaves the page that is shown
+    /// An error leaves what is shown
     pub fn show_feed(&mut self, id: u64, result: Result<Batch>) -> Task<Message> {
         let Some(load) = self.browse.loading.take_if(|l| l.id == id) else { return Task::none() };
         let batch = match result {
@@ -138,33 +285,44 @@ impl App {
                 return Task::none();
             }
         };
-        if batch.comics.is_empty() && batch.end && load.starts.len() > 1 {
-            // The page before was the last one
-            self.browse.next = None;
-            return Task::none();
+        let browse = &mut self.browse;
+        if !batch.comics.is_empty() {
+            browse.grown = id;
         }
-        self.browse.next = (!batch.end).then_some(batch.next);
-        self.browse.feed = load.feed;
-        self.browse.filters = load.filters;
-        self.browse.starts = load.starts;
-        self.browse.comics = batch.comics;
+        (browse.next, browse.end) = (batch.next, batch.end);
+        let scroll = if load.fresh {
+            (browse.feed, browse.filters, browse.comics) = (load.feed, load.filters, batch.comics);
+            browse.show_page(1)
+        } else {
+            browse.comics.extend(batch.comics);
+            if load.page != browse.page {
+                browse.show_page(load.page)
+            } else {
+                // The new ones are right below the window
+                browse.near.end = browse.shown().end;
+                // A dragged scrollbar keeps its place in relation to the height, which grew
+                browse.scroll_back()
+            }
+        };
         self.mark_owned();
-        let top = operation::scroll_to(GRID, scrollable::AbsoluteOffset { x: 0.0, y: 0.0 });
-        Task::batch([top, self.load_covers()])
+        Task::batch([scroll, self.load_covers()])
     }
 
-    /// Look up anew which comics of the page are owned
+    /// Look up anew which comics are owned
     pub fn mark_owned(&mut self) {
         self.browse.owned = self.browse.comics.iter().map(|c| self.owned(&c.title, &c.page_url)).collect();
     }
 }
 
 pub fn view(app: &App) -> Element<'_, Action> {
-    let browse = &app.browse;
-    column![controls(browse), container(results(app)).height(Fill), pages(browse)].into()
+    responsive(|size| {
+        let results = container(results(app)).height(Fill);
+        column![controls(&app.browse, size.width < NARROW), results, status(&app.browse)].into()
+    })
+    .into()
 }
 
-fn controls(browse: &Browse) -> Element<'_, Action> {
+fn controls(browse: &Browse, narrow: bool) -> Element<'_, Action> {
     let feeds = FeedSource::TABS.iter().map(|feed| {
         let style = theme::tab(browse.target() == feed);
         button(text(feed.label()).size(14)).padding([6, 12]).style(style).on_press(Action::Feed(feed.clone())).into()
@@ -175,67 +333,128 @@ fn controls(browse: &Browse) -> Element<'_, Action> {
         .style(theme::input)
         .padding([7, 12])
         .size(14);
-    let filter = |index: usize, hint: &'static str, width: f32| {
+    let count = browse.filter_count();
+    let label = if count > 0 { format!("Filters ({count})") } else { "Filters".to_string() };
+    let toggle = button(text(label).size(14))
+        .padding([6, 12])
+        .style(theme::toggle(browse.filters_open, count > 0))
+        .on_press(Action::ToggleFilters);
+    let views = [("Scroll", ViewMode::Scroll), ("Grid", ViewMode::Grid), ("List", ViewMode::List)].map(|(label, view)| {
+        let style = theme::nav(browse.view == view);
+        button(text(label).size(13)).padding([6, 10]).style(style).on_press(Action::ViewAs(view)).into()
+    });
+    let (feeds, views) = (row(feeds).spacing(4), row(views).spacing(2));
+    let mut controls = match narrow {
+        false => column![row![feeds, search, toggle, views].spacing(14).align_y(Center)],
+        true => {
+            column![row![feeds, space().width(Fill), views].align_y(Center), row![search, toggle].spacing(14).align_y(Center)]
+        }
+    };
+    if browse.filters_open {
+        controls = controls.push(filters(browse));
+    }
+    controls.spacing(10).padding([12, 20]).into()
+}
+
+fn filters(browse: &Browse) -> Element<'_, Action> {
+    let filter = |index: usize, hint: &'static str| {
         text_input(hint, &browse.typed[index])
             .on_input(move |value| Action::Filter(index, value))
             .on_submit(Action::ApplyFilters)
             .style(theme::input)
             .padding([5, 10])
             .size(13)
-            .width(width)
+            .width(100)
     };
     let small = |label, action| button(text(label).size(13)).padding([5, 12]).style(theme::secondary).on_press(action);
-    let filters = row![
-        text("Filters").size(13).color(theme::MUTED),
-        filter(0, "From year", 100.0),
-        filter(1, "Issue from", 100.0),
-        filter(2, "Issue to", 100.0),
+    row![
+        filter(0, "From year"),
+        filter(1, "Issue from"),
+        filter(2, "Issue to"),
         small("Apply", Action::ApplyFilters),
         small("Clear", Action::ClearFilters),
-    ];
-    column![row![row(feeds).spacing(4), search].spacing(16).align_y(Center), filters.spacing(8).align_y(Center),]
-        .spacing(10)
-        .padding([12, 20])
-        .into()
+    ]
+    .spacing(8)
+    .align_y(Center)
+    .into()
 }
 
 fn results(app: &App) -> Element<'_, Action> {
     let browse = &app.browse;
     if browse.comics.is_empty() {
-        let note = match (&browse.loading, browse.starts.is_empty(), browse.next) {
-            (Some(_), ..) => "Loading...",
-            (None, true, _) => "Nothing loaded",
-            (None, false, None) => "No comics found",
-            (None, false, Some(_)) => "No comics match so far. Next looks further.",
+        let (note, act) = match (&browse.loading, browse.page, browse.end) {
+            (Some(_), ..) => ("Loading...", None),
+            (None, 0, _) => ("Nothing loaded", Some(("Try again", Action::Feed(browse.feed.clone())))),
+            (None, _, true) => ("No comics found", None),
+            (None, _, false) => ("No comics match so far", Some(("Look further", Action::NextPage))),
         };
-        let mut content = column![text(note).color(theme::MUTED)].spacing(12).align_x(Center);
-        if browse.loading.is_none() && browse.starts.is_empty() {
-            let retry = Action::Feed(browse.feed.clone());
-            content = content.push(button("Try again").style(theme::secondary).on_press(retry));
-        }
-        return center(content).into();
+        let act = act.map(|(label, action)| button(label).style(theme::secondary).on_press(action));
+        return center(column![text(note).color(theme::MUTED)].push(act).spacing(12).align_x(Center)).into();
     }
-    let cards = browse.comics.iter().zip(&browse.owned).enumerate().map(|(index, (comic, owned))| card(app, index, comic, owned));
-    let cards = grid(cards).fluid(220).spacing(14).height(grid::aspect_ratio(220, 390));
-    scrollable(container(cards).padding([4, 20])).id(GRID).width(Fill).height(Fill).into()
+    let shown = browse.shown();
+    let comics = browse.comics.iter().zip(&browse.owned).enumerate().skip(shown.start).take(shown.len());
+    let mut content = match browse.view {
+        ViewMode::List => column![column(comics.map(|(index, (comic, owned))| line(index, comic, owned))).spacing(4)],
+        _ => {
+            let cards = comics.map(|(index, (comic, owned))| card(app, index, comic, owned));
+            column![grid(cards).fluid(220).spacing(14).height(grid::aspect_ratio(220, 390))]
+        }
+    };
+    if browse.view == ViewMode::Scroll {
+        content = content.push(more(browse));
+    }
+    scrollable(content.padding([4, 20]))
+        .id(RESULTS)
+        .on_scroll(|v| Action::Scrolled {
+            y: v.absolute_offset().y,
+            height: v.bounds().height,
+            content: v.content_bounds().height,
+        })
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+/// The end of the scrolled results, which loads more as it comes near. After an error,
+/// or if nothing new matched, that is left to its button.
+fn more(browse: &Browse) -> Element<'_, Action> {
+    let note = |line| text(line).size(13).color(theme::MUTED).into();
+    let end: Element<'_, Action> = match (&browse.loading, browse.end) {
+        (Some(_), _) => note("Loading..."),
+        (None, true) => note("That is all"),
+        (None, false) => button(text("Load more").size(13)).style(theme::secondary).on_press(Action::NextPage).into(),
+    };
+    sensor(container(end).center_x(Fill).center_y(56)).key(browse.grown).anticipate(NEAR_END).on_show(|_| Action::NextPage).into()
+}
+
+/// The year and size, as far as they are known
+fn facts(comic: &ComicResult) -> Element<'_, Action> {
+    let facts: Vec<&str> = [&comic.year, &comic.size].into_iter().flatten().map(String::as_str).collect();
+    text(facts.join("  |  ")).size(12).color(theme::MUTED).into()
 }
 
 fn card<'a>(app: &'a App, index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> Element<'a, Action> {
-    let facts: Vec<&str> = [&comic.year, &comic.size].into_iter().flatten().map(String::as_str).collect();
-    let facts = text(facts.join("  |  ")).size(12).color(theme::MUTED);
     let content = column![
         cover(app, comic.thumbnail_url.as_deref()),
-        container(text(&comic.title).size(14)).height(38).clip(true),
-        row![facts, space().width(Fill)].push(owned.as_ref().map(badge)).height(20).align_y(Center),
+        container(title(&comic.title, 2)).height(38),
+        row![facts(comic), space().width(Fill)].push(owned.as_ref().map(badge)).height(20).align_y(Center),
     ];
     button(content.spacing(6)).padding(8).width(Fill).height(Fill).style(theme::card).on_press(Action::Open(index)).into()
 }
 
-/// The cover at `url` in all the space there is, or a placeholder for it
+/// A comic in the list
+fn line<'a>(index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> Element<'a, Action> {
+    let number = text(index + 1).size(12).color(theme::MUTED).width(32);
+    let content = row![number, title(&comic.title, 1)].push(owned.as_ref().map(badge)).push(facts(comic));
+    let content = content.spacing(12).align_y(Center);
+    button(content).padding([8, 12]).width(Fill).style(theme::card).on_press(Action::Open(index)).into()
+}
+
+/// The cover at `url` as a whole in the space there is, or a placeholder for it
 pub fn cover<'a>(app: &'a App, url: Option<&str>) -> Element<'a, Action> {
     let note = match url.and_then(|url| app.cover(url)) {
         Some(Cover::Ready(handle)) => {
-            return image(handle).content_fit(ContentFit::Cover).border_radius(6).width(Fill).height(Fill).into();
+            return image(handle).content_fit(ContentFit::Contain).border_radius(6).width(Fill).height(Fill).into();
         }
         Some(Cover::Loading { .. }) => "Loading cover",
         Some(Cover::Failed) | None => "No cover",
@@ -253,20 +472,41 @@ pub fn badge(owned: &Owned) -> Element<'_, Action> {
     tooltip(badge, reason, tooltip::Position::Top).into()
 }
 
-fn pages(browse: &Browse) -> Element<'_, Action> {
+/// What is shown, and the buttons to turn pages
+fn status(browse: &Browse) -> Element<'_, Action> {
+    let scroll = browse.view == ViewMode::Scroll;
+    let shown = match &browse.loading {
+        Some(load) if load.fresh || scroll => format!("Loading {}...", load.feed.label()),
+        Some(load) => format!("Loading {}, page {}...", load.feed.label(), load.page),
+        None if browse.page == 0 => String::new(),
+        None if scroll => format!("{}, {} comics", browse.feed.label(), browse.comics.len()),
+        None => format!("{}, page {}", browse.feed.label(), browse.page),
+    };
+    let shown = container(text(shown).size(13).color(theme::MUTED)).center_x(Fill);
+    if scroll {
+        return shown.padding([6, 20]).style(theme::bar).into();
+    }
     let idle = browse.loading.is_none();
     let turn = |label, action, possible: bool| {
         button(text(label).size(14)).padding([6, 16]).style(theme::secondary).on_press_maybe((idle && possible).then_some(action))
     };
-    let shown = match &browse.loading {
-        Some(load) => format!("Loading {}, page {}...", load.feed.label(), load.starts.len()),
-        None if browse.starts.is_empty() => String::new(),
-        None => format!("{}, page {}", browse.feed.label(), browse.starts.len()),
-    };
-    let bar = row![
-        turn("Prev", Action::PreviousPage, browse.starts.len() > 1),
-        container(text(shown).size(13).color(theme::MUTED)).center_x(Fill),
-        turn("Next", Action::NextPage, browse.next.is_some()),
-    ];
+    let bar =
+        row![turn("Prev", Action::PreviousPage, browse.page > 1), shown, turn("Next", Action::NextPage, browse.has_next()),];
     container(bar.align_y(Center)).padding([10, 20]).style(theme::bar).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_are_loaded_around_the_screen() {
+        // 100 comics, 10 pixels each, in a window of 100
+        assert_eq!(near(0.0, 100.0, 1000.0, 100), 0..20);
+        assert_eq!(near(500.0, 100.0, 1000.0, 100), 40..70);
+        assert_eq!(near(900.0, 100.0, 1000.0, 100), 80..100);
+        // Nothing there, or a layout that is out of date
+        assert_eq!(near(0.0, 100.0, 0.0, 0), 0..0);
+        assert_eq!(near(900.0, 100.0, 100.0, 5), 5..5);
+    }
 }

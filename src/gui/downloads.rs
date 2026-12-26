@@ -3,8 +3,10 @@
 
 use super::state::{Action, App, Message};
 use super::theme;
-use crate::config;
+use crate::config::{self, NotifyMode};
 use crate::download::{self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, Outcome, format_bytes};
+use crate::notify::{self, Notice};
+use crate::peek;
 use crate::rsync::{self, SyncState};
 use futures_util::{Stream, StreamExt, stream};
 use iced::futures::channel::mpsc;
@@ -36,6 +38,15 @@ impl DownloadTask {
     fn is_unfinished(&self) -> bool {
         use DownloadStatus::{Choosing, Downloading, Extracting, Pending};
         matches!(self.status, Pending | Choosing | Downloading | Extracting)
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.status == DownloadStatus::Completed
+    }
+
+    fn can_retry(&self) -> bool {
+        use DownloadStatus::{Cancelled, Failed, LinksSaved};
+        matches!(self.status, Failed | Cancelled | LinksSaved)
     }
 
     fn can_sync(&self) -> bool {
@@ -95,7 +106,7 @@ impl App {
             tasks.push(task);
         }
         self.downloads = tasks;
-        self.record();
+        self.record(&[]);
     }
 
     fn can_rsync(&self) -> bool {
@@ -123,7 +134,7 @@ impl App {
             started.push(Task::stream(events.map(move |event| Message::Download { id, event })));
         }
         if !started.is_empty() {
-            self.record();
+            self.record(&[]);
         }
         Task::batch(started)
     }
@@ -135,13 +146,21 @@ impl App {
         let auto_sync = self.syncs_itself();
         let Some(task) = self.downloads.iter_mut().find(|t| t.id == id) else { return self.start_downloads() };
         let progress = matches!(event, DownloadEvent::Progress { .. });
-        if task.apply(event) == Some(true) && auto_sync {
-            task.sync = SyncState::Queued;
-        }
+        let ended = task.apply(event);
         if progress {
             return Task::none();
         }
-        self.record();
+        if let Some(ok) = ended {
+            let will_sync = ok && auto_sync;
+            if will_sync {
+                task.sync = SyncState::Queued;
+            }
+            self.batch.downloaded(id, ok, will_sync);
+            if !will_sync {
+                self.notify_download(id, ok, None);
+            }
+        }
+        self.record(&[]);
         Task::batch([self.start_downloads(), self.start_sync()])
     }
 
@@ -156,7 +175,85 @@ impl App {
                 task.discard_partial();
             }
         }
-        self.record();
+        self.record(&[]);
+    }
+
+    /// Whether it has ended for good: one that was cancelled may still save its file, or
+    /// leave a partial one to remove
+    fn has_stopped(&self, task: &DownloadTask) -> bool {
+        !task.is_unfinished() && !self.active.iter().any(|a| a.id == task.id)
+    }
+
+    fn can_clear(&self, task: &DownloadTask) -> bool {
+        self.has_stopped(task) && !matches!(task.sync, SyncState::Queued | SyncState::Syncing)
+    }
+
+    /// Queue a download that failed or was cancelled again. A partial file that is
+    /// still there is gone on with.
+    pub fn retry(&mut self, id: u64) -> Task<Message> {
+        let Some(index) = self.downloads.iter().position(|t| t.id == id && t.can_retry() && self.has_stopped(t)) else {
+            return Task::none();
+        };
+        let task = &mut self.downloads[index];
+        task.status = DownloadStatus::Pending;
+        (task.error, task.links_file) = (None, None);
+        task.mirrors.clear();
+        if task.options.resume.is_none() {
+            (task.bytes_downloaded, task.total_bytes) = (0, 0);
+        }
+        self.record(&[]);
+        self.start_downloads()
+    }
+
+    /// Take the downloads that `which` picks off the list, unless something still
+    /// happens to them. The history keeps them, but not their partial files.
+    pub fn clear(&mut self, which: impl Fn(&DownloadTask) -> bool) {
+        let cleared: Vec<u64> = self.downloads.iter().filter(|t| which(t) && self.can_clear(t)).map(|t| t.id).collect();
+        if cleared.is_empty() {
+            return;
+        }
+        for task in self.downloads.iter_mut().filter(|t| cleared.contains(&t.id)) {
+            task.discard_partial();
+        }
+        // As they are now, before they leave the list
+        self.record(&cleared);
+        self.downloads.retain(|t| !cleared.contains(&t.id));
+    }
+
+    /// Those that go on, and the ended ones that are listed, each from the last on
+    fn listed(&self) -> impl Iterator<Item = &DownloadTask> {
+        let newest = || self.downloads.iter().rev();
+        newest().filter(|t| t.is_unfinished()).chain(newest().filter(|t| !t.is_unfinished()).take(RECENT))
+    }
+
+    /// Look which downloads have pages. Not for `view`, as it asks the file system.
+    pub fn find_peekable(&mut self) {
+        self.peekable = self.listed().filter(|t| peek::files(t).is_ok()).map(|t| t.id).collect();
+    }
+
+    fn notify_download(&mut self, id: u64, ok: bool, synced: Option<bool>) {
+        if !self.config.notifications || self.config.notify_mode != NotifyMode::PerDownload {
+            return;
+        }
+        if let Some(task) = self.downloads.iter().find(|t| t.id == id) {
+            self.notices.push(notify::item(&task.title, ok, synced));
+        }
+    }
+
+    /// What there is to tell. The downloads are summed up once none is running or
+    /// waiting, and their automatic syncs have ended.
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        use DownloadStatus::{Downloading, Extracting, Pending};
+        let busy = !self.active.is_empty()
+            || self.batch.is_syncing()
+            || self.downloads.iter().any(|t| matches!(t.status, Pending | Downloading | Extracting));
+        if !busy {
+            let summary = self.batch.take();
+            if self.config.notifications && self.config.notify_mode == NotifyMode::QueueComplete {
+                self.notices.extend(summary);
+            }
+        }
+        std::mem::take(&mut self.notices)
     }
 
     /// Queue all finished downloads that are neither synced nor on their way
@@ -167,7 +264,7 @@ impl App {
         for task in self.downloads.iter_mut().filter(|t| t.can_sync()) {
             task.sync = SyncState::Queued;
         }
-        self.record();
+        self.record(&[]);
     }
 
     /// Start the next queued rsync if none is running
@@ -183,19 +280,23 @@ impl App {
         let push = async move { Message::Synced { id, result: rsync::push(&config, own, &files).await } };
         let (push, handle) = Task::future(push).abortable();
         self.syncing = Some(handle);
-        self.record();
+        self.record(&[]);
         push
     }
 
     pub fn finish_sync(&mut self, id: u64, result: Result<(), String>) {
         self.syncing = None;
+        let ok = result.is_ok();
+        if self.batch.synced(id, ok) {
+            self.notify_download(id, true, Some(ok));
+        }
         if let Some(task) = self.downloads.iter_mut().find(|t| t.id == id) {
             task.sync = match result {
                 Ok(()) => SyncState::Synced,
                 Err(why) => SyncState::Failed(why),
             };
         }
-        self.record();
+        self.record(&[]);
     }
 
     /// Stop the downloads because the app quits: they leave their partial files,
@@ -222,15 +323,18 @@ impl App {
         if !(stopped && task.status != DownloadStatus::Cancelled) && task.apply(event) == Some(true) && auto_sync {
             task.sync = SyncState::Queued;
         }
-        self.record();
+        self.record(&[]);
     }
 }
 
 pub fn view(app: &App) -> Element<'_, Action> {
-    let (unfinished, ended): (Vec<_>, Vec<_>) = app.downloads.iter().rev().partition(|t| t.is_unfinished());
     let mut bar = row![text("Downloads").size(18).width(Fill)].spacing(12).align_y(Center);
     if !app.history.is_recorded() {
         bar = bar.push(text("Not recorded in the history").size(13).color(theme::DANGER));
+    }
+    if !app.downloads.is_empty() {
+        let clear = app.downloads.iter().any(|t| t.is_finished() && app.can_clear(t)).then_some(Action::ClearFinished);
+        bar = bar.push(button(text("Clear finished").size(14)).padding([7, 16]).style(theme::secondary).on_press_maybe(clear));
     }
     if app.can_rsync() {
         let waiting = app.downloads.iter().filter(|t| t.can_sync()).count();
@@ -246,8 +350,8 @@ pub fn view(app: &App) -> Element<'_, Action> {
     if app.downloads.is_empty() {
         return column![bar, center(text("No downloads yet").color(theme::MUTED))].into();
     }
-    let hidden = ended.len().saturating_sub(RECENT);
-    let mut list = column(unfinished.into_iter().chain(ended.into_iter().take(RECENT)).map(|t| entry(app, t))).spacing(10);
+    let hidden = app.downloads.len() - app.listed().count();
+    let mut list = column(app.listed().map(|t| entry(app, t))).spacing(10);
     if hidden > 0 {
         list = list.push(text(format!("{hidden} older downloads are not shown")).size(13).color(theme::MUTED));
     }
@@ -304,6 +408,15 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
     }
     if task.is_unfinished() {
         entry = entry.push(act("Cancel", Action::Cancel(task.id)));
+    }
+    if app.peekable.contains(&task.id) {
+        entry = entry.push(act("Peek", Action::Peek(task.id)));
+    }
+    if task.can_retry() && app.has_stopped(task) {
+        entry = entry.push(act("Retry", Action::Retry(task.id)));
+    }
+    if app.can_clear(task) {
+        entry = entry.push(act("Dismiss", Action::Dismiss(task.id)));
     }
     container(entry).padding(14).width(Fill).style(theme::panel).into()
 }

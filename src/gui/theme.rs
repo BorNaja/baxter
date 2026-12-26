@@ -12,6 +12,8 @@ pub const DANGER: Color = color!(0xf07178);
 pub const KOMGA: Color = color!(0x6fb3f2);
 const TEXT: Color = color!(0xe6e9ef);
 const BACKGROUND: Color = color!(0x13161b);
+/// Text of a button that does nothing now: dim, but legible
+const DISABLED: Color = color!(0x737e90);
 const SURFACE: Color = color!(0x1b1f26);
 const RAISED: Color = color!(0x252b35);
 const LINE: Color = color!(0x303845);
@@ -34,7 +36,26 @@ fn filled(background: Color, text_color: Color, line: Color) -> button::Style {
     button::Style { background: Some(background.into()), text_color, border: outline(line), ..button::Style::default() }
 }
 
-/// The active one of a row of views or feeds stands out
+/// The active one of a row of views is raised, which leaves the accent to the feeds
+pub fn nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| match status {
+        _ if active => filled(RAISED, TEXT, LINE),
+        button::Status::Hovered | button::Status::Pressed => filled(Color::TRANSPARENT, TEXT, LINE),
+        _ => filled(Color::TRANSPARENT, MUTED, Color::TRANSPARENT),
+    }
+}
+
+/// Opens and closes a part of the view. In the accent's color if something in it is set.
+pub fn toggle(open: bool, set: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let line = if hovered { MUTED } else { LINE };
+        let (text, line) = if set { (ACCENT, ACCENT) } else { (TEXT, line) };
+        filled(if open || hovered { RAISED } else { SURFACE }, text, line)
+    }
+}
+
+/// The active one of a row of feeds stands out
 pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| match status {
         _ if active => filled(ACCENT, ON_ACCENT, ACCENT),
@@ -55,7 +76,7 @@ pub fn secondary(_: &Theme, status: button::Status) -> button::Style {
     match status {
         button::Status::Active => filled(RAISED, TEXT, LINE),
         button::Status::Hovered | button::Status::Pressed => filled(RAISED, TEXT, MUTED),
-        button::Status::Disabled => filled(SURFACE, LINE, LINE),
+        button::Status::Disabled => filled(BACKGROUND, DISABLED, LINE),
     }
 }
 
@@ -71,9 +92,9 @@ pub fn panel(_: &Theme) -> container::Style {
     container::Style::default().background(SURFACE).border(outline(LINE))
 }
 
-/// Where a cover is still to appear
+/// Where a cover is still to appear, on the surface around it
 pub fn placeholder(_: &Theme) -> container::Style {
-    container::Style::default().background(RAISED).border(border::rounded(6)).color(MUTED)
+    container::Style::default().border(border::rounded(6).width(1).color(LINE)).color(MUTED)
 }
 
 pub fn bar(_: &Theme) -> container::Style {
@@ -82,6 +103,11 @@ pub fn bar(_: &Theme) -> container::Style {
 
 pub fn error_bar(_: &Theme) -> container::Style {
     container::Style::default().background(color!(0x3a1f24)).color(color!(0xffc9cd))
+}
+
+/// An overlay that hides all behind it
+pub fn page(_: &Theme) -> container::Style {
+    container::Style::default().background(BACKGROUND)
 }
 
 /// Over the page behind an overlay

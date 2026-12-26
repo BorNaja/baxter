@@ -126,7 +126,7 @@ impl App {
             // The page has a single book by now
             None => self.downloads.push(DownloadTask::queued(page.id, page.title, page.url, page.options, self.vine.as_ref())),
         }
-        self.record();
+        self.record(&[]);
         self.start_downloads()
     }
 

@@ -51,7 +51,18 @@ serde_json = "1"
 shlex = "2"
 
 # GUI
-iced = { version = "0.14", features = ["tokio", "image-without-codecs"] }
+# Without `tiny-skia`, the software renderer: it loads Xlib as soon as the program starts, also for a subcommand
+iced = { version = "0.14", default-features = false, features = [
+    "advanced",
+    "crisp",
+    "image-without-codecs",
+    "linux-theme-detection",
+    "tokio",
+    "wayland",
+    "web-colors",
+    "wgpu",
+    "x11",
+] }
 
 [profile.release]
 opt-level = 3
