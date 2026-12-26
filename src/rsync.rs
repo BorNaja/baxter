@@ -1,11 +1,13 @@
 //! Pushing finished downloads elsewhere with the system `rsync`.
 
 use crate::config::{self, AppConfig};
+use crate::ownership::date;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
 /// Fail instead of waiting for a password or a host key to be confirmed
@@ -83,13 +85,22 @@ pub fn root(configured: PathBuf, own: PathBuf, files: &[PathBuf]) -> PathBuf {
     if files.iter().all(|f| relative(&configured, f).is_some()) { configured } else { own }
 }
 
+/// What a file at the destination is renamed with before another takes its name, from
+/// seconds since 1970, in UTC
+fn backup_suffix(seconds: u64) -> String {
+    let (hour, minute, second) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    format!(".bak-{}-{hour:02}{minute:02}{second:02}", date(seconds).replace('-', ""))
+}
+
 /// The arguments of one run; `files` are relative to its directory
 fn arguments(config: &AppConfig, files: &[PathBuf]) -> Result<Vec<OsString>, String> {
     let destination = config.rsync_destination.trim();
     let extra = split_args(&config.rsync_extra_args)?;
     let mut args: Vec<OsString> = vec!["-aR".into()];
     if config.rsync_delete_local {
-        args.push("--remove-source-files".into());
+        // What is there may be the only copy of another comic that had the same name
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        args.extend(["--remove-source-files".into(), "--backup".into(), format!("--suffix={}", backup_suffix(now)).into()]);
     }
     if kind(destination) != Kind::Local {
         args.push(IO_TIMEOUT.into());
@@ -303,7 +314,11 @@ mod tests {
     fn builds_arguments() {
         let file = "./Void Rivals (2023)/issue 1.cbz";
         assert_eq!(args(&config("s:/c", "", false)), ["-aR", IO_TIMEOUT, "-e", BATCH_SSH, "--", file, "s:/c"]);
-        assert_eq!(args(&config("/c", "", true)), ["-aR", "--remove-source-files", "--", file, "/c"]);
+        let deleting = args(&config("/c", "", true));
+        assert_eq!(deleting[..3], ["-aR", "--remove-source-files", "--backup"]);
+        assert!(deleting[3].starts_with("--suffix=.bak-"), "{deleting:?}");
+        assert_eq!(deleting[4..], ["--", file, "/c"]);
+        assert_eq!(backup_suffix(1_798_243_200 + 3 * 3600 + 4 * 60 + 5), ".bak-20261226-030405");
         assert_eq!(
             args(&config("s:/c", r#"-e "ssh -p 2222" --bwlimit=100"#, false)),
             ["-aR", IO_TIMEOUT, "-e", "ssh -p 2222", "--bwlimit=100", "--", file, "s:/c"]
@@ -359,6 +374,28 @@ mod tests {
         let gone = [root.join("gone.cbz")];
         assert_eq!(sync(&onto, &root, &gone).await, Err("The local files are gone".into()));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_comic_of_the_same_name_does_not_replace_the_only_copy() {
+        if std::process::Command::new("rsync").arg("--version").output().is_err() {
+            return;
+        }
+        let (root, there) = (temp_dir(), temp_dir());
+        let config = config(there.to_str().unwrap(), "", true);
+        let file = root.join("Saga/Saga.cbz");
+        for content in ["one", "another"] {
+            std::fs::create_dir_all(root.join("Saga")).unwrap();
+            std::fs::write(&file, content).unwrap();
+            sync(&config, &root, std::slice::from_ref(&file)).await.unwrap();
+            assert!(!file.exists());
+        }
+        let found = crate::archive::tests::files_in(&there);
+        assert_eq!(found[0], ("Saga/Saga.cbz".to_string(), b"another".to_vec()));
+        assert!(found.len() == 2 && found[1].0.starts_with("Saga/Saga.cbz.bak-") && found[1].1 == b"one", "{found:?}");
+        for dir in [root, there] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

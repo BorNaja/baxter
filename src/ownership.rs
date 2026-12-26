@@ -279,7 +279,7 @@ impl Ledger {
 }
 
 /// `YYYY-MM-DD` in UTC, from seconds since 1970
-fn date(seconds: u64) -> String {
+pub fn date(seconds: u64) -> String {
     // Howard Hinnant's civil_from_days
     let z = seconds / 86400 + 719_468;
     let (era, doe) = (z / 146_097, z % 146_097);
