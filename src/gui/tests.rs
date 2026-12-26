@@ -30,6 +30,11 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 fn app(dir: &Path, config: AppConfig) -> App {
+    app_warned(dir, config, None)
+}
+
+/// With why the settings could not be read
+fn app_warned(dir: &Path, config: AppConfig, warning: Option<String>) -> App {
     let config = AppConfig {
         output_dir: into_dir(dir).config.output_dir,
         use_local_staging: false,
@@ -40,7 +45,7 @@ fn app(dir: &Path, config: AppConfig) -> App {
     let client = http_client().unwrap();
     let (vine, covers) = (ComicVine::new(client.clone()), Covers::new(client.clone()));
     let config_path = Some(dir.join("config.toml"));
-    App::new(Setup { config, config_path, client, vine, covers, history: Some(dir.join("history.json")), warning: None }).0
+    App::new(Setup { config, config_path, client, vine, covers, history: Some(dir.join("history.json")), warning }).0
 }
 
 fn act(app: &mut App, action: Action) {
@@ -530,6 +535,32 @@ fn syncs_run_one_at_a_time_and_only_with_a_destination() {
     assert_eq!(syncs(&a), [SyncState::Synced, SyncState::Syncing]);
     let _ = a.update(Message::Synced { id: ids[1], result: Err("full".into()) });
     assert_eq!(syncs(&a), [SyncState::Synced, SyncState::Failed("full".into())]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn nothing_queued_runs_without_the_settings() {
+    let dir = temp_dir();
+    let config = AppConfig { rsync_destination: "/nowhere".into(), rsync_auto_sync: true, ..AppConfig::default() };
+    std::fs::write(dir.join("a.cbz"), "a").unwrap();
+    let mut a = app(&dir, config.clone());
+    show(&mut a, 1, 2, true);
+    open(&mut a, &["Book 1", "Book 2"]);
+    act(&mut a, Action::TickAll);
+    act(&mut a, Action::Download);
+    let id = a.downloads[0].id;
+    let _ = a.update(Message::Download { id, event: saved(&dir) });
+    drop(a);
+
+    let states = |a: &App| (statuses(a), a.downloads[0].sync.clone(), a.active.len(), a.syncing.is_some());
+    let a = app_warned(&dir, AppConfig::default(), Some("broken".into()));
+    assert_eq!(a.error.as_deref(), Some("broken"));
+    assert_eq!(states(&a), (vec![DownloadStatus::Completed, DownloadStatus::Pending], SyncState::Queued, 0, false));
+    drop(a);
+    // Once the file is mended, all of it goes on
+    let a = app(&dir, config);
+    assert_eq!(states(&a), (vec![DownloadStatus::Completed, DownloadStatus::Downloading], SyncState::Syncing, 1, true));
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }

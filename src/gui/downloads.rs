@@ -78,8 +78,9 @@ pub(super) fn events(
 }
 
 impl App {
-    /// Bring back the downloads of earlier sessions
-    pub fn recover_downloads(&mut self) {
+    /// Bring back the downloads of earlier sessions. Without the user's settings, queued
+    /// syncs just wait for a session that has them.
+    pub fn recover_downloads(&mut self, has_settings: bool) {
         let mut tasks = Vec::new();
         for entry in self.history.entries.iter().filter(|e| !e.cleared_from_ui) {
             let mut task = entry.task();
@@ -94,7 +95,7 @@ impl App {
             // What a sync was doing when the app quit is not known
             if matches!(task.sync, SyncState::Queued | SyncState::Syncing) {
                 let there = entry.files.iter().any(|f| f.exists());
-                task.sync = match (there, self.syncs_itself()) {
+                task.sync = match (there, self.syncs_itself() || !has_settings) {
                     (false, _) => SyncState::Failed("The local files are gone".into()),
                     (true, true) => SyncState::Queued,
                     (true, false) => SyncState::Failed("Interrupted".into()),

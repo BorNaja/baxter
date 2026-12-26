@@ -163,7 +163,7 @@ pub struct Setup {
     pub covers: Covers,
     /// The file to record the downloads in; None records nothing
     pub history: Option<PathBuf>,
-    /// Shown at first
+    /// Why the settings could not be read, shown at first. `config` is then the defaults.
     pub warning: Option<String>,
 }
 
@@ -223,6 +223,7 @@ impl App {
         let (history, unread) = history.map(History::load).unwrap_or_default();
         history.sweep_staging(&config);
 
+        let has_settings = warning.is_none();
         let mut app = Self {
             vine: vine.enabled(&config),
             comicvine: vine,
@@ -254,10 +255,14 @@ impl App {
             config,
             client,
         };
-        app.recover_downloads();
+        app.recover_downloads(has_settings);
         let feed = app.open_feed(FeedSource::Latest);
         let system = system::theme().map(Message::SystemTheme);
-        let tasks = [feed, app.list_komga(), app.start_downloads(), app.start_sync(), system];
+        let mut tasks = vec![feed, app.list_komga(), system];
+        // What was queued must not run with the defaults
+        if has_settings {
+            tasks.extend([app.start_downloads(), app.start_sync()]);
+        }
         (app, Task::batch(tasks))
     }
 
