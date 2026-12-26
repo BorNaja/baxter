@@ -215,6 +215,7 @@ impl App {
     pub fn new(setup: Setup) -> (Self, Task<Message>) {
         let Setup { config, config_path, client, vine, covers, history, warning } = setup;
         let (history, unread) = history.map(History::load).unwrap_or_default();
+        history.sweep_staging(&config);
 
         let mut app = Self {
             vine: vine.enabled(&config),

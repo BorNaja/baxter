@@ -131,7 +131,8 @@ impl App {
     }
 
     pub fn options_for(&self, url: &str, output_dir: String, folder: Option<String>) -> DownloadOptions {
-        DownloadOptions::new(&self.config, self.vine.clone(), self.extractor, url, output_dir, folder)
+        let options = DownloadOptions::new(&self.config, self.vine.clone(), self.extractor, url, output_dir, folder);
+        DownloadOptions { resumable: true, ..options }
     }
 }
 

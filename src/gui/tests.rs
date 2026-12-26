@@ -12,7 +12,7 @@ use crate::comicvine::ComicVine;
 use crate::config::{self, AppConfig, NotifyMode, ViewMode};
 use crate::covers::Covers;
 use crate::download::tests::{gated_server, into_dir, temp_dir, wait_for_parts};
-use crate::download::{DownloadEvent, DownloadStatus, Outcome, Saved, http_client};
+use crate::download::{DownloadEvent, DownloadStatus, Outcome, Resume, Saved, http_client};
 use crate::history::{History, State};
 use crate::notify::Notice;
 use crate::peek::Peek;
@@ -28,7 +28,13 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 fn app(dir: &Path, config: AppConfig) -> App {
-    let config = AppConfig { output_dir: into_dir(dir).config.output_dir, use_local_staging: false, ..config };
+    let config = AppConfig {
+        output_dir: into_dir(dir).config.output_dir,
+        use_local_staging: false,
+        // A start cleans it up, so it must not be the user's own
+        staging_dir: dir.join("stage").to_str().unwrap().into(),
+        ..config
+    };
     let client = http_client().unwrap();
     let (vine, covers) = (ComicVine::new(client.clone()), Covers::new(client.clone()));
     let config_path = Some(dir.join("config.toml"));
@@ -223,6 +229,75 @@ fn failed_and_cancelled_downloads_are_retried_once_stopped() {
     // Nothing to retry
     act(&mut a, Action::Retry(id));
     assert_eq!(statuses(&a), [DownloadStatus::Completed]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_retry_uses_the_settings_as_they_are_now() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    show(&mut a, 1, 2, true);
+    open(&mut a, &["Saga #1 (2012)", "2"]);
+    act(&mut a, Action::Tick(0));
+    act(&mut a, Action::Download);
+    let id = a.downloads[0].id;
+    let fail = |a: &mut App, part: &Path| {
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(part, "123").unwrap();
+        let resume = Resume { part: part.into(), url: "u".into(), total: 9 };
+        let _ = a.update(Message::Download { id, event: DownloadEvent::Started { resume, offset: 3 } });
+        let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Err(anyhow::anyhow!("offline"))) });
+        assert_eq!(statuses(a), [DownloadStatus::Failed]);
+    };
+
+    // Staged where the new settings stage too, so it is gone on with
+    a.downloads[0].meta.volume_id = Some(7);
+    let staged = dir.join("stage/baxter-1-0/a.part");
+    fail(&mut a, &staged);
+    let new = dir.join("new");
+    a.config.output_dir = new.to_str().unwrap().into();
+    a.config.convert_cbr = true;
+    act(&mut a, Action::Retry(id));
+    let task = &a.downloads[0];
+    assert_eq!((statuses(&a), task.bytes_downloaded), (vec![DownloadStatus::Downloading], 3));
+    assert_eq!(task.options.config, a.config);
+    assert_eq!((task.options.book.as_deref(), task.meta.volume_id), (Some("Saga #1 (2012)"), Some(7)));
+    assert!(task.options.resumable && task.options.resume.as_ref().is_some_and(|r| r.part == staged));
+
+    // Staged in a download directory that is no longer used
+    let elsewhere = new.join("baxter-1-1/a.part");
+    fail(&mut a, &elsewhere);
+    a.config.output_dir = dir.to_str().unwrap().into();
+    act(&mut a, Action::Retry(id));
+    assert_eq!((a.downloads[0].options.resume.clone(), a.downloads[0].bytes_downloaded), (None, 0));
+    assert!(!elsewhere.exists());
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_partial_file_beside_saved_links_outlasts_the_session() {
+    let dir = temp_dir();
+    let mut a = downloading(&dir, AppConfig::default());
+    let id = a.downloads[0].id;
+    let part = dir.join("stage/baxter-1-0/a.part");
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, "123").unwrap();
+    let resume = Resume { part: part.clone(), url: "u".into(), total: 9 };
+    let links = DownloadEvent::Finished(Ok(Outcome::LinksSaved(dir.join("links.txt"))));
+    for event in [DownloadEvent::Started { resume, offset: 0 }, links] {
+        let _ = a.update(Message::Download { id, event });
+    }
+    // Twice, as the first start records it anew
+    for _ in 0..2 {
+        drop(a);
+        a = app(&dir, AppConfig::default());
+        assert_eq!(statuses(&a), [DownloadStatus::LinksSaved]);
+        assert!(part.is_file() && a.downloads[0].options.resume.is_some());
+    }
+    act(&mut a, Action::Dismiss(id));
+    assert!(!part.exists());
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -624,8 +699,13 @@ fn saving_writes_every_setting_and_says_how_it_went() {
     let mut a = app(&dir, changed.clone());
     type_in(&mut a, Field::Quality, "71");
     edit(&mut a, Edit::Save);
-    let expected =
-        AppConfig { optimize_quality: 71, output_dir: a.config.output_dir.clone(), use_local_staging: false, ..changed };
+    let expected = AppConfig {
+        optimize_quality: 71,
+        output_dir: a.config.output_dir.clone(),
+        staging_dir: a.config.staging_dir.clone(),
+        use_local_staging: false,
+        ..changed
+    };
     assert_eq!((config::load(&path).unwrap(), &a.config), (Some(expected.clone()), &expected));
     let (id, note) = a.settings.note.clone().unwrap();
     assert_eq!(note.as_deref(), Ok("Settings saved"));

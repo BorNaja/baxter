@@ -2,8 +2,8 @@
 //! cleared from the Downloads tab stay, as the record of what is already owned.
 
 use crate::comicvine::{self, ComicVineMatch};
-use crate::config;
-use crate::download::{DownloadStatus, DownloadTask, Resume, Saved};
+use crate::config::{self, AppConfig};
+use crate::download::{self, DownloadStatus, DownloadTask, Resume, Saved};
 use crate::naming;
 use crate::rsync::SyncState;
 use serde::{Deserialize, Serialize};
@@ -173,6 +173,8 @@ impl Entry {
 pub struct History {
     path: Option<PathBuf>,
     pub entries: Vec<Entry>,
+    /// The file was read, so that no download of an earlier session is missing here
+    whole: bool,
     /// The last write failed, so the file lacks what `entries` has
     unwritten: bool,
     /// Held while the app runs, so that two do not overwrite each other
@@ -217,7 +219,9 @@ impl History {
             Err(e) => return unrecorded(e.to_string()),
         };
         match config::read_items(&path) {
-            Ok((entries, warning)) => (Self { path: Some(path), entries, unwritten: false, _lock: Some(held) }, warning),
+            Ok((entries, warning)) => {
+                (Self { path: Some(path), entries, whole: warning.is_none(), unwritten: false, _lock: Some(held) }, warning)
+            }
             Err(why) => unrecorded(why),
         }
     }
@@ -225,6 +229,14 @@ impl History {
     /// Whether `record` has a file to write to
     pub fn is_recorded(&self) -> bool {
         self.path.is_some()
+    }
+
+    /// Remove what killed downloads left in the staging directories. At startup only, and not
+    /// if a partial file that is still wanted could be missing here.
+    pub fn sweep_staging(&self, config: &AppConfig) {
+        if self.whole {
+            download::sweep(config, &self.entries);
+        }
     }
 
     /// The highest id given so far
@@ -369,6 +381,32 @@ mod tests {
         history.record(&tasks, &[]).unwrap();
         drop(history);
         assert_eq!(History::load(path).0.entries.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staging_is_swept_only_with_the_whole_history() {
+        let dir = temp_dir();
+        let path = dir.join("history.json");
+        let config = AppConfig {
+            output_dir: dir.join("out").to_str().unwrap().into(),
+            staging_dir: dir.join("stage").to_str().unwrap().into(),
+            ..AppConfig::default()
+        };
+        let orphan = dir.join("stage/baxter-1-0");
+        fs::create_dir_all(&orphan).unwrap();
+        History::default().sweep_staging(&config);
+        // What was wanted is not known now
+        fs::write(&path, "{ cut off").unwrap();
+        let (broken, _) = History::load(path.clone());
+        broken.sweep_staging(&config);
+        // Another baxter has it
+        let (locked, _) = History::load(path.clone());
+        locked.sweep_staging(&config);
+        assert!(orphan.exists());
+        drop(broken);
+        History::load(path).0.sweep_staging(&config);
+        assert!(!orphan.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

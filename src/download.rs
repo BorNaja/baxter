@@ -3,7 +3,7 @@ use crate::comicinfo;
 use crate::comicvine::{self, ComicVine, ComicVineMatch, Confidence, ParsedTitle};
 use crate::config::{self, AppConfig};
 use crate::container;
-use crate::history::Metadata;
+use crate::history::{Entry, Metadata};
 use crate::naming::{self, has_extension, safe_filename};
 use crate::postprocess;
 use crate::rsync::SyncState;
@@ -14,6 +14,7 @@ use reqwest::{
     Client, Response, StatusCode, Url,
     header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, RANGE, REFERER},
 };
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -78,6 +79,9 @@ pub struct DownloadOptions {
     pub book: Option<String>,
     /// The partial file of the download, to go on with
     pub resume: Option<Resume>,
+    /// Whether it can be tried again later: it then keeps its partial file when the
+    /// network fails. `baxter get` never comes back to one.
+    pub resumable: bool,
     /// Set when the app quits: a cancelled download then leaves its partial file
     pub keep_partial: Arc<AtomicBool>,
 }
@@ -127,6 +131,11 @@ impl Resume {
             let root = dir.parent()?;
             (own && (root == config.staging_root() || root == config.output_path())).then_some(true)
         }
+    }
+
+    /// Whether a download with these settings can go on with it
+    pub fn fits(&self, config: &AppConfig) -> bool {
+        self.staged(config).is_some() && self.part.is_file()
     }
 
     /// Remove the partial file, and its staging directory
@@ -319,7 +328,7 @@ impl DownloadTask {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 self.error = Some(format!("open the links in {name}"));
                 self.links_file = Some(path);
-                self.options.resume = None;
+                self.forget_missing_partial();
             }
             DownloadEvent::Finished(Ok(Outcome::Choose(groups))) => {
                 // A partial file is of a book nobody chose
@@ -336,7 +345,10 @@ impl DownloadTask {
                 self.discard_partial();
             }
             DownloadEvent::Finished(Err(e)) => {
-                if self.status != DownloadStatus::Cancelled {
+                self.forget_missing_partial();
+                if self.status == DownloadStatus::Cancelled {
+                    self.discard_partial();
+                } else {
                     ended = Some(false);
                     self.status = DownloadStatus::Failed;
                     self.error = Some(format!("{:#}", e));
@@ -344,6 +356,12 @@ impl DownloadTask {
             }
         }
         ended
+    }
+
+    /// Once the partial file is gone, its directory is not ours to remove either: it may
+    /// hold a finished comic that could not be moved out
+    fn forget_missing_partial(&mut self) {
+        self.options.resume.take_if(|r| !r.part.is_file());
     }
 
     /// Remove the partial file of a download that will not go on
@@ -445,6 +463,8 @@ struct Failure {
     reason: String,
     /// A page that may still work in a browser
     browser_url: Option<Url>,
+    /// The connection failed, so the same mirror may work later
+    offline: bool,
 }
 
 /// HTTP client shared by searches and downloads
@@ -502,7 +522,8 @@ pub async fn download_comic(
     download_from_mirrors(client, &mirrors, title, &options, cancel, report).await
 }
 
-/// Try the mirrors, and leave no partial file unless the app quits
+/// Try the mirrors, and leave no partial file unless the app quits or, for a resumable
+/// download, the network failed
 async fn download_from_mirrors(
     client: &Client,
     mirrors: &[DownloadMirror],
@@ -511,17 +532,18 @@ async fn download_from_mirrors(
     cancel: oneshot::Receiver<()>,
     report: &(impl Fn(DownloadEvent) + Sync),
 ) -> Result<Outcome> {
-    let mut resume = options.resume.clone().filter(|r| r.staged(&options.config).is_some() && r.part.is_file());
+    let mut resume = options.resume.clone().filter(|r| r.fits(&options.config));
     let result = try_mirrors(client, mirrors, title, options, &mut resume, cancel, report).await;
-    let quit = matches!(result, Ok(Outcome::Cancelled)) && options.keep_partial.load(Ordering::Relaxed);
-    if let Some(resume) = resume.filter(|_| !quit) {
+    let quit = options.keep_partial.load(Ordering::Relaxed);
+    if let (Ok(Outcome::Cancelled), Some(resume), false) = (&result, resume, quit) {
         resume.discard(&options.config);
     }
     result
 }
 
 /// Try the direct mirrors in order, then save the links that need a browser.
-/// `resume` is the partial file that the next one may go on from.
+/// `resume` is the partial file that the next one may go on from. After the last one it
+/// is only there still if a later try may.
 async fn try_mirrors(
     client: &Client,
     mirrors: &[DownloadMirror],
@@ -536,6 +558,8 @@ async fn try_mirrors(
         mirrors.iter().filter(|m| m.source_type == SourceType::External).map(|m| (m.label.as_str(), m.url.clone())).collect();
 
     let mut direct: Vec<_> = mirrors.iter().enumerate().filter(|(_, m)| m.source_type == SourceType::Direct).collect();
+    // Whether every one of them could not be reached, or broke off
+    let mut offline = !direct.is_empty();
     // The mirror the partial file came from goes first
     if let Some(resume) = &*resume {
         direct.sort_by_key(|(_, m)| m.url != resume.url);
@@ -552,7 +576,8 @@ async fn try_mirrors(
                 return Ok(Outcome::Saved(saved));
             }
             Attempt::Cancelled => return Ok(Outcome::Cancelled),
-            Attempt::Failed(Failure { reason, browser_url }) => {
+            Attempt::Failed(Failure { reason, browser_url, offline: unreachable }) => {
+                offline &= unreachable;
                 failures.push(format!("{}: {reason}", mirror.label));
                 update(MirrorState::Failed(reason));
                 if let Some(url) = browser_url.map(String::from)
@@ -565,6 +590,9 @@ async fn try_mirrors(
     }
     if is_cancelled(&mut cancel) {
         return Ok(Outcome::Cancelled);
+    }
+    if let Some(partial) = resume.take_if(|_| !(options.resumable && offline)) {
+        partial.discard(&options.config);
     }
 
     if links.is_empty() {
@@ -609,11 +637,50 @@ struct Staging {
     part: PathBuf,
     /// [`DownloadOptions::keep_partial`]
     keep_partial: Arc<AtomicBool>,
+    /// Tells [`sweep`] that this is in use. None if the file system cannot lock, where
+    /// `sweep` cannot either.
+    lock: Option<File>,
+}
+
+/// Lock a staging directory, for as long as the result is open
+fn hold(dir: &Path) -> std::io::Result<File> {
+    let file = File::open(dir)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+/// Remove the staging directories that a killed baxter left. Those stay that a process
+/// works in, that hold a partial file one of `entries` goes on with, or that an earlier
+/// version said it kept a comic in; now such a one is renamed to `kept-`. `entries` must
+/// be all there are, with the history locked.
+pub fn sweep(config: &AppConfig, entries: &[Entry]) {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    for root in [config.staging_root(), config.output_path()] {
+        for dir in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = dir.file_name();
+            // The output directory is the user's, who may have a "baxter-comics" there
+            let Some(text) = name.to_str().filter(|n| {
+                n.strip_prefix("baxter-").and_then(|n| n.split_once('-')).is_some_and(|(pid, n)| number(pid) && number(n))
+            }) else {
+                continue;
+            };
+            let used = entries.iter().any(|e| {
+                e.resume().is_some_and(|r| r.part.parent().and_then(Path::file_name) == Some(&name))
+                    || e.error.as_ref().is_some_and(|why| why.contains(text))
+            });
+            if used || !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            if let Ok(_held) = hold(&dir.path()) {
+                let _ = std::fs::remove_dir_all(dir.path());
+            }
+        }
+    }
 }
 
 impl Staging {
     /// Make a new directory for one under `root`
-    fn create(root: &Path) -> std::io::Result<PathBuf> {
+    fn create(root: &Path) -> std::io::Result<(PathBuf, Option<File>)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(root)?;
         let mut builder = std::fs::DirBuilder::new();
@@ -623,7 +690,14 @@ impl Staging {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = root.join(format!("baxter-{}-{n}", std::process::id()));
             match builder.create(&path) {
-                Ok(()) => return Ok(path),
+                Ok(()) => {
+                    let lock = hold(&path);
+                    // `sweep` of another process may have been faster
+                    let busy = lock.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock);
+                    if !busy && path.exists() {
+                        return Ok((path, lock.ok()));
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
@@ -650,6 +724,33 @@ impl Staging {
         }
     }
 
+    /// Leave the finished comic at `path`, in here, to the user. The directory gets a name
+    /// that nothing removes. Returns where the comic is then.
+    fn keep_comic(&mut self, path: &Path) -> PathBuf {
+        self.keep = true;
+        let name = self.path.file_name().and_then(|n| n.to_str()?.strip_prefix("baxter-"));
+        let (Some(name), Ok(inner)) = (name, path.strip_prefix(&self.path)) else { return path.to_path_buf() };
+        let mut to = self.path.with_file_name(format!("kept-{name}"));
+        for n in 2.. {
+            if to.symlink_metadata().is_err() {
+                break;
+            }
+            to = self.path.with_file_name(format!("kept-{name}-{n}"));
+        }
+        let renamed = std::fs::rename(&self.path, &to).or_else(|_| {
+            // Some file systems do not move what is open
+            self.lock = None;
+            std::fs::rename(&self.path, &to)
+        });
+        // If not, the history names the directory, and `sweep` heeds that
+        if renamed.is_err() {
+            return path.to_path_buf();
+        }
+        let kept = to.join(inner);
+        self.path = to;
+        kept
+    }
+
     /// Outlive this attempt, unless a loose partial file is not in here
     fn keep_part(&mut self) {
         self.keep = self.part.starts_with(&self.path);
@@ -659,7 +760,12 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         if !self.keep {
+            // Closed first, as SMB and the like may not remove what is open
+            self.lock = None;
             let _ = std::fs::remove_dir_all(&self.path);
+        } else if let Some(lock) = self.lock.take() {
+            // This process may go on with it, so it stays locked until that ends
+            std::mem::forget(lock);
         }
     }
 }
@@ -696,8 +802,8 @@ async fn try_mirror(
     let config = &options.config;
     // A partial file stays where it is, even if it is started over
     let resumed = resume.take();
-    let dir = match resumed.as_ref().map(|r| (r.part.parent(), r.staged(config))) {
-        Some((Some(dir), Some(true))) => dir.to_path_buf(),
+    let (dir, lock) = match resumed.as_ref().map(|r| (r.part.parent(), r.staged(config))) {
+        Some((Some(dir), Some(true))) => (dir.to_path_buf(), hold(dir).ok()),
         // Its own even without local staging, so that downloads of one name stay
         // apart. A loose partial file of an earlier version is in the output directory.
         found => {
@@ -719,7 +825,8 @@ async fn try_mirror(
 
     // Download to a temp file, so that a finished name means a finished file
     let temp_path = resumed.map_or_else(|| dest.with_extension("part"), |r| r.part);
-    let mut staging = Staging { path: dir, keep: false, part: temp_path.clone(), keep_partial: options.keep_partial.clone() };
+    let mut staging =
+        Staging { path: dir, keep: false, part: temp_path.clone(), keep_partial: options.keep_partial.clone(), lock };
     let total = if whole { offset } else { response.content_length().map_or(0, |length| offset + length) };
     let from = Resume { part: temp_path.clone(), url: url.into(), total };
     report(DownloadEvent::Started { resume: from.clone(), offset });
@@ -787,7 +894,7 @@ async fn try_mirror(
                     Ok(Attempt::Saved(Saved { size, folder, files: extracted, note, paths }))
                 }
                 Err(archive::Failure::Cancelled) => Ok(Attempt::Cancelled),
-                Err(archive::Failure::Invalid(reason)) => Ok(Attempt::Failed(Failure { reason, browser_url })),
+                Err(archive::Failure::Invalid(reason)) => Ok(Attempt::Failed(Failure { reason, browser_url, offline: false })),
                 Err(archive::Failure::Local(e)) => Err(e),
             }
         }
@@ -795,11 +902,9 @@ async fn try_mirror(
         // Disk trouble
         Err(e) if e.downcast_ref::<std::io::Error>().is_some() => Err(e),
         Err(e) => {
-            let reason = match e.downcast_ref::<reqwest::Error>() {
-                Some(e) => network_reason(e).to_string(),
-                None => e.to_string(),
-            };
-            Ok(Attempt::Failed(Failure { reason, browser_url }))
+            let network = e.downcast_ref::<reqwest::Error>();
+            let reason = network.map_or_else(|| e.to_string(), |e| network_reason(e).to_string());
+            Ok(Attempt::Failed(Failure { reason, browser_url, offline: network.is_some() }))
         }
     }
 }
@@ -908,18 +1013,14 @@ fn put_away(
         Ok(placed) => match archive::merge(&placed.folder, &target) {
             Ok(files) => Ok(archive::Placed { folder: target, files, ..placed }),
             Err(e) => {
-                staging.keep = true;
-                let e = anyhow::Error::new(e).context(kept(&placed.folder));
+                let e = anyhow::Error::new(e).context(kept(&staging.keep_comic(&placed.folder)));
                 Err(archive::Failure::Local(e))
             }
         },
         Err(archive::Failure::Local(e)) => {
             // Out of staging, to where it can be found
             let out = output.join(file.file_name().unwrap_or_default());
-            let at = archive::move_unique(file, &out).unwrap_or_else(|_| {
-                staging.keep = true;
-                file.to_path_buf()
-            });
+            let at = archive::move_unique(file, &out).unwrap_or_else(|_| staging.keep_comic(file));
             Err(archive::Failure::Local(e.context(kept(&at))))
         }
         Err(other) => Err(other),
@@ -953,7 +1054,7 @@ async fn open_download(
     url: &str,
     mut partial: Option<(u64, u64)>,
 ) -> Result<(Response, Option<Url>, u64), Failure> {
-    let mut url = Url::parse(url).map_err(|_| Failure { reason: "invalid link".into(), browser_url: None })?;
+    let mut url = Url::parse(url).map_err(|_| Failure { reason: "invalid link".into(), browser_url: None, offline: false })?;
     let requested_host = url.host_str().map(String::from);
     let mut viewer: Option<Url> = None;
     let response = loop {
@@ -968,6 +1069,7 @@ async fn open_download(
         let response = sent.map_err(|e| Failure {
             reason: network_reason(&e).into(),
             browser_url: viewer.clone().or_else(|| e.url().filter(|u| scraper::needs_browser(u)).cloned()),
+            offline: true,
         })?;
         if viewer.is_none() && scraper::pixeldrain_api_url(response.url()).is_some() {
             url = response.url().clone();
@@ -1006,7 +1108,7 @@ async fn open_download(
         let offset = partial.filter(|_| partly).map_or(0, |(len, _)| len);
         return Ok((response, browser_url, offset));
     };
-    Err(Failure { reason, browser_url })
+    Err(Failure { reason, browser_url, offline: false })
 }
 
 /// Whether a 206 answer is the rest of a file of `total` bytes, from `len` on
@@ -1645,11 +1747,11 @@ pub mod tests {
                 let mut options = staged_in(&root, true);
                 options.config.verify_archives = true;
                 options.config.strip_junk_files = true;
-                let dir = Staging::create(&options.config.staging_root()).unwrap();
+                let (dir, _lock) = Staging::create(&options.config.staging_root()).unwrap();
                 let (file, part) = (dir.join(name), dir.join("a.part"));
                 std::fs::write(&file, &body).unwrap();
                 let keep_partial = Arc::new(AtomicBool::new(quit));
-                let staging = Staging { path: dir.clone(), keep: false, part: part.clone(), keep_partial };
+                let staging = Staging { path: dir.clone(), keep: false, part: part.clone(), keep_partial, lock: None };
                 let rules = Rules { unzip: true, convert_cbr: true, extractor: None, clean: true, verify: true, spare: None };
                 let seen = AtomicBool::new(false);
                 let cancelled = || seen.fetch_or(part.exists(), Ordering::Relaxed) || part.exists();
@@ -1676,7 +1778,7 @@ pub mod tests {
                 let root = temp_dir();
                 let mut options = staged_in(&root, staged);
                 let config = &options.config;
-                let dir = Staging::create(&if staged { config.staging_root() } else { config.output_path() }).unwrap();
+                let (dir, _lock) = Staging::create(&if staged { config.staging_root() } else { config.output_path() }).unwrap();
                 let part = dir.join("Saga 1.part");
                 std::fs::write(&part, "PK12345").unwrap();
                 let (base, requests) = serve_routes(&[("/x", whole)], None).await;
@@ -2271,6 +2373,148 @@ pub mod tests {
         let kept = files_in(&dir);
         assert!(kept.iter().any(|(_, content)| content == b"PK1"), "{kept:?} {error:#}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_kept_comic_outlives_its_download() {
+        for staged in [false, true] {
+            let root = temp_dir();
+            let options = staged_in(&root, staged);
+            // A file where the comic's folder belongs
+            std::fs::create_dir_all(root.join("out")).unwrap();
+            std::fs::write(root.join("out/x"), "").unwrap();
+            let page = detail_page(&TWO_MIRRORS[..1]).into_bytes();
+            let (url, _) = serve_routes(&[("/", page), ("/one", attachment("x.cbz", b"PK1"))], None).await;
+            let task = DownloadTask::queued(1, "Saga".into(), url.clone(), options.clone());
+            let task = Mutex::new(task);
+            let (_cancel, cancelled) = oneshot::channel();
+            let report = |event| {
+                task.lock().unwrap().apply(event);
+            };
+            let result = download_comic(&http_client().unwrap(), &url, "Saga", &options, cancelled, &report).await;
+            report(DownloadEvent::Finished(result));
+            let mut task = task.into_inner().unwrap();
+            assert_eq!((&task.status, &task.options.resume), (&DownloadStatus::Failed, &None));
+
+            // As Dismiss, and then the next start
+            task.discard_partial();
+            sweep(&options.config, &[]);
+            let files = files_in(&root);
+            let (kept, _) = files.iter().find(|(_, content)| content == b"PK1").expect("the comic is gone");
+            assert!(kept.contains("/kept-") && kept.ends_with("/x/x.cbz"), "{kept}");
+            let folder = root.join(kept);
+            let folder = folder.parent().unwrap().to_str().unwrap();
+            assert!(task.error.as_ref().unwrap().contains(folder), "{:?} {folder}", task.error);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_sweep_removes_only_what_nobody_needs() {
+        for staged in [false, true] {
+            let root = temp_dir();
+            let config = staged_in(&root, staged).config;
+            let dir = root.join(if staged { "stage" } else { "out" });
+            let make = |name: &str, file: &str| {
+                std::fs::create_dir_all(dir.join(name)).unwrap();
+                std::fs::write(dir.join(name).join(file), "x").unwrap();
+                dir.join(name).join(file)
+            };
+            let entry = |part: PathBuf| Entry { part: Some(part), ..Entry::default() };
+            make("baxter-1-0", "orphan.part");
+            // Killed while unpacking: the history still names the partial file, which is a zip by now
+            let unpacking = make("baxter-1-1", "pack.zip").with_extension("part");
+            let referenced = make("baxter-1-2", "saga.part");
+            make("baxter-1-3", "saga.cbz");
+            let old = Entry { error: Some("Kept /old/baxter-1-3/Saga: full".into()), ..Entry::default() };
+            make("kept-1-4", "saga.cbz");
+            for name in ["baxter-comics", "baxter-1", "baxter-2099-x", "Saga"] {
+                make(name, "saga.cbz");
+            }
+            std::fs::write(dir.join("baxter-9-9"), "a file").unwrap();
+            // One that works, and one that kept its partial file for a retry
+            let (working, lock) = Staging::create(&dir).unwrap();
+            assert!(lock.is_some());
+            let (waiting, held) = Staging::create(&dir).unwrap();
+            let part = waiting.join("saga.part");
+            std::fs::write(&part, "x").unwrap();
+            drop(Staging { path: waiting.clone(), keep: true, part, keep_partial: Arc::default(), lock: held });
+
+            sweep(&config, &[entry(unpacking), entry(referenced), old]);
+            let mut left: Vec<String> =
+                std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            left.sort();
+            let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_string();
+            let mut expected: Vec<String> =
+                ["Saga", "baxter-1", "baxter-1-2", "baxter-1-3", "baxter-2099-x", "baxter-9-9", "baxter-comics", "kept-1-4"]
+                    .map(String::from)
+                    .into();
+            expected.extend([name(&working), name(&waiting)]);
+            expected.sort();
+            assert_eq!(left, expected);
+
+            // Its process has ended
+            drop(lock);
+            sweep(&config, &[]);
+            assert!(!working.exists() && waiting.exists());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resumable_download_keeps_its_partial_file_only_without_a_network() {
+        const MISSING: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        for staged in [false, true] {
+            // An empty answer is a closed connection
+            for (last, resumable, kept) in [(DROPPED, true, 1), ("", true, 1), (MISSING, true, 0), ("", false, 0)] {
+                let root = temp_dir();
+                let options = DownloadOptions { resumable, ..staged_in(&root, staged) };
+                assert!(from_mirrors(&[DROPPED, last], &options).await.0.is_err());
+                let parts = files_in(&root);
+                assert_eq!((parts.len(), leftovers(&root)), (kept, kept), "{last} {resumable}");
+                assert!(parts.iter().all(|(name, content)| name.ends_with(".part") && content == b"PK-"));
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
+        // Also if there are links for a browser, and then a retry goes on with it
+        let root = temp_dir();
+        let options = DownloadOptions { resumable: true, ..staged_in(&root, true) };
+        let page = detail_page(&[TWO_MIRRORS[0], ("Mediafire", "https://www.mediafire.com/file/abc")]);
+        let run = async |options: DownloadOptions, answer: &str| {
+            let (url, requests) = serve_routes(&[("/", page.as_str()), ("/one", answer)], None).await;
+            let task = Mutex::new(DownloadTask::queued(1, "T".into(), url.clone(), options.clone()));
+            let (_cancel, cancelled) = oneshot::channel();
+            let report = |event| {
+                task.lock().unwrap().apply(event);
+            };
+            let result = download_comic(&http_client().unwrap(), &url, "T", &options, cancelled, &report).await;
+            report(DownloadEvent::Finished(result));
+            let last = requests.lock().unwrap().last().unwrap().clone();
+            (task.into_inner().unwrap(), last)
+        };
+        let (task, _) = run(options, DROPPED).await;
+        assert_eq!(task.status, DownloadStatus::LinksSaved);
+        assert!(task.options.resume.as_ref().unwrap().part.is_file());
+        let rest = response("206 Partial Content", "Content-Range: bytes 3-6/7\r\n", "rest");
+        let (task, request) = run(task.options, &rest).await;
+        assert!(request.contains("range: bytes=3-"), "{request}");
+        assert_eq!((task.status, task.saved.unwrap().size), (DownloadStatus::Completed, 7));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failure_after_cancelling_leaves_no_partial_file() {
+        let root = temp_dir();
+        let options = staged_in(&root, true);
+        let (dir, _lock) = Staging::create(&options.config.staging_root()).unwrap();
+        let part = dir.join("x.part");
+        std::fs::write(&part, "x").unwrap();
+        let mut task = DownloadTask::queued(1, "T".into(), String::new(), options);
+        task.options.resume = Some(Resume { part, url: String::new(), total: 0 });
+        task.status = DownloadStatus::Cancelled;
+        task.apply(DownloadEvent::Finished(Err(anyhow::anyhow!("offline"))));
+        assert_eq!((task.status, dir.exists()), (DownloadStatus::Cancelled, false));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

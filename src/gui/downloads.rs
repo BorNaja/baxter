@@ -85,8 +85,8 @@ impl App {
             let mut task = entry.task();
             let mut options = self.options_for(&task.url, entry.destination.clone(), entry.subfolder.clone());
             options.book.clone_from(&entry.book);
+            options.resume = entry.resume();
             if task.status == DownloadStatus::Pending {
-                options.resume = entry.resume();
                 task.bytes_downloaded = options.resume.as_ref().and_then(|r| r.part.metadata().ok()).map_or(0, |m| m.len());
                 task.error = None;
             }
@@ -185,13 +185,22 @@ impl App {
         self.has_stopped(task) && !matches!(task.sync, SyncState::Queued | SyncState::Syncing)
     }
 
-    /// Queue a download that failed or was cancelled again. A partial file that is
-    /// still there is gone on with.
+    /// Queue a download that failed or was cancelled again, with the settings as they are
+    /// now. A partial file that is still there, where they would put it, is gone on with.
     pub fn retry(&mut self, id: u64) -> Task<Message> {
         let Some(index) = self.downloads.iter().position(|t| t.id == id && t.can_retry() && self.has_stopped(t)) else {
             return Task::none();
         };
+        let old = &self.downloads[index];
+        let mut options = self.options_for(&old.url, self.config.output_dir.clone(), old.options.folder.clone());
+        options.book.clone_from(&old.options.book);
+        options.resume = old.options.resume.clone().filter(|r| r.fits(&options.config));
         let task = &mut self.downloads[index];
+        if options.resume.is_none() {
+            // It would be left where nothing looks for it
+            task.discard_partial();
+        }
+        task.options = options;
         task.status = DownloadStatus::Pending;
         (task.error, task.links_file) = (None, None);
         task.mirrors.clear();

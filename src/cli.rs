@@ -284,6 +284,7 @@ async fn get(args: GetArgs) -> Result<()> {
     vine.cache = comicvine::cache();
     let vine = vine.enabled(&config);
     let history = open_history()?;
+    history.sweep_staging(&config);
     let mut getter =
         Getter { client, vine, extractor: Extractor::find(), config, history, all: args.all, pick: args.pick, quiet: args.quiet };
     getter.run(&targets, sync_to, &mut Stop::on_signals()?, &mut io::stdout()).await
@@ -625,12 +626,12 @@ impl Sync<'_> {
             for mut task in waiting {
                 let title = column(&task.title);
                 let files = task.saved.as_ref().map(|s| s.paths.clone()).unwrap_or_default();
-                note(&format!("{} {title}", if self.dry_run { "Checking" } else { "Syncing" }));
                 // Deleted or moved by the user, which no later run would change
                 if !files.iter().any(|f| f.exists()) {
                     note(&format!("Skipping {title}: its files are no longer here"));
                     continue;
                 }
+                note(&format!("{} {title}", if self.dry_run { "Checking" } else { "Syncing" }));
                 task.sync = match rsync::push(&config, task.options.config.output_path(), &files).await {
                     Ok(()) => SyncState::Synced,
                     Err(why) => {
@@ -864,6 +865,21 @@ mod tests {
         assert_eq!(entry.state, State::Finished);
         assert_eq!(entry.sync, SyncState::Failed("The rsync destination is the download directory".into()));
         assert!(entry.files[0].is_file() && entry.destination == getter.config.output_dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lost_network_leaves_no_partial_file() {
+        let dir = temp_dir();
+        let dropped = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 7\r\n\r\nPK-";
+        let (base, _) = serve_routes(&[("/saga", PAGE), ("/dls/x", dropped)], None).await;
+        let mut getter = getter(&dir);
+        let targets = [Ok(format!("{base}/saga"))];
+        assert!(getter.run(&targets, None, &mut Stop::new(pending()), &mut Vec::new()).await.is_err());
+        let entry = &getter.history.entries[0];
+        // Else the GUI would go on with it by itself
+        assert_eq!((entry.state, &entry.part), (State::Failed, &None));
+        assert_eq!(std::fs::read_dir(dir.join("out")).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
