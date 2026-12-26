@@ -74,12 +74,15 @@ pub struct Rules<'a> {
     pub extractor: Option<Extractor>,
     /// Clean the names of the comics in a pack
     pub clean: bool,
-    /// Refuse a comic that is no archive, or not all of one
+    /// Refuse a comic that is no archive, or not all of one. In a pack it is only reported.
     pub verify: bool,
     /// Where the download goes when it was cancelled, unpacked or converted,
     /// instead of being removed
     pub spare: Option<&'a Path>,
 }
+
+/// Comics of a pack that did not pass verification, and why
+type Damaged = Vec<(PathBuf, String)>;
 
 #[derive(Debug)]
 pub struct Placed {
@@ -92,6 +95,7 @@ pub struct Placed {
     pub book: Option<std::ffi::OsString>,
     /// The files this download put into `folder`, relative to it
     pub files: Vec<PathBuf>,
+    pub damaged: Damaged,
 }
 
 #[derive(Debug)]
@@ -350,7 +354,14 @@ fn move_into(file: &Path, folder: &Path, name: &Path) -> Result<Placed, Failure>
     fs::create_dir_all(folder)?;
     let moved = move_unique(file, &folder.join(name))?;
     let name = moved.file_name().unwrap_or_default();
-    Ok(Placed { folder: folder.to_path_buf(), extracted: None, note: None, book: Some(name.into()), files: vec![name.into()] })
+    Ok(Placed {
+        folder: folder.to_path_buf(),
+        extracted: None,
+        note: None,
+        book: Some(name.into()),
+        files: vec![name.into()],
+        damaged: Vec::new(),
+    })
 }
 
 fn unpack(
@@ -410,29 +421,38 @@ fn unpack(
     fs::create_dir(&staging)?;
     let unpacked = extract(&mut archive, &entries, &staging, rules.clean, limit, cancelled)
         .and_then(|()| prepare_all(&staging, rules, limit, cancelled))
-        .and_then(|note| Ok((note, merge(&staging, folder)?)));
+        .and_then(|(note, damaged)| Ok((note, damaged, merge(&staging, folder)?)));
     drop(archive);
     // Gone already when it was renamed to `folder`
     let _ = fs::remove_dir_all(&staging);
-    let (note, files) = unpacked?;
+    let (note, damaged, files) = unpacked?;
     // The comics are in place, so a zip that cannot be removed is no failure
     let _ = retire(file, rules.spare);
-    Ok(Placed { folder: folder.to_path_buf(), extracted: Some(entries.len()), note, book: None, files })
+    Ok(Placed { folder: folder.to_path_buf(), extracted: Some(entries.len()), note, book: None, files, damaged })
 }
 
-/// `prepare` every comic of a pack. Returns the first thing to say.
-fn prepare_all(dir: &Path, rules: Rules, limit: u64, cancelled: &impl Fn() -> bool) -> Result<Option<String>, Failure> {
+/// `prepare` every comic of a pack. Returns the first thing to say, and which are damaged.
+fn prepare_all(
+    dir: &Path,
+    rules: Rules,
+    limit: u64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(Option<String>, Damaged), Failure> {
     // The pack itself is what is kept
     let rules = Rules { spare: None, ..rules };
-    let mut note = None;
+    let (mut note, mut damaged) = (None, Vec::new());
     for file in files_under(dir)? {
         if cancelled() {
             return Err(Failure::Cancelled);
         }
-        let why = prepare(&file, rules, limit, cancelled)?.1;
-        note = note.or(why);
+        match prepare(&file, rules, limit, cancelled) {
+            Ok((_, why)) => note = note.or(why),
+            // The others may be good
+            Err(Failure::Invalid(why)) => damaged.push((file.strip_prefix(dir).unwrap_or(&file).to_path_buf(), why)),
+            Err(other) => return Err(other),
+        }
     }
-    Ok(note)
+    Ok((note, damaged))
 }
 
 fn extract(
@@ -727,6 +747,17 @@ pub mod tests {
     }
 
     #[test]
+    fn page_zip_with_links_to_a_site_becomes_a_cbz() {
+        for link in ["site.url", "site.htm", "Site.HTML"] {
+            let (root, dir) = folders();
+            let file = download(&dir, "Book.zip", &zip_of(&[("01.jpg", b"a"), (link, b"b")]));
+            put(&file, "Book", RULES, || false).unwrap();
+            assert_eq!(names(&dir), ["Book/Book.cbz"], "{link}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn page_zip_may_hold_any_kind_of_image() {
         for page in ["02.gif", "02.avif", "02.TIF", "02.jxl", "02.bmp"] {
             let (root, dir) = folders();
@@ -746,17 +777,6 @@ pub mod tests {
         assert_eq!(files_in(&dir), [("Book/Book.cbz".to_string(), zip)]);
         fs::remove_dir_all(root).unwrap();
     }
-    #[test]
-    fn page_zip_with_links_to_a_site_becomes_a_cbz() {
-        for link in ["site.url", "site.htm", "Site.HTML"] {
-            let (root, dir) = folders();
-            let file = download(&dir, "Book.zip", &zip_of(&[("01.jpg", b"a"), (link, b"b")]));
-            put(&file, "Book", RULES, || false).unwrap();
-            assert_eq!(names(&dir), ["Book/Book.cbz"], "{link}");
-            fs::remove_dir_all(root).unwrap();
-        }
-    }
-
 
     #[test]
     fn unsafe_paths_write_nothing() {

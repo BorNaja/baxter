@@ -401,7 +401,12 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
         lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(8).style(theme::progress));
     }
     if let Some(error) = &task.error {
-        let ink: theme::Ink = if task.status == DownloadStatus::Failed { theme::danger } else { theme::muted };
+        let ink: theme::Ink = match task.status {
+            DownloadStatus::Failed => theme::danger,
+            // What went not quite as asked, such as a damaged comic in a pack
+            DownloadStatus::Completed => theme::warning,
+            _ => theme::muted,
+        };
         lines = lines.push(small(error.clone(), ink));
     }
     if let Some(saved) = &task.saved {

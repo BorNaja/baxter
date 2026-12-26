@@ -369,9 +369,14 @@ pub fn view(app: &App) -> Element<'_, Action> {
     let archives = card(
         "Archives & Post-processing",
         [
-            switch("Verify archives", "Decode every page, and fail a download with a bad one", draft.verify_archives, |c| {
-                c.verify_archives ^= true;
-            }),
+            switch(
+                "Verify archives",
+                "Decode every page. A bad comic fails, or is named if others of its pack are good",
+                draft.verify_archives,
+                |c| {
+                    c.verify_archives ^= true;
+                },
+            ),
             switch("Unpack .zip packs", "A .zip of pages becomes a .cbz. Off keeps every .zip", draft.auto_unzip, |c| {
                 c.auto_unzip ^= true
             }),

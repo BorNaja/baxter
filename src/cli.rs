@@ -523,7 +523,7 @@ impl Getter {
             anyhow::bail!("{}", task.error.unwrap_or_else(|| "Cancelled".into()));
         };
         if !quiet {
-            let note = task.error.as_ref().map(|note| format!(" ({note})")).unwrap_or_default();
+            let note = task.error.as_ref().map(|note| format!(" ({})", column(note))).unwrap_or_default();
             say(&format!("  Saved to {}{note}", config::short(&saved.folder)));
         }
         print_paths(&saved.paths, out)?;

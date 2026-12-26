@@ -983,19 +983,24 @@ fn put_away(
     // Checked and tagged while still in staging, which is removed if a check fails
     placed = placed.and_then(|mut placed| {
         for name in &placed.files {
-            if has_extension(name, &["cbz"]) {
+            if has_extension(name, &["cbz"]) && placed.damaged.iter().all(|(known, _)| known != name) {
                 let book = placed.folder.join(name);
                 // That of a pack or a converted `.cbr` is at `part` already
                 let spare = Some(part.as_path()).filter(|part| placed.book.is_some() && !part.exists());
-                let note = postprocess::process(&book, config, spare, &cancelled).inspect_err(|_| {
+                let processed = postprocess::process(&book, config, spare, &cancelled).inspect_err(|_| {
                     if spare.is_some_and(|spare| !spare.exists()) {
                         let _ = config::replace(&book, &part);
                     }
-                })?;
-                placed.note = placed.note.take().or(note);
+                });
+                match processed {
+                    Ok(note) => placed.note = placed.note.take().or(note),
+                    // The rest of a pack may be good
+                    Err(archive::Failure::Invalid(why)) if placed.book.is_none() => placed.damaged.push((name.clone(), why)),
+                    Err(other) => return Err(other),
+                }
             }
         }
-        Ok(placed)
+        report_damaged(placed)
     });
     if let Err(archive::Failure::Cancelled) = placed {
         staging.cancelled(file);
@@ -1028,6 +1033,22 @@ fn put_away(
         }
         Err(other) => Err(other),
     }
+}
+
+/// Say which comics of a pack are damaged, or fail if all are
+fn report_damaged(mut placed: archive::Placed) -> Result<archive::Placed, archive::Failure> {
+    let Some((_, why)) = placed.damaged.first() else { return Ok(placed) };
+    let books = placed.files.iter().filter(|f| has_extension(f, &archive::BOOK_EXTENSIONS)).count();
+    if placed.damaged.len() == books {
+        return Err(archive::Failure::Invalid(why.clone()));
+    }
+    let names: Vec<_> = placed.damaged.iter().map(|(f, _)| f.file_name().unwrap_or_default().to_string_lossy()).collect();
+    let warning = format!("{} {} damaged", names.join(", "), if names.len() == 1 { "is" } else { "are" });
+    placed.note = Some(match placed.note.take() {
+        Some(note) => format!("{warning}; {note}"),
+        None => warning,
+    });
+    Ok(placed)
 }
 
 /// The folder for a downloaded file: its name without the extension
@@ -2156,6 +2177,41 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn a_pack_is_kept_unless_all_of_its_comics_are_damaged() {
+        let jpg = crate::cbz::tests::page(64, 64, image::ImageFormat::Jpeg);
+        let good = zip_of(&[("1.jpg", &jpg)]);
+        let cut = zip_of(&[("1.jpg", &jpg[..jpg.len() / 2])]);
+        let junk = b"no archive".to_vec();
+        for (books, note) in [
+            ([&good, &good, &good], Some(None)),
+            ([&good, &good, &cut], Some(Some("C.cbz is damaged"))),
+            // Found while unpacking, and only then by its pages
+            ([&cut, &good, &junk], Some(Some("C.cbz, A.cbz are damaged"))),
+            ([&cut, &junk, &cut], None),
+        ] {
+            let dir = temp_dir();
+            let mut options = into_dir(&dir);
+            options.config.verify_archives = true;
+            let pack = zip_of(&[("A.cbz", books[0]), ("B.cbz", books[1]), ("C.cbz", books[2])]);
+            let outcome = download_with("P.zip", &pack, &options).await;
+            match note {
+                Some(note) => {
+                    let mut task = DownloadTask::new(1, "P".into(), "u".into());
+                    task.apply(DownloadEvent::Finished(outcome));
+                    assert_eq!((task.status, task.error.as_deref()), (DownloadStatus::Completed, note));
+                    let all = ["A", "B", "C"].iter().zip(books).map(|(n, book)| (format!("P/{n}.cbz"), book.clone()));
+                    assert_eq!(files_in(&dir), all.collect::<Vec<_>>());
+                }
+                None => {
+                    assert!(outcome.unwrap_err().to_string().contains("corrupt archive"));
+                    assert_eq!(files_in(&dir), []);
+                }
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn a_corrupt_archive_fails_before_it_can_be_synced() {
         use crate::cbz::tests::page;
         let jpg = page(64, 64, image::ImageFormat::Jpeg);
@@ -2166,8 +2222,7 @@ pub mod tests {
             options.config.staging_dir = root.join("stage").to_str().unwrap().into();
             options.config.verify_archives = true;
             let cut = zip_of(&[("1.jpg", &jpg[..jpg.len() / 2])]);
-            // A good book in the same pack is not let through either
-            let pack = zip_of(&[("Good.cbz", &zip_of(&[("1.jpg", &jpg)])), ("Bad.cbz", &cut)]);
+            let pack = zip_of(&[("Bad.cbz", &cut)]);
             for (name, body) in [("x.cbz", &cut), ("p.zip", &pack), ("t.cbz", &b"PK not really".to_vec())] {
                 let error = download_with(name, body, &options).await.unwrap_err().to_string();
                 assert!(error.contains("corrupt archive"), "{name}: {error}");
@@ -2308,7 +2363,7 @@ pub mod tests {
         let rar = rar5_of(b"pages");
         // Each of the two "B" takes the other's extension
         let good = zip_of(&[("A.cbz", &rar), ("B.cbr", &zipped), ("B.cbz", &rar)]);
-        let bad = zip_of(&[("A.cbz", &rar), ("C.cbz", &rar[..rar.len() - 10])]);
+        let bad = zip_of(&[("C.cbz", &rar[..rar.len() - 10])]);
         let dir = temp_dir();
         let (result, requests) = from_two_mirrors("p.zip", &bad, &good, &verifying(&dir)).await;
         let saved = saved(result);
