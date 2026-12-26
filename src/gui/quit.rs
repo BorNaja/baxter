@@ -2,7 +2,7 @@
 
 use super::state::{Action, App, Message};
 use super::theme;
-use crate::config;
+use crate::config::{self, AppConfig};
 use iced::advanced::widget::{operate, operation::focusable::unfocus};
 use iced::widget::{button, checkbox, column, container, row, space, text};
 use iced::{Element, Fill, Task};
@@ -30,10 +30,14 @@ impl App {
 
     pub fn close_anyway(&mut self) -> Task<Message> {
         if self.quitting == Some(true) {
-            self.config.confirm_close_active = false;
-            if let Some(path) = &self.config_path {
-                // Nothing may keep the app open now; at worst it asks again next time
-                let _ = config::save(path, &self.config);
+            // Only this changes in the file. A broken one stays, as this session has just the
+            // defaults in its place. Nothing may keep the app open now, so errors are let go;
+            // at worst it asks again next time.
+            if let Some(path) = &self.config_path
+                && let Ok(found) = config::load(path)
+            {
+                let saved = found.unwrap_or_else(|| self.config.clone());
+                let _ = config::save(path, &AppConfig { confirm_close_active: false, ..saved });
             }
         }
         self.close()

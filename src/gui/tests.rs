@@ -957,3 +957,35 @@ fn escape_closes_the_topmost_first() {
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn not_asking_again_spares_a_broken_config() {
+    // There is no file on a new install
+    let broken = "output_dir = \"/mnt/comics\"\nauto_unzip = 3\n";
+    let edited = "output_dir = \"/mnt/comics\"\n";
+    for before in [None, Some(broken), Some(edited)] {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        if let Some(before) = before {
+            std::fs::write(&path, before).unwrap();
+        }
+        let mut a = downloading(&dir, AppConfig::default());
+        let _ = a.update(Message::RequestQuit);
+        act(&mut a, Action::DontAskAgain(true));
+        act(&mut a, Action::CloseAnyway);
+        assert!(a.closing);
+        match before {
+            Some(before) if before == broken => assert_eq!(std::fs::read_to_string(&path).unwrap(), before),
+            _ => {
+                let written = config::load(&path).unwrap().unwrap();
+                assert!(!written.confirm_close_active);
+                // Edited by hand since the start
+                assert_eq!(written.output_dir == "/mnt/comics", before.is_some());
+            }
+        }
+        let kept = std::fs::read_dir(&dir).unwrap().flatten().any(|f| f.file_name().to_string_lossy().contains("corrupt"));
+        assert!(!kept, "nothing was replaced");
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

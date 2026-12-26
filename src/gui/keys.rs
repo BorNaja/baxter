@@ -3,7 +3,7 @@
 use super::state::{Action, App, Message, View};
 use super::{browse, settings::Edit};
 use iced::advanced::{Clipboard, Layout, Renderer, Shell, Widget, layout, mouse, renderer, widget::Tree};
-use iced::keyboard::{self, Key, Modifiers, key::Named, key::Physical};
+use iced::keyboard::{self, Key, Modifiers, key::Code, key::Named, key::Physical};
 use iced::widget::operation;
 use iced::{Element, Event, Length, Rectangle, Size, Task, event, window};
 
@@ -30,7 +30,13 @@ pub fn shortcut(key: &Key, physical: Physical, modifiers: Modifiers) -> Option<S
             'l' => Shortcut::FindComics,
             'r' => Shortcut::Refresh,
             's' => Shortcut::SaveSettings,
-            _ => return None,
+            // Where digits need Shift, as on AZERTY, their keys count
+            _ => match physical {
+                Physical::Code(Code::Digit1) => Shortcut::Show(View::Browse),
+                Physical::Code(Code::Digit2) => Shortcut::Show(View::Downloads),
+                Physical::Code(Code::Digit3) => Shortcut::Show(View::Settings),
+                _ => return None,
+            },
         });
     }
     match key {
@@ -121,5 +127,84 @@ impl App {
             Shortcut::Refresh | Shortcut::SaveSettings | Shortcut::Dismiss => return Task::none(),
         };
         self.act(action)
+    }
+}
+
+// The renderer `()` is only in debug builds of iced
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+    use iced::advanced::clipboard;
+    use iced::keyboard::Location;
+
+    fn press(modifiers: Modifiers, key: &str, code: Code) -> Event {
+        let key = Key::Character(key.into());
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: Physical::Code(code),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    /// Whether the text inputs below do not get it
+    fn shielded(event: &Event) -> bool {
+        let (node, mut messages) = (layout::Node::new(Size::ZERO), Vec::<()>::new());
+        let mut shell = Shell::new(&mut messages);
+        Widget::<(), (), ()>::update(
+            &mut Shield,
+            &mut Tree::empty(),
+            event,
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &(),
+            &mut clipboard::Null,
+            &mut shell,
+            &Rectangle::default(),
+        );
+        shell.is_event_captured()
+    }
+
+    #[test]
+    fn text_inputs_get_only_what_is_no_shortcut() {
+        for (key, code) in [
+            ("1", Code::Digit1),
+            ("2", Code::Digit2),
+            ("3", Code::Digit3),
+            (",", Code::Comma),
+            ("q", Code::KeyQ),
+            ("l", Code::KeyL),
+            ("r", Code::KeyR),
+            ("s", Code::KeyS),
+            // AZERTY
+            ("&", Code::Digit1),
+            ("é", Code::Digit2),
+            ("\"", Code::Digit3),
+        ] {
+            assert!(shielded(&press(Modifiers::COMMAND, key, code)), "{key}");
+            assert!(!shielded(&press(Modifiers::empty(), key, code)), "{key}");
+        }
+        for (key, code) in [("a", Code::KeyA), ("c", Code::KeyC), ("v", Code::KeyV), ("x", Code::KeyX)] {
+            assert!(!shielded(&press(Modifiers::COMMAND, key, code)), "{key}");
+        }
+    }
+
+    #[test]
+    fn digits_count_by_character_then_by_key() {
+        let read = |key: &str, code| shortcut(&Key::Character(key.into()), Physical::Code(code), Modifiers::COMMAND);
+        for (key, code, view) in [
+            ("&", Code::Digit1, View::Browse),
+            ("é", Code::Digit2, View::Downloads),
+            ("\"", Code::Digit3, View::Settings),
+            ("1", Code::Numpad1, View::Browse),
+            // What the key types goes first
+            ("3", Code::Digit1, View::Settings),
+        ] {
+            assert_eq!(read(key, code), Some(Shortcut::Show(view)), "{key}");
+        }
+        assert_eq!(read("'", Code::Digit4), None);
     }
 }

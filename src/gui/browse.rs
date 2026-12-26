@@ -350,7 +350,7 @@ fn controls(browse: &Browse, narrow: bool) -> Element<'_, Action> {
         let style = theme::tab(browse.target() == feed);
         button(text(feed.label()).size(14)).padding([6, 12]).style(style).on_press(Action::Feed(feed.clone())).into()
     });
-    let search = text_input("Search getcomics.org", &browse.query)
+    let search = text_input("Search", &browse.query)
         .id(SEARCH)
         .on_input(Action::Query)
         .on_submit(Action::Search)
