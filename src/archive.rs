@@ -18,10 +18,10 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, result::ZipError, write::Sim
 
 /// Most bytes a zip may unpack to
 const MAX_UNPACKED: u64 = 8 * 1024 * 1024 * 1024;
-/// Files that comic books carry beside their pages
-const METADATA_EXTENSIONS: [&str; 4] = ["xml", "nfo", "txt", "sfv"];
-/// Files in a pack whose names get cleaned
-const BOOK_EXTENSIONS: [&str; 4] = ["cbz", "cbr", "cb7", "pdf"];
+/// Files that comic books carry beside their pages, such as links to a site
+const METADATA_EXTENSIONS: [&str; 7] = ["xml", "nfo", "txt", "sfv", "url", "htm", "html"];
+/// The comics in a pack
+pub const BOOK_EXTENSIONS: [&str; 4] = ["cbz", "cbr", "cb7", "pdf"];
 
 /// Outside programs that can open a RAR
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -746,6 +746,17 @@ pub mod tests {
         assert_eq!(files_in(&dir), [("Book/Book.cbz".to_string(), zip)]);
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn page_zip_with_links_to_a_site_becomes_a_cbz() {
+        for link in ["site.url", "site.htm", "Site.HTML"] {
+            let (root, dir) = folders();
+            let file = download(&dir, "Book.zip", &zip_of(&[("01.jpg", b"a"), (link, b"b")]));
+            put(&file, "Book", RULES, || false).unwrap();
+            assert_eq!(names(&dir), ["Book/Book.cbz"], "{link}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
 
     #[test]
     fn unsafe_paths_write_nothing() {
