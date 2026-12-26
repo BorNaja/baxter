@@ -8,6 +8,7 @@ use image::{DynamicImage, ImageReader, Limits};
 use reqwest::Client;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
@@ -18,6 +19,9 @@ const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// A small file can still decode to a huge image
 const MAX_SIDE: u32 = 10_000;
 const MAX_DECODED_BYTES: u64 = 256 * 1024 * 1024;
+/// shortcut: the cache may go over its cap by this many covers, as each check reads the whole
+/// directory; count the bytes written if that ever matters
+const WRITES_PER_EVICTION: usize = 50;
 /// Largest size returned, in pixels; more than a card shows
 const KEPT_SIZE: (u32, u32) = (600, 900);
 
@@ -28,11 +32,13 @@ pub struct Covers {
     /// The cache on disk and its size cap in bytes; None fetches every time
     disk: Option<(DiskCache, u64)>,
     fetches: Arc<Semaphore>,
+    /// How many covers were written to `disk`
+    written: Arc<AtomicUsize>,
 }
 
 impl Covers {
     pub fn new(client: Client) -> Self {
-        Self { client, disk: None, fetches: Arc::new(Semaphore::new(MAX_FETCHES)) }
+        Self { client, disk: None, fetches: Arc::new(Semaphore::new(MAX_FETCHES)), written: Arc::default() }
     }
 
     /// Keep fetched covers in `disk`, first cutting it to `max` bytes in the background
@@ -71,13 +77,15 @@ impl Covers {
         }
 
         let bytes = fetch(&self.client, url).await?;
-        let (disk, url) = (self.disk.clone(), url.to_string());
+        let (disk, written, url) = (self.disk.clone(), self.written.clone(), url.to_string());
         spawn_blocking(move || {
             let image = decode(&bytes)?;
-            // Only what decodes is worth keeping
-            if let Some((cache, max)) = disk {
+            // Only what decodes is worth keeping, and a cap of 0 keeps nothing
+            if let Some((cache, max)) = disk.filter(|(_, max)| *max > 0) {
                 cache.write(&url, &bytes);
-                cache.evict(max);
+                if (written.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(WRITES_PER_EVICTION) {
+                    cache.evict(max);
+                }
             }
             Ok(image)
         })
@@ -172,6 +180,25 @@ mod tests {
         disk.write(&url, b"junk");
         assert!(covers.load(&url).await.is_ok());
         assert_eq!(std::fs::read(disk.path(&url)).unwrap(), png(40, 60));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_cache_is_cut_only_now_and_then() {
+        let dir = crate::download::tests::temp_dir();
+        let disk = DiskCache { dir: dir.clone(), extension: "img" };
+        let mut covers = covers();
+        covers.disk = Some((disk.clone(), 1));
+        let url = serve("200 OK", png(4, 6)).await;
+        for n in 1..=WRITES_PER_EVICTION {
+            // Also counted by the clones, which do the loading
+            covers.clone().load(&format!("{url}?{n}")).await.unwrap();
+            let left = std::fs::read_dir(&dir).unwrap().count();
+            assert_eq!(left, if n < WRITES_PER_EVICTION { n } else { 0 });
+        }
+        covers.disk = Some((disk, 0));
+        covers.load(&url).await.unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
