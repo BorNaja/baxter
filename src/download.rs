@@ -976,7 +976,10 @@ fn put_away(
     // In staging always a folder of its own: the staging directory itself is private
     let inner = if folder.is_empty() { stem } else { folder };
     let part = staging.part.clone();
-    let mut placed = archive::place(file, &staging.path.join(inner), stem, Rules { spare: Some(&part), ..rules }, &cancelled);
+    // On disk before it can count as finished. The file is closed by the end of this.
+    let stored = File::open(file).and_then(|file| config::sync(&file)).map_err(archive::Failure::from);
+    let mut placed = stored
+        .and_then(|()| archive::place(file, &staging.path.join(inner), stem, Rules { spare: Some(&part), ..rules }, &cancelled));
     // Checked and tagged while still in staging, which is removed if a check fails
     placed = placed.and_then(|mut placed| {
         for name in &placed.files {
