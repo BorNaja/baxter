@@ -83,7 +83,8 @@ impl Cbz {
             }
             let checked = read_entry(&mut self.archive, page).and_then(|data| {
                 // By content too: an AVIF is often named ".jpg"
-                let known = image::guess_format(&data).map_or(true, |f| f.reading_enabled());
+                // The `avif` feature, which a dependency may turn on, only writes them
+                let known = image::guess_format(&data).map_or(true, |f| f.reading_enabled() && f != ImageFormat::Avif);
                 if known && !has_extension(&page.name, &UNDECODABLE) {
                     decode(&data)?;
                 }

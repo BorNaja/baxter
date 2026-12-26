@@ -1,5 +1,5 @@
-//! The engine of Baxter: search, downloads, archives, metadata and sync, without
-//! any user interface.
+//! The engine of Baxter: search, downloads, archives, metadata and sync, and
+//! the GUI on top of it, which the rest does not depend on.
 
 pub mod archive;
 pub mod books;
@@ -13,6 +13,7 @@ pub mod covers;
 pub mod diskcache;
 pub mod download;
 pub mod filter;
+pub mod gui;
 pub mod history;
 pub mod info;
 pub mod komga;

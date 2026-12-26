@@ -1,0 +1,328 @@
+//! What the GUI knows, and how it changes.
+
+use super::browse::Browse;
+use super::detail::Detail;
+use super::downloads::{Active, SHUTDOWN_TIMEOUT};
+use crate::archive::Extractor;
+use crate::comicvine::ComicVine;
+use crate::config::AppConfig;
+use crate::covers::Covers;
+use crate::download::{DownloadEvent, DownloadTask};
+use crate::history::History;
+use crate::info::VineAnswer;
+use crate::komga;
+use crate::ownership::{Ledger, Library, Owned};
+use crate::scraper::{Batch, ComicDetails, FeedSource};
+use anyhow::Result;
+use iced::widget::image;
+use iced::{Task, task};
+use reqwest::Client;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Covers kept in memory, at about 2 MB each, before those not shown are dropped
+const MAX_COVERS: usize = 150;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum View {
+    Browse,
+    Downloads,
+}
+
+/// What the user does
+#[derive(Debug, Clone)]
+pub enum Action {
+    Show(View),
+    DismissError,
+    /// Load the first page of a feed
+    Feed(FeedSource),
+    Query(String),
+    Search,
+    /// The text of the filter at this index
+    Filter(usize, String),
+    ApplyFilters,
+    ClearFilters,
+    PreviousPage,
+    NextPage,
+    /// Open the comic at this index of the page
+    Open(usize),
+    CloseDetail,
+    RetryDetails,
+    Tick(usize),
+    TickAll,
+    Download,
+    Cancel(u64),
+    /// Pick from the books that this download found on its page
+    ChooseBooks(u64),
+    Sync,
+}
+
+/// What reaches the app: from the user, the system or background work
+pub enum Message {
+    Action(Action),
+    Feed { id: u64, result: Result<Batch> },
+    Cover { url: String, result: Result<image::Handle> },
+    Details { id: u64, result: Result<ComicDetails> },
+    Vine { id: u64, result: Result<VineAnswer> },
+    Komga(Result<Library, String>),
+    Download { id: u64, event: DownloadEvent },
+    Synced { id: u64, result: Result<(), String> },
+    Close,
+    ShutdownTimeout,
+}
+
+pub enum Cover {
+    /// Dropping it stops the fetch
+    Loading {
+        _task: task::Handle,
+    },
+    Ready(image::Handle),
+    Failed,
+}
+
+/// What the app starts from
+#[derive(Clone)]
+pub struct Setup {
+    pub config: AppConfig,
+    pub client: Client,
+    /// Whether it is used is up to `config`
+    pub vine: ComicVine,
+    pub covers: Covers,
+    /// The file to record the downloads in; None records nothing
+    pub history: Option<PathBuf>,
+    /// Shown at first
+    pub warning: Option<String>,
+}
+
+pub struct App {
+    pub config: AppConfig,
+    pub client: Client,
+    /// Set if ComicVine is enabled and has a key
+    pub vine: Option<ComicVine>,
+    pub extractor: Option<Extractor>,
+    pub view: View,
+    pub browse: Browse,
+    pub detail: Option<Detail>,
+    pub error: Option<String>,
+
+    covers: Covers,
+    /// Decoded, by URL
+    images: HashMap<String, Cover>,
+
+    pub downloads: Vec<DownloadTask>,
+    pub active: Vec<Active>,
+    /// The one rsync that is running; the others wait as `Queued`
+    pub syncing: Option<task::Handle>,
+    pub history: History,
+
+    library: Library,
+    ledger: Ledger,
+    pub komga_note: Option<String>,
+
+    /// The last id given to a request or download
+    pub last_id: u64,
+    /// The window closes once the downloads have stopped
+    pub closing: bool,
+}
+
+impl App {
+    /// Goes on with the recorded downloads
+    pub fn new(setup: Setup) -> (Self, Task<Message>) {
+        let Setup { config, client, vine, covers, history, warning } = setup;
+        let (history, unread) = history.map(History::load).unwrap_or_default();
+
+        let mut app = Self {
+            vine: vine.enabled(&config),
+            extractor: Extractor::find(),
+            view: View::Browse,
+            browse: Browse::new(&config),
+            detail: None,
+            error: warning.or(unread),
+            covers,
+            images: HashMap::new(),
+            downloads: Vec::new(),
+            active: Vec::new(),
+            syncing: None,
+            last_id: history.last_id(),
+            history,
+            library: Library::default(),
+            ledger: Ledger::default(),
+            komga_note: None,
+            closing: false,
+            config,
+            client,
+        };
+        app.recover_downloads();
+        let feed = app.open_feed(FeedSource::Latest);
+        let tasks = [feed, app.list_komga(), app.start_downloads(), app.start_sync()];
+        (app, Task::batch(tasks))
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.closing {
+            return self.update_closing(message);
+        }
+        match message {
+            Message::Action(action) => self.act(action),
+            Message::Feed { id, result } => self.show_feed(id, result),
+            Message::Cover { url, result } => {
+                self.images.insert(url, result.map_or(Cover::Failed, Cover::Ready));
+                Task::none()
+            }
+            Message::Details { id, result } => self.show_details(id, result),
+            Message::Vine { id, result } => {
+                if let Some(detail) = &mut self.detail {
+                    detail.vine.finish(id, result);
+                }
+                Task::none()
+            }
+            Message::Komga(result) => {
+                self.komga_note = result.as_ref().err().map(|why| format!("{why}; badges show the history only"));
+                self.library = result.unwrap_or_default();
+                self.mark_owned();
+                Task::none()
+            }
+            Message::Download { id, event } => self.download_event(id, event),
+            Message::Synced { id, result } => {
+                self.finish_sync(id, result);
+                Task::batch([self.start_sync(), self.list_komga()])
+            }
+            Message::Close => self.close(),
+            Message::ShutdownTimeout => Task::none(),
+        }
+    }
+
+    fn act(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::Show(view) => self.view = view,
+            Action::DismissError => self.error = None,
+            Action::Feed(feed) => return self.open_feed(feed),
+            Action::Query(query) => self.browse.query = query,
+            Action::Search => return self.search(),
+            Action::Filter(index, value) => self.browse.type_filter(index, value),
+            Action::ApplyFilters => return self.apply_filters(),
+            Action::ClearFilters => {
+                self.browse.typed = Default::default();
+                return self.apply_filters();
+            }
+            Action::PreviousPage => return self.previous_page(),
+            Action::NextPage => return self.next_page(),
+            Action::Open(index) => return self.open_comic(index),
+            Action::CloseDetail => self.detail = None,
+            Action::RetryDetails => return self.fetch_details(),
+            Action::Tick(index) => {
+                let tick = self.detail.as_mut().and_then(|d| d.picker.as_mut()?.ticked.get_mut(index));
+                if let Some(tick) = tick {
+                    *tick = !*tick;
+                }
+            }
+            Action::TickAll => {
+                if let Some(picker) = self.detail.as_mut().and_then(|d| d.picker.as_mut()) {
+                    picker.toggle_all();
+                }
+            }
+            Action::Download => return self.download(),
+            Action::Cancel(id) => self.cancel(id),
+            Action::ChooseBooks(id) => return self.choose_books(id),
+            Action::Sync => {
+                self.queue_syncs();
+                return self.start_sync();
+            }
+        }
+        Task::none()
+    }
+
+    pub fn next_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
+    }
+
+    /// Write the state of the downloads to the history. Called on every change of
+    /// state, not of progress.
+    pub fn record(&mut self) {
+        if let Err(e) = self.history.record(&self.downloads, &[]) {
+            self.error = Some(format!("Cannot save the download history: {e}"));
+        }
+        self.ledger = Ledger::new(&self.history.entries);
+        self.mark_owned();
+    }
+
+    /// Komga says before the history
+    pub fn owned(&self, title: &str, url: &str) -> Option<Owned> {
+        self.library.find(title).or_else(|| self.ledger.find(title, url))
+    }
+
+    fn list_komga(&self) -> Task<Message> {
+        let Some((url, key)) = self.config.komga() else { return Task::none() };
+        Task::perform(async move { komga::fetch(&url, &key).await }, Message::Komga)
+    }
+
+    pub fn cover(&self, url: &str) -> Option<&Cover> {
+        self.images.get(url)
+    }
+
+    /// Load the covers of the page and the open comic, unless they are there. Those
+    /// still on their way for another page are given up.
+    pub fn load_covers(&mut self) -> Task<Message> {
+        let detail = self.detail.iter().filter_map(|d| d.cover_url());
+        let wanted: Vec<String> =
+            self.browse.comics.iter().filter_map(|c| c.thumbnail_url.as_deref()).chain(detail).map(String::from).collect();
+        let full = self.images.len() > MAX_COVERS;
+        self.images.retain(|url, cover| match cover {
+            Cover::Ready(_) => !full || wanted.contains(url),
+            Cover::Loading { .. } => wanted.contains(url),
+            Cover::Failed => false,
+        });
+        let mut tasks = Vec::new();
+        for url in wanted {
+            if self.images.contains_key(&url) {
+                continue;
+            }
+            let (covers, key) = (self.covers.clone(), url.clone());
+            let load = async move {
+                let result = covers.load(&url).await.map(|cover| {
+                    let pixels = cover.into_rgba8();
+                    image::Handle::from_rgba(pixels.width(), pixels.height(), pixels.into_raw())
+                });
+                Message::Cover { url, result }
+            };
+            let (task, handle) = Task::future(load).abortable();
+            self.images.insert(key, Cover::Loading { _task: handle.abort_on_drop() });
+            tasks.push(task);
+        }
+        Task::batch(tasks)
+    }
+
+    /// Stop everything in the background. The window closes when the last download
+    /// has ended, or after a while.
+    fn close(&mut self) -> Task<Message> {
+        self.closing = true;
+        self.browse.loading = None;
+        self.images.clear();
+        // Kills the rsync
+        if let Some(sync) = self.syncing.take() {
+            sync.abort();
+        }
+        self.stop_downloads();
+        if self.active.is_empty() {
+            return iced::exit();
+        }
+        Task::perform(tokio::time::sleep(SHUTDOWN_TIMEOUT), |()| Message::ShutdownTimeout)
+    }
+
+    /// Only what the downloads still report counts, such as one saved in the meantime
+    fn update_closing(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Download { id, event } => {
+                self.last_download_event(id, event);
+                if self.active.is_empty() { iced::exit() } else { Task::none() }
+            }
+            Message::Synced { id, result } => {
+                self.finish_sync(id, result);
+                Task::none()
+            }
+            Message::ShutdownTimeout => iced::exit(),
+            _ => Task::none(),
+        }
+    }
+}

@@ -1,8 +1,8 @@
 # Baxter
 
-Search for and download comics from [getcomics.org](https://getcomics.org/). Baxter is the engine and command line of [RustComic](https://github.com/BorNaja/RustComic) without its terminal UI, as the base for a desktop GUI.
+Search for and download comics from [getcomics.org](https://getcomics.org/). Baxter is the engine and command line of [RustComic](https://github.com/BorNaja/RustComic) without its terminal UI, with a desktop GUI on top.
 
-**Status:** early. The `search`, `get` and `sync` commands work; the GUI is not wired up yet.
+**Status:** early. The `search`, `get` and `sync` commands work. The GUI browses, downloads and syncs; it has no settings form or page viewer yet.
 
 ## Build
 
@@ -15,6 +15,8 @@ cargo build --release
 The binary is `target/release/baxter`.
 
 ## Usage
+
+`baxter` without a command opens the GUI. The commands work without a display:
 
 ```bash
 # Search, pick some, download them
@@ -44,7 +46,7 @@ rsync_destination = "nas:/comics"
 
 ## Development
 
-`src/lib.rs` exports the engine, and `src/main.rs` is the command line on top of it.
+`src/lib.rs` exports the engine, `src/gui/` is the [iced](https://iced.rs) GUI, and `src/main.rs` starts it or a command.
 
 ```bash
 cargo fmt --check

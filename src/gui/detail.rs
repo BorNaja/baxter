@@ -1,0 +1,263 @@
+//! The overlay with one comic: what its page and ComicVine say, and which of its
+//! books to download.
+
+use super::browse;
+use super::state::{Action, App, Message};
+use super::theme;
+use crate::books::{self, BookPicker};
+use crate::comicvine::Confidence;
+use crate::download::{DownloadOptions, DownloadTask};
+use crate::info::{self, VineState};
+use crate::ownership::Owned;
+use crate::scraper::{self, ComicDetails, ComicResult};
+use anyhow::Result;
+use iced::widget::{button, checkbox, column, container, row, scrollable, space, text};
+use iced::{Center, Element, Fill, Task};
+
+pub enum Page {
+    Loading,
+    Ready(ComicDetails),
+    Failed(String),
+}
+
+pub struct Detail {
+    pub comic: ComicResult,
+    owned: Option<Owned>,
+    page: Page,
+    /// Set if the page has several books
+    pub picker: Option<BookPicker>,
+    pub vine: VineState,
+    /// Only answers to this request count
+    request: u64,
+    /// The download that waits for the choice of books
+    waiting: Option<u64>,
+}
+
+impl Detail {
+    /// The listing's cover, which is in memory already, or else the page's
+    pub fn cover_url(&self) -> Option<&str> {
+        self.comic.thumbnail_url.as_deref().or(match &self.page {
+            Page::Ready(details) => details.cover_url.as_deref(),
+            _ => None,
+        })
+    }
+
+    /// How many downloads the button starts
+    fn chosen(&self) -> usize {
+        match (&self.page, &self.picker) {
+            (_, Some(picker)) => picker.ticked.iter().filter(|t| **t).count(),
+            (Page::Ready(details), None) => details.groups.len(),
+            _ => 0,
+        }
+    }
+}
+
+impl App {
+    pub fn open_comic(&mut self, index: usize) -> Task<Message> {
+        match self.browse.comics.get(index).cloned() {
+            Some(comic) => self.open_detail(comic, None),
+            None => Task::none(),
+        }
+    }
+
+    pub fn choose_books(&mut self, id: u64) -> Task<Message> {
+        let Some(task) = self.downloads.iter().find(|t| t.id == id) else { return Task::none() };
+        let comic = ComicResult { title: task.title.clone(), page_url: task.url.clone(), ..ComicResult::default() };
+        self.open_detail(comic, Some(id))
+    }
+
+    fn open_detail(&mut self, comic: ComicResult, waiting: Option<u64>) -> Task<Message> {
+        let mut vine = VineState::default();
+        let mut lookup = Task::none();
+        if let Some(client) = self.vine.clone() {
+            let (id, comic) = (self.next_id(), comic.clone());
+            vine.start(id);
+            lookup = Task::future(async move { Message::Vine { id, result: info::lookup(&client, &comic).await } });
+        }
+        let owned = self.owned(&comic.title, &comic.page_url);
+        self.detail = Some(Detail { comic, owned, page: Page::Loading, picker: None, vine, request: 0, waiting });
+        Task::batch([self.fetch_details(), lookup])
+    }
+
+    pub fn fetch_details(&mut self) -> Task<Message> {
+        let id = self.next_id();
+        let Some(detail) = &mut self.detail else { return Task::none() };
+        detail.page = Page::Loading;
+        detail.request = id;
+        let (client, url) = (self.client.clone(), detail.comic.page_url.clone());
+        Task::future(async move { Message::Details { id, result: scraper::get_details(&client, &url).await } })
+    }
+
+    pub fn show_details(&mut self, id: u64, result: Result<ComicDetails>) -> Task<Message> {
+        let Some(detail) = self.detail.as_mut().filter(|d| d.request == id) else { return Task::none() };
+        match result {
+            Ok(details) => {
+                if details.groups.len() > 1 {
+                    let mut page = DownloadTask::new(0, detail.comic.title.clone(), detail.comic.page_url.clone());
+                    page.groups.clone_from(&details.groups);
+                    detail.picker = Some(BookPicker::new(&page));
+                }
+                detail.page = Page::Ready(details);
+            }
+            Err(e) => detail.page = Page::Failed(format!("{e:#}")),
+        }
+        // Its page may name a cover that the listing did not
+        self.load_covers()
+    }
+
+    /// Queue the open comic, or its ticked books
+    pub fn download(&mut self) -> Task<Message> {
+        let Some(detail) = self.detail.take_if(|d| d.chosen() > 0) else { return Task::none() };
+        // One that was cancelled or removed since is no longer waiting
+        let waiting = self.downloads.iter().position(|t| Some(t.id) == detail.waiting && t.is_choosing());
+        let page = match waiting {
+            Some(index) => self.downloads.remove(index),
+            None => {
+                let (id, ComicResult { title, page_url, .. }) = (self.next_id(), detail.comic);
+                let options = self.options_for(&page_url, self.config.output_dir.clone(), None);
+                DownloadTask::queued(id, title, page_url, options, self.vine.as_ref())
+            }
+        };
+        match detail.picker {
+            Some(picker) => {
+                let tasks = books::split(&page, picker.chosen(), &mut self.last_id, self.vine.as_ref());
+                self.downloads.extend(tasks);
+            }
+            // The page has a single book by now
+            None => self.downloads.push(DownloadTask::queued(page.id, page.title, page.url, page.options, self.vine.as_ref())),
+        }
+        self.record();
+        self.start_downloads()
+    }
+
+    pub fn options_for(&self, url: &str, output_dir: String, folder: Option<String>) -> DownloadOptions {
+        DownloadOptions::new(&self.config, self.vine.clone(), self.extractor, url, output_dir, folder)
+    }
+}
+
+pub fn view<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
+    let mut facts = column![text(&detail.comic.title).size(22)].spacing(14);
+    if let Some(owned) = &detail.owned {
+        let reason = text(&owned.reason).size(13).color(theme::MUTED);
+        facts = facts.push(row![browse::badge(owned), reason].spacing(8).align_y(Center));
+    }
+    facts = match &detail.page {
+        Page::Loading => facts.push(muted("Loading the page...")),
+        Page::Failed(why) => {
+            let retry = button(text("Try again").size(13)).style(theme::secondary).on_press(Action::RetryDetails);
+            facts.push(text(format!("Cannot load the page: {why}")).size(14).color(theme::DANGER)).push(retry)
+        }
+        Page::Ready(details) => facts.push(about(details)),
+    };
+    facts = facts.push(comicvine(app, &detail.vine));
+    if let Some(picker) = &detail.picker {
+        facts = facts.push(checklist(picker));
+    }
+
+    let cover = container(browse::cover(app, detail.cover_url())).width(230).height(350);
+    // Room for the scrollbar
+    let facts = scrollable(container(facts).padding(iced::padding::right(16))).width(Fill).height(Fill);
+    let body = row![cover, facts].spacing(20).height(Fill);
+
+    let label = match (detail.chosen(), &detail.picker) {
+        (0, Some(_)) => "Tick a book to download".to_string(),
+        (n, Some(_)) if n > 1 => format!("Download {n} books"),
+        _ => "Download".to_string(),
+    };
+    let start = (detail.chosen() > 0).then_some(Action::Download);
+    let buttons = row![
+        space().width(Fill),
+        button(text("Close").size(15)).padding([8, 18]).style(theme::secondary).on_press(Action::CloseDetail),
+        button(text(label).size(15)).padding([8, 18]).style(theme::primary).on_press_maybe(start),
+    ];
+    container(column![body, buttons.spacing(10)].spacing(16))
+        .padding(20)
+        .max_width(940)
+        .max_height(720)
+        .style(theme::panel)
+        .into()
+}
+
+fn muted<'a>(line: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    text(line).size(13).color(theme::MUTED)
+}
+
+fn heading<'a>(line: &'a str) -> text::Text<'a> {
+    text(line).size(15).color(theme::ACCENT)
+}
+
+fn about(details: &ComicDetails) -> Element<'_, Action> {
+    let facts =
+        [("Year", &details.year), ("Size", &details.file_size), ("Language", &details.language), ("Format", &details.format)];
+    let facts: Vec<String> = facts.iter().filter_map(|(name, fact)| Some(format!("{name}: {}", fact.as_ref()?))).collect();
+    let mut about = column![muted(facts.join("  |  "))].spacing(10);
+    if !details.synopsis.is_empty() {
+        about = about.push(text(&details.synopsis).size(14));
+    }
+    if !details.contained_issues.is_empty() {
+        about = about.push(muted(format!("Contains: {}", details.contained_issues.join(", "))));
+    }
+    if details.groups.is_empty() {
+        about = about.push(text("This page has no downloads.").size(14).color(theme::DANGER));
+    }
+    about.into()
+}
+
+fn comicvine<'a>(app: &App, state: &'a VineState) -> Element<'a, Action> {
+    let mut section = column![heading("ComicVine")].spacing(6);
+    if app.vine.is_none() {
+        return section.push(muted("Off. It needs comicvine_enabled and an API key in config.toml.")).into();
+    }
+    if state.loading {
+        section = section.push(muted("Looking for a match..."));
+    }
+    if let Some(note) = &state.note {
+        section = section.push(muted(note));
+    }
+    let Some(found) = state.matches.first() else { return section.into() };
+    let name = match found.start_year {
+        Some(year) => format!("{} ({year})", found.name),
+        None => found.name.clone(),
+    };
+    let sure = match found.confidence() {
+        Confidence::High => "good match",
+        Confidence::Medium => "likely match",
+        Confidence::Low => "doubtful match",
+    };
+    let issues = format!("{} issues", found.issue_count);
+    let line: Vec<&str> = found.publisher.as_deref().into_iter().chain([issues.as_str(), sure]).collect();
+    section = section.push(text(name).size(14)).push(muted(line.join("  |  ")));
+    if let Some(meta) = &state.meta {
+        let people = |names: &[String]| (!names.is_empty()).then(|| names.join(", "));
+        let facts = [
+            ("Issue title", meta.title.clone()),
+            ("Date", meta.date.clone()),
+            ("Writers", people(&meta.writers)),
+            ("Pencillers", people(&meta.pencillers)),
+            ("Characters", people(&meta.characters)),
+        ];
+        for (name, fact) in facts {
+            section = section.push(fact.map(|fact| muted(format!("{name}: {fact}"))));
+        }
+        if !meta.summary.is_empty() {
+            section = section.push(text(&meta.summary).size(14));
+        }
+    }
+    section.into()
+}
+
+fn checklist(picker: &BookPicker) -> Element<'_, Action> {
+    let all = button(text("All / none").size(12)).padding([3, 10]).style(theme::secondary).on_press(Action::TickAll);
+    let title = heading("Books on this page");
+    let mut list = column![row![title, all].spacing(12).align_y(Center)].spacing(8);
+    let mut under = "";
+    for (index, (group, ticked)) in picker.groups.iter().zip(&picker.ticked).enumerate() {
+        if group.heading != under {
+            under = &group.heading;
+            list = list.push(muted(under));
+        }
+        let tick = checkbox(*ticked).label(group.name()).text_size(14).on_toggle(move |_| Action::Tick(index));
+        list = list.push(tick);
+    }
+    list.into()
+}

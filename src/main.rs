@@ -1,14 +1,12 @@
 use anyhow::Result;
 use baxter::cli::{self, Cli};
+use baxter::gui;
 use clap::Parser;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     match Cli::parse().command {
-        Some(command) => cli::run(command).await,
-        None => {
-            println!("The GUI is not wired up yet. See `baxter --help` for the commands.");
-            Ok(())
-        }
+        Some(command) => tokio::runtime::Runtime::new()?.block_on(cli::run(command)),
+        // iced brings its own runtime, which cannot be inside another one
+        None => gui::run(),
     }
 }

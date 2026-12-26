@@ -30,7 +30,7 @@ use tokio::sync::oneshot;
 #[derive(Parser, Debug, Clone)]
 #[command(name = "baxter", version, about)]
 pub struct Cli {
-    /// Without one, the GUI is to open
+    /// Without one, the GUI opens
     #[command(subcommand)]
     pub command: Option<Command>,
 }
