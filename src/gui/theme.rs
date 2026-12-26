@@ -23,7 +23,7 @@ pub fn theme() -> Theme {
     static THEME: LazyLock<Theme> = LazyLock::new(|| {
         let palette =
             Palette { background: BACKGROUND, text: TEXT, primary: ACCENT, success: SUCCESS, warning: ACCENT, danger: DANGER };
-        Theme::custom("Baxter", palette)
+        Theme::custom("baxter", palette)
     });
     THEME.clone()
 }

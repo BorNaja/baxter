@@ -1,6 +1,6 @@
-# Baxter
+# baxter
 
-Search for and download comics from [getcomics.org](https://getcomics.org/). Baxter is the engine and command line of [RustComic](https://github.com/BorNaja/RustComic) without its terminal UI, with a desktop GUI on top.
+Search for and download comics from [getcomics.org](https://getcomics.org/). baxter is the engine and command line of [RustComic](https://github.com/BorNaja/RustComic) without its terminal UI, with a desktop GUI on top.
 
 **Status:** early. The `search`, `get` and `sync` commands work. The GUI browses, downloads, syncs and shows the pages of finished `.cbz` downloads, and has a form for the settings.
 

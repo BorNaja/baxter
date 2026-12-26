@@ -1,4 +1,4 @@
-//! The engine of Baxter: search, downloads, archives, metadata and sync, and
+//! The engine of baxter: search, downloads, archives, metadata and sync, and
 //! the GUI on top of it, which the rest does not depend on.
 
 pub mod archive;

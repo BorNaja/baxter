@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs and drives Baxter's GUI in a headless gamescope. See ../SKILL.md."""
+"""Runs and drives baxter's GUI in a headless gamescope. See ../SKILL.md."""
 
 import ctypes as c
 import http.server

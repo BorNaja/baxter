@@ -1,4 +1,4 @@
-# Baxter
+# baxter
 
 Searches for and downloads comics from getcomics.org: an engine (`src/*.rs`), a CLI (`src/cli.rs`) and an iced GUI (`src/gui/`).
 

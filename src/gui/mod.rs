@@ -53,7 +53,7 @@ pub fn run() -> Result<()> {
         (app, Task::batch([task, Task::future(told_to_stop()).map(|()| Message::Close)]))
     };
     iced::application(boot, App::update, view)
-        .title("Baxter")
+        .title("baxter")
         .theme(|_: &App| theme::theme())
         .subscription(subscription)
         .window(window::Settings {
@@ -151,7 +151,7 @@ fn header(app: &App) -> Element<'_, Action> {
         n => format!("Downloads ({n})"),
     };
     let bar = row![
-        text("Baxter").size(20).color(theme::ACCENT),
+        text("baxter").size(20).color(theme::ACCENT),
         space().width(12),
         tab("Browse".into(), View::Browse),
         tab(downloads, View::Downloads),

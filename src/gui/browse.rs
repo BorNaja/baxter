@@ -486,8 +486,8 @@ pub fn cover<'a>(app: &'a App, url: Option<&str>) -> Element<'a, Action> {
 
 pub fn badge(owned: &Owned) -> Element<'_, Action> {
     let (label, color) = match owned.source {
-        Source::Komga => ("[Komga]", theme::KOMGA),
-        Source::Local => ("[Local]", theme::SUCCESS),
+        Source::Komga => ("Komga", theme::KOMGA),
+        Source::Local => ("Local", theme::SUCCESS),
     };
     let badge = container(text(label).size(11)).padding([1, 6]).style(theme::badge(color));
     let reason = container(text(&owned.reason).size(12)).padding(8).max_width(320).style(theme::panel);

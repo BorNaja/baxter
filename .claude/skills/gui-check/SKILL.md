@@ -1,6 +1,6 @@
 ---
 name: gui-check
-description: Run Baxter's GUI headlessly with isolated config and data, drive it with clicks and keys, and take screenshots. Use after changing src/gui/, or to see how the GUI looks or behaves.
+description: Run baxter's GUI headlessly with isolated config and data, drive it with clicks and keys, and take screenshots. Use after changing src/gui/, or to see how the GUI looks or behaves.
 ---
 
 # Check the GUI
