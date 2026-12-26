@@ -6,6 +6,7 @@ use super::downloads::{Active, SHUTDOWN_TIMEOUT};
 use super::keys::Shortcut;
 use super::peek::{self, Fit, Turn, Viewer, Zoom};
 use super::settings::{Edit, SettingsForm};
+use super::theme;
 use crate::archive::Extractor;
 use crate::comicvine::ComicVine;
 use crate::config::{AppConfig, ViewMode};
@@ -19,8 +20,9 @@ use crate::ownership::{Ledger, Library, Owned};
 use crate::peek::Peek;
 use crate::scraper::{Batch, ComicDetails, FeedSource};
 use anyhow::Result;
+use iced::theme::Mode;
 use iced::widget::image;
-use iced::{Task, task};
+use iced::{Task, Theme, system, task};
 use reqwest::Client;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -129,6 +131,8 @@ pub enum Message {
         index: usize,
         page: peek::Page,
     },
+    /// What the desktop now prefers
+    SystemTheme(Mode),
     /// The note with this id was up long enough
     SettingsNoteOver(u64),
     /// The window is to be closed, which the user may have to confirm
@@ -169,6 +173,8 @@ pub struct App {
     pub config_path: Option<PathBuf>,
     /// The settings as they are being edited
     pub settings: SettingsForm,
+    /// What the desktop prefers, as far as it is known
+    pub system: Mode,
     pub client: Client,
     /// What `vine` is made from
     comicvine: ComicVine,
@@ -222,6 +228,7 @@ impl App {
             comicvine: vine,
             settings: SettingsForm::new(&config),
             config_path,
+            system: Mode::None,
             extractor: Extractor::find(),
             view: View::Browse,
             browse: Browse::new(&config),
@@ -249,7 +256,8 @@ impl App {
         };
         app.recover_downloads();
         let feed = app.open_feed(FeedSource::Latest);
-        let tasks = [feed, app.list_komga(), app.start_downloads(), app.start_sync()];
+        let system = system::theme().map(Message::SystemTheme);
+        let tasks = [feed, app.list_komga(), app.start_downloads(), app.start_sync(), system];
         (app, Task::batch(tasks))
     }
 
@@ -298,6 +306,10 @@ impl App {
             }
             Message::PeekOpened { id, result } => self.peek_opened(id, result),
             Message::PeekPage { id, index, page } => self.peek_page(id, index, page),
+            Message::SystemTheme(mode) => {
+                self.system = mode;
+                Task::none()
+            }
             Message::SettingsNoteOver(id) => {
                 self.settings.end_note(id);
                 Task::none()
@@ -376,6 +388,11 @@ impl App {
             Action::DontAskAgain(tick) => self.quitting = self.quitting.map(|_| tick),
         }
         Task::none()
+    }
+
+    /// The colors to draw with: those picked in the settings, even if not saved yet
+    pub fn theme(&self) -> Theme {
+        theme::theme(theme::resolve(self.settings.theme(), self.system))
     }
 
     pub fn next_id(&mut self) -> u64 {

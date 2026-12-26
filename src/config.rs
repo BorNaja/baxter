@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -43,6 +44,9 @@ pub struct AppConfig {
     /// The view that results open in
     #[serde(deserialize_with = "view_mode")]
     pub view: ViewMode,
+    /// The colors of the GUI
+    #[serde(deserialize_with = "theme_name")]
+    pub theme: ThemeName,
     /// Size cap of the cover cache on disk, in MiB
     pub max_cover_cache_mb: u64,
     /// Experimental: look comics up on ComicVine
@@ -91,6 +95,7 @@ impl Default for AppConfig {
             min: None,
             max: None,
             view: ViewMode::Scroll,
+            theme: ThemeName::Dark,
             max_cover_cache_mb: 100,
             comicvine_enabled: false,
             comicvine_api_key: String::new(),
@@ -123,6 +128,74 @@ pub enum ViewMode {
 /// Anything but a known view is the default: a typo here must not cost the other settings
 fn view_mode<'de, D: serde::Deserializer<'de>>(input: D) -> Result<ViewMode, D::Error> {
     Ok(toml::Value::deserialize(input)?.try_into().unwrap_or_default())
+}
+
+/// The colors of the GUI. All after `Light` are those of rustcomic; its `terminal` has no
+/// colors of its own, and is `Dark` here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeName {
+    /// Dark or light, as the desktop is
+    System,
+    #[default]
+    Dark,
+    Light,
+    Catppuccin,
+    Gruvbox,
+    TokyoNight,
+    Nord,
+    RosePine,
+    Dracula,
+    SilverAge,
+    Halftone,
+    Newsprint,
+}
+
+impl ThemeName {
+    pub const ALL: [Self; 12] = [
+        Self::System,
+        Self::Dark,
+        Self::Light,
+        Self::Catppuccin,
+        Self::Gruvbox,
+        Self::TokyoNight,
+        Self::Nord,
+        Self::RosePine,
+        Self::Dracula,
+        Self::SilverAge,
+        Self::Halftone,
+        Self::Newsprint,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System (Auto)",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Catppuccin => "Catppuccin",
+            Self::Gruvbox => "Gruvbox",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Nord => "Nord",
+            Self::RosePine => "Rosé Pine",
+            Self::Dracula => "Dracula",
+            Self::SilverAge => "Silver Age",
+            Self::Halftone => "Halftone",
+            Self::Newsprint => "Newsprint",
+        }
+    }
+}
+
+impl fmt::Display for ThemeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Anything but a known name, in any case, is the default, as for the view
+fn theme_name<'de, D: serde::Deserializer<'de>>(input: D) -> Result<ThemeName, D::Error> {
+    let value = toml::Value::deserialize(input)?;
+    let name = value.as_str().unwrap_or_default().trim().to_ascii_lowercase();
+    Ok(toml::Value::String(name).try_into().unwrap_or_default())
 }
 
 /// What optimized pages are encoded as
@@ -408,6 +481,7 @@ pub mod tests {
             min: Some(2),
             max: None,
             view: ViewMode::List,
+            theme: ThemeName::Nord,
             max_cover_cache_mb: 5,
             comicvine_enabled: true,
             komga_url: Some("http://nas:25600".into()),
@@ -453,14 +527,14 @@ pub mod tests {
         let dir = temp_dir();
         let path = dir.join("config.toml");
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        fs::write(&path, "theme = \"nord\"\nkomga_url = \"http://old\"\nmax = 9\n[extra]\na = 1\n").unwrap();
+        fs::write(&path, "notify_terminal = true\nkomga_url = \"http://old\"\nmax = 9\n[extra]\na = 1\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         // Set in the file, but no longer in the settings
         let config = AppConfig { komga_url: None, max: None, ..changed() };
         assert_eq!(save(&path, &config).unwrap(), None);
         assert_eq!((load(&path).unwrap(), mode(&path)), (Some(config), 0o600));
         let table: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!((table["theme"].as_str(), table["extra"]["a"].as_integer()), (Some("nord"), Some(1)));
+        assert_eq!((table["notify_terminal"].as_bool(), table["extra"]["a"].as_integer()), (Some(true), Some(1)));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
 
         // What cannot be read may still hold a key that the user wants back
@@ -536,17 +610,57 @@ pub mod tests {
     fn a_rustcomic_config_still_loads() {
         let dir = temp_dir();
         let path = dir.join("config.toml");
-        let shared = toml::to_string_pretty(&changed()).unwrap().replace("view = \"list\"\n", "");
-        for (view, ui) in [
+        let shared = toml::to_string_pretty(&changed()).unwrap().replace("view = \"list\"\ntheme = \"nord\"\n", "");
+        for (view, theme, ui) in [
             (
                 ViewMode::Grid,
+                ThemeName::Nord,
                 "view = \"grid\"\ngrid_results = 30\nlist_results = 48\nmax_grid_columns = 3\ntheme = \"nord\"\nnotify_terminal = true\n",
             ),
-            (ViewMode::Scroll, "view = 3\ngrid_results = \"x\"\ntheme = [\"nord\"]\n"),
+            (ViewMode::Scroll, ThemeName::Dark, "view = 3\ngrid_results = \"x\"\ntheme = [\"nord\"]\n"),
         ] {
             fs::write(&path, format!("{ui}{shared}")).unwrap();
-            assert_eq!(load(&path).unwrap(), Some(AppConfig { view, ..changed() }));
+            assert_eq!(load(&path).unwrap(), Some(AppConfig { view, theme, ..changed() }));
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn themes_round_trip_and_unknown_ones_are_dark() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        // As users and rustcomic write them
+        let names = [
+            "system",
+            "dark",
+            "light",
+            "catppuccin",
+            "gruvbox",
+            "tokyo-night",
+            "nord",
+            "rose-pine",
+            "dracula",
+            "silver-age",
+            "halftone",
+            "newsprint",
+        ];
+        for (theme, name) in ThemeName::ALL.into_iter().zip(names) {
+            save(&path, &AppConfig { theme, ..AppConfig::default() }).unwrap();
+            assert!(fs::read_to_string(&path).unwrap().contains(&format!("theme = \"{name}\"\n")), "{name}");
+            assert_eq!(load(&path).unwrap().unwrap().theme, theme);
+        }
+        for (written, theme) in [
+            ("\"terminal\"", ThemeName::Dark),
+            ("\"gruvbocks\"", ThemeName::Dark),
+            ("\"\"", ThemeName::Dark),
+            ("3", ThemeName::Dark),
+            ("[\"nord\"]", ThemeName::Dark),
+            ("\" Nord \"", ThemeName::Nord),
+        ] {
+            fs::write(&path, format!("theme = {written}\nauto_unzip = false\n")).unwrap();
+            assert_eq!(load(&path).unwrap(), Some(AppConfig { theme, auto_unzip: false, ..AppConfig::default() }), "{written}");
+        }
+        assert_eq!(toml::from_str::<AppConfig>("").unwrap().theme, ThemeName::Dark);
         fs::remove_dir_all(dir).unwrap();
     }
 

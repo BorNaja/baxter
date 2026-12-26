@@ -44,6 +44,8 @@ convert_cbr = true
 rsync_destination = "nas:/comics"
 ```
 
+`theme` sets the colors of the GUI: `system` (follows the desktop), `dark` (the default), `light`, or one of RustComic's: `catppuccin`, `gruvbox`, `tokyo-night`, `nord`, `rose-pine`, `dracula`, `silver-age`, `halftone`, `newsprint`. Anything else, such as RustComic's `terminal`, is `dark`.
+
 `convert_cbr` needs `unrar`, `7z` or `bsdtar`. RustComic's [CONFIGURATION.md](https://github.com/BorNaja/RustComic/blob/main/CONFIGURATION.md) describes the shared settings.
 
 ## Keyboard

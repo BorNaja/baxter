@@ -15,13 +15,13 @@ mod theme;
 mod title;
 
 use crate::comicvine::{self, ComicVine};
-use crate::config::{self, AppConfig};
+use crate::config::{self, AppConfig, ThemeName};
 use crate::covers::Covers;
 use crate::diskcache::DiskCache;
 use crate::{download, history};
 use anyhow::{Context, Result};
 use iced::widget::{button, column, container, mouse_area, opaque, row, space, stack, text};
-use iced::{Element, Fill, Size, Subscription, Task, event, keyboard, window};
+use iced::{Element, Fill, Size, Subscription, Task, event, keyboard, system, window};
 use state::{Action, App, Message, Setup, View};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -47,7 +47,7 @@ pub fn run() -> Result<()> {
     };
     iced::application(boot, App::update, view)
         .title("baxter")
-        .theme(|_: &App| theme::theme())
+        .theme(App::theme)
         .subscription(subscription)
         .window(window::Settings {
             size: Size::new(1200.0, 820.0),
@@ -95,13 +95,16 @@ fn subscription(app: &App) -> Subscription<Message> {
             _ => None,
         }));
     }
+    if app.settings.theme() == ThemeName::System {
+        all.push(system::theme_changes().map(Message::SystemTheme));
+    }
     Subscription::batch(all)
 }
 
 fn view(app: &App) -> Element<'_, Message> {
     if app.closing {
         let note = "Stopping the downloads. They go on from here next time.";
-        return container(text(note).color(theme::MUTED)).center(Fill).into();
+        return container(text(note).style(theme::muted)).center(Fill).into();
     }
     let page = match app.view {
         View::Browse => browse::view(app),
@@ -119,7 +122,8 @@ fn view(app: &App) -> Element<'_, Message> {
         let panel = container(opaque(detail::view(app, detail))).center(Fill).padding(28).style(theme::scrim);
         opaque(mouse_area(panel).on_press(Action::CloseDetail))
     });
-    let peek = app.peek.as_ref().map(|viewer| opaque(container(peek::view(viewer)).style(theme::page)));
+    let peek =
+        app.peek.as_ref().map(|viewer| opaque(container(peek::view(viewer, theme::canvas(&app.theme()))).style(theme::page)));
     let quit = app.quitting.map(|dont_ask| opaque(quit::view(app, dont_ask)));
     let layers = [Some(base.into()), detail, peek, quit, Some(keys::Shield.into())];
     // A stack in any case: without the same root, `base` would lose its scroll position
@@ -140,13 +144,13 @@ fn header(app: &App) -> Element<'_, Action> {
         n => format!("Downloads ({n})"),
     };
     let bar = row![
-        text("baxter").size(20).color(theme::ACCENT),
+        text("baxter").size(20).style(theme::accent),
         space().width(12),
         tab("Browse".into(), View::Browse),
         tab(downloads, View::Downloads),
         tab("Settings".into(), View::Settings),
         space().width(Fill),
-        text(app.komga_note.as_deref().unwrap_or_default()).size(12).color(theme::MUTED),
+        text(app.komga_note.as_deref().unwrap_or_default()).size(12).style(theme::muted),
     ];
     container(bar.spacing(6).align_y(iced::Center)).padding([10, 20]).width(Fill).style(theme::bar).into()
 }

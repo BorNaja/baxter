@@ -6,10 +6,11 @@ use super::keys::{self, Shortcut};
 use super::peek::{Book, Page, Turn, Viewer};
 use super::settings::{Edit, Field};
 use super::state::{Action, App, Message, Setup, View};
+use super::theme;
 use crate::archive::tests::zip_of;
 use crate::cbz::tests::page;
 use crate::comicvine::ComicVine;
-use crate::config::{self, AppConfig, NotifyMode, ViewMode};
+use crate::config::{self, AppConfig, NotifyMode, ThemeName, ViewMode};
 use crate::covers::Covers;
 use crate::download::tests::{gated_server, into_dir, temp_dir, wait_for_parts};
 use crate::download::{DownloadEvent, DownloadStatus, Outcome, Resume, Saved, http_client};
@@ -20,6 +21,7 @@ use crate::rsync::SyncState;
 use crate::scraper::{Batch, ComicDetails, ComicResult, DownloadGroup, FeedSource};
 use futures_util::StreamExt;
 use iced::keyboard::{self, Key, Location, Modifiers, key};
+use iced::theme::Mode;
 use iced::{event, window};
 use image::ImageFormat;
 use std::path::Path;
@@ -687,6 +689,57 @@ fn edits_wait_for_save_and_can_be_taken_back() {
     edit(&mut a, Edit::Reset);
     edit(&mut a, Edit::Save);
     assert_eq!((config::load(&dir.join("config.toml")).unwrap(), &a.config), (Some(AppConfig::default()), &AppConfig::default()));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_theme_shows_at_once_but_is_kept_only_once_saved() {
+    let dir = temp_dir();
+    let path = dir.join("config.toml");
+    let mut a = app(&dir, AppConfig { theme: ThemeName::Nord, ..AppConfig::default() });
+    let shown = |a: &App, name: ThemeName| a.theme() == theme::theme(name);
+    assert!(shown(&a, ThemeName::Nord));
+    act(&mut a, Action::Show(View::Settings));
+    edit(&mut a, Edit::Theme(ThemeName::Light));
+    assert!(shown(&a, ThemeName::Light) && a.settings.is_dirty());
+    // In the other views too, until it is saved or taken back
+    act(&mut a, Action::Show(View::Browse));
+    assert!(shown(&a, ThemeName::Light) && a.settings.is_dirty());
+    assert!(a.config.theme == ThemeName::Nord && !path.exists());
+    edit(&mut a, Edit::Discard);
+    assert!(shown(&a, ThemeName::Nord) && !a.settings.is_dirty());
+
+    edit(&mut a, Edit::Reset);
+    assert!(shown(&a, ThemeName::Dark) && a.settings.is_dirty());
+    edit(&mut a, Edit::Discard);
+    assert!(shown(&a, ThemeName::Nord) && !path.exists());
+
+    edit(&mut a, Edit::Theme(ThemeName::Dracula));
+    edit(&mut a, Edit::Save);
+    assert!(shown(&a, ThemeName::Dracula) && !a.settings.is_dirty());
+    assert_eq!(config::load(&path).unwrap().unwrap().theme, ThemeName::Dracula);
+    // One that is not saved is gone with the window
+    edit(&mut a, Edit::Theme(ThemeName::Light));
+    let _ = a.update(Message::Close);
+    assert_eq!(config::load(&path).unwrap().unwrap().theme, ThemeName::Dracula);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_the_system_theme_follows_the_desktop() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { theme: ThemeName::System, ..AppConfig::default() });
+    let dark = |a: &App| a.theme() == theme::theme(ThemeName::Dark);
+    assert!(dark(&a));
+    for (mode, is_dark) in [(Mode::Light, false), (Mode::Dark, true), (Mode::Light, false), (Mode::None, true)] {
+        let _ = a.update(Message::SystemTheme(mode));
+        assert_eq!(dark(&a), is_dark, "{mode:?}");
+    }
+    let _ = a.update(Message::SystemTheme(Mode::Light));
+    edit(&mut a, Edit::Theme(ThemeName::Dark));
+    assert!(dark(&a));
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }

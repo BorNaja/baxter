@@ -139,14 +139,14 @@ impl App {
 pub fn view<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
     let mut facts = column![text(&detail.comic.title).size(22)].spacing(14);
     if let Some(owned) = &detail.owned {
-        let reason = text(&owned.reason).size(13).color(theme::MUTED);
+        let reason = text(&owned.reason).size(13).style(theme::muted);
         facts = facts.push(row![browse::badge(owned), reason].spacing(8).align_y(Center));
     }
     facts = match &detail.page {
         Page::Loading => facts.push(muted("Loading the page...")),
         Page::Failed(why) => {
             let retry = button(text("Try again").size(13)).style(theme::secondary).on_press(Action::RetryDetails);
-            facts.push(text(format!("Cannot load the page: {why}")).size(14).color(theme::DANGER)).push(retry)
+            facts.push(text(format!("Cannot load the page: {why}")).size(14).style(theme::danger)).push(retry)
         }
         Page::Ready(details) => facts.push(about(details)),
     };
@@ -175,16 +175,16 @@ pub fn view<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
         .padding(20)
         .max_width(940)
         .max_height(720)
-        .style(theme::panel)
+        .style(theme::elevated)
         .into()
 }
 
 fn muted<'a>(line: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(line).size(13).color(theme::MUTED)
+    text(line).size(13).style(theme::muted)
 }
 
 fn heading<'a>(line: &'a str) -> text::Text<'a> {
-    text(line).size(15).color(theme::ACCENT)
+    text(line).size(15).style(theme::accent)
 }
 
 fn about(details: &ComicDetails) -> Element<'_, Action> {
@@ -199,7 +199,7 @@ fn about(details: &ComicDetails) -> Element<'_, Action> {
         about = about.push(muted(format!("Contains: {}", details.contained_issues.join(", "))));
     }
     if details.groups.is_empty() {
-        about = about.push(text("This page has no downloads.").size(14).color(theme::DANGER));
+        about = about.push(text("This page has no downloads.").size(14).style(theme::danger));
     }
     about.into()
 }

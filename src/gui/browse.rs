@@ -13,7 +13,7 @@ use iced::widget::{
     button, center, column, container, grid, image, operation, responsive, row, scrollable, sensor, space, text, text_input,
     tooltip,
 };
-use iced::{Center, ContentFit, Element, Fill, Task, task};
+use iced::{Center, ContentFit, Element, Fill, Task, Theme, task};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -413,7 +413,7 @@ fn results(app: &App) -> Element<'_, Action> {
             (None, _, false) => ("No comics match so far", Some(("Look further", Action::NextPage))),
         };
         let act = act.map(|(label, action)| button(label).style(theme::secondary).on_press(action));
-        return center(column![text(note).color(theme::MUTED)].push(act).spacing(12).align_x(Center)).into();
+        return center(column![text(note).style(theme::muted)].push(act).spacing(12).align_x(Center)).into();
     }
     let shown = browse.shown();
     let comics = browse.comics.iter().zip(&browse.owned).enumerate().skip(shown.start).take(shown.len());
@@ -442,7 +442,7 @@ fn results(app: &App) -> Element<'_, Action> {
 /// The end of the scrolled results, which loads more as it comes near. After an error,
 /// or if nothing new matched, that is left to its button.
 fn more(browse: &Browse) -> Element<'_, Action> {
-    let note = |line| text(line).size(13).color(theme::MUTED).into();
+    let note = |line| text(line).size(13).style(theme::muted).into();
     let end: Element<'_, Action> = match (&browse.loading, browse.end) {
         (Some(_), _) => note("Loading..."),
         (None, true) => note("That is all"),
@@ -454,7 +454,7 @@ fn more(browse: &Browse) -> Element<'_, Action> {
 /// The year and size, as far as they are known
 fn facts(comic: &ComicResult) -> Element<'_, Action> {
     let facts: Vec<&str> = [&comic.year, &comic.size].into_iter().flatten().map(String::as_str).collect();
-    text(facts.join("  |  ")).size(12).color(theme::MUTED).into()
+    text(facts.join("  |  ")).size(12).style(theme::muted).into()
 }
 
 fn card<'a>(app: &'a App, index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> Element<'a, Action> {
@@ -468,7 +468,7 @@ fn card<'a>(app: &'a App, index: usize, comic: &'a ComicResult, owned: &'a Optio
 
 /// A comic in the list
 fn line<'a>(index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> Element<'a, Action> {
-    let number = text(index + 1).size(12).color(theme::MUTED).width(32);
+    let number = text(index + 1).size(12).style(theme::muted).width(32);
     let content = row![number, title(&comic.title, 1)].push(owned.as_ref().map(badge)).push(facts(comic));
     let content = content.spacing(12).align_y(Center);
     button(content).padding([8, 12]).width(Fill).style(theme::card).on_press(Action::Open(index)).into()
@@ -487,12 +487,12 @@ pub fn cover<'a>(app: &'a App, url: Option<&str>) -> Element<'a, Action> {
 }
 
 pub fn badge(owned: &Owned) -> Element<'_, Action> {
-    let (label, color) = match owned.source {
-        Source::Komga => ("Komga", theme::KOMGA),
-        Source::Local => ("Local", theme::SUCCESS),
+    let (label, style): (_, fn(&Theme) -> container::Style) = match owned.source {
+        Source::Komga => ("Komga", theme::komga_badge),
+        Source::Local => ("Local", theme::local_badge),
     };
-    let badge = container(text(label).size(11)).padding([1, 6]).style(theme::badge(color));
-    let reason = container(text(&owned.reason).size(12)).padding(8).max_width(320).style(theme::panel);
+    let badge = container(text(label).size(11)).padding([1, 6]).style(style);
+    let reason = container(text(&owned.reason).size(12)).padding(8).max_width(320).style(theme::elevated);
     tooltip(badge, reason, tooltip::Position::Top).into()
 }
 
@@ -506,7 +506,7 @@ fn status(browse: &Browse) -> Element<'_, Action> {
         None if scroll => format!("{}, {} comics", browse.feed.label(), browse.comics.len()),
         None => format!("{}, page {}", browse.feed.label(), browse.page),
     };
-    let shown = container(text(shown).size(13).color(theme::MUTED)).center_x(Fill);
+    let shown = container(text(shown).size(13).style(theme::muted)).center_x(Fill);
     if scroll {
         return shown.padding([6, 20]).style(theme::bar).into();
     }

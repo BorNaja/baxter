@@ -62,10 +62,10 @@ pub fn view(app: &App, dont_ask: bool) -> Element<'_, Action> {
         act("Close anyway", theme::secondary, Action::CloseAnyway),
     ];
     let content = column![
-        column![text(question).size(18), text(note).size(13).color(theme::MUTED)].spacing(8),
+        column![text(question).size(18), text(note).size(13).style(theme::muted)].spacing(8),
         checkbox(dont_ask).label("Don't show this again").text_size(14).on_toggle(Action::DontAskAgain),
         buttons.spacing(10),
     ];
-    let panel = container(content.spacing(20)).padding(20).max_width(560).style(theme::panel);
+    let panel = container(content.spacing(20)).padding(20).max_width(560).style(theme::elevated);
     container(panel).center(Fill).padding(28).style(theme::scrim).into()
 }

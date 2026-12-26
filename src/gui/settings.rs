@@ -3,10 +3,10 @@
 
 use super::state::{Action, App, Message};
 use super::theme;
-use crate::config::{self, AppConfig, NotifyMode, PageFormat, ViewMode};
+use crate::config::{self, AppConfig, NotifyMode, PageFormat, ThemeName, ViewMode};
 use crate::{history, rsync};
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input, toggler};
-use iced::{Center, Color, Element, Fill, FillPortion, Task};
+use iced::widget::{button, column, container, pick_list, row, scrollable, space, text, text_input, toggler};
+use iced::{Center, Element, Fill, FillPortion, Task, system};
 use reqwest::Url;
 use std::fmt::{self, Display};
 use std::ops::RangeInclusive;
@@ -161,6 +161,8 @@ type Set = fn(&mut AppConfig);
 pub enum Edit {
     Type(Field, String),
     Set(Set),
+    /// Shown at once, but like the others kept only once saved
+    Theme(ThemeName),
     /// Show a secret, or hide it again
     Reveal(Field),
     Save,
@@ -222,6 +224,11 @@ impl SettingsForm {
         }
     }
 
+    /// The one picked, saved or not
+    pub fn theme(&self) -> ThemeName {
+        self.draft.theme
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -248,12 +255,14 @@ impl SettingsForm {
 impl App {
     pub fn edit_settings(&mut self, edit: Edit) -> Task<Message> {
         let form = &mut self.settings;
+        let before = form.theme();
         if !matches!(edit, Edit::Reveal(_)) {
             (form.asking, form.note) = (false, None);
         }
         match edit {
             Edit::Type(field, value) => form.typed[field as usize] = value,
             Edit::Set(set) => set(&mut form.draft),
+            Edit::Theme(theme) => form.draft.theme = theme,
             Edit::Reveal(field) if form.is_masked(field) => form.revealed.push(field),
             Edit::Reveal(field) => form.revealed.retain(|f| *f != field),
             Edit::Save => return self.save_settings(),
@@ -264,6 +273,10 @@ impl App {
             Edit::Reset => *form = SettingsForm::new(&AppConfig::default()),
         }
         self.settings.check(&self.config);
+        if self.settings.theme() == ThemeName::System && before != ThemeName::System {
+            // Changes of the desktop went unnoticed until now
+            return system::theme().map(Message::SystemTheme);
+        }
         Task::none()
     }
 
@@ -310,9 +323,15 @@ impl App {
 pub fn view(app: &App) -> Element<'_, Action> {
     let form = &app.settings;
     let draft = &form.draft;
+    let themes = pick_list(ThemeName::ALL, Some(draft.theme), |theme| Action::Settings(Edit::Theme(theme)))
+        .style(theme::picker)
+        .padding([6, 10])
+        .text_size(14)
+        .width(200);
     let general = card(
         "General & Browse",
         [
+            line("Theme", "Shown at once, kept once saved. System follows the desktop", theme::muted, themes.into()),
             typed(form, Field::OutputDir, "Download directory", "Blank is ~/Downloads/Comics", ""),
             typed(form, Field::Concurrent, "Downloads at once", "From 1 to 5; the others wait", ""),
             choice(
@@ -413,7 +432,7 @@ pub fn view(app: &App) -> Element<'_, Action> {
             line(
                 "Delete local files after sync",
                 "Warning: this removes each comic from this computer once it is synced. The copy at the destination is then the only one.",
-                theme::ACCENT,
+                theme::warning,
                 toggler(draft.rsync_delete_local)
                     .on_toggle(|_| Action::Settings(Edit::Set(|c| c.rsync_delete_local ^= true)))
                     .into(),
@@ -423,7 +442,7 @@ pub fn view(app: &App) -> Element<'_, Action> {
     );
     let path = |label, path: Option<PathBuf>| {
         let path = path.map_or_else(|| "None".to_string(), |p| config::short(&p));
-        line(label, "", theme::MUTED, text(path).size(13).wrapping(text::Wrapping::WordOrGlyph).into())
+        line(label, "", theme::muted, text(path).size(13).wrapping(text::Wrapping::WordOrGlyph).into())
     };
     let folder = |path: Option<PathBuf>| path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
     let paths = card(
@@ -454,20 +473,20 @@ fn bar(form: &SettingsForm) -> Element<'_, Action> {
     let bar = if form.asking {
         let question = "Set everything to its default, API keys too? Nothing is written until you save.";
         row![
-            text(question).size(14).color(theme::ACCENT).width(Fill),
+            text(question).size(14).style(theme::warning).width(Fill),
             act("Keep", theme::secondary, Some(Edit::KeepAll)),
             act("Reset all", theme::primary, Some(Edit::Reset)),
         ]
     } else {
-        let (state, color) = match form.errors.len() {
-            0 if form.dirty => ("Unsaved changes. Queued downloads keep their settings.".to_string(), theme::MUTED),
-            0 => (String::new(), theme::MUTED),
-            1 => ("1 setting has to be corrected".to_string(), theme::DANGER),
-            n => (format!("{n} settings have to be corrected"), theme::DANGER),
+        let (state, ink): (String, theme::Ink) = match form.errors.len() {
+            0 if form.dirty => ("Unsaved changes. Queued downloads keep their settings.".to_string(), theme::muted),
+            0 => (String::new(), theme::muted),
+            1 => ("1 setting has to be corrected".to_string(), theme::danger),
+            n => (format!("{n} settings have to be corrected"), theme::danger),
         };
         row![
             text("Settings").size(18),
-            text(state).size(13).color(color).width(Fill),
+            text(state).size(13).style(ink).width(Fill),
             act("Reset to defaults", theme::secondary, Some(Edit::AskReset)),
             act("Discard", theme::secondary, form.dirty.then_some(Edit::Discard)),
             act("Save", theme::primary, form.can_save().then_some(Edit::Save)),
@@ -478,7 +497,7 @@ fn bar(form: &SettingsForm) -> Element<'_, Action> {
 
 fn card<'a>(title: &'a str, lines: impl IntoIterator<Item = Element<'a, Action>>) -> Element<'a, Action> {
     let lines = column(lines).spacing(16);
-    container(column![text(title).size(16).color(theme::ACCENT), lines].spacing(16))
+    container(column![text(title).size(16).style(theme::accent), lines].spacing(16))
         .padding(18)
         .width(Fill)
         .style(theme::panel)
@@ -486,15 +505,15 @@ fn card<'a>(title: &'a str, lines: impl IntoIterator<Item = Element<'a, Action>>
 }
 
 /// What a setting is, and what changes it
-fn line<'a>(label: &'a str, hint: &'a str, color: Color, control: Element<'a, Action>) -> Element<'a, Action> {
-    let hint = (!hint.is_empty()).then(|| text(hint).size(12).color(color));
+fn line<'a>(label: &'a str, hint: &'a str, ink: theme::Ink, control: Element<'a, Action>) -> Element<'a, Action> {
+    let hint = (!hint.is_empty()).then(|| text(hint).size(12).style(ink));
     let about = column![text(label).size(14)].push(hint).spacing(3).width(FillPortion(1));
     row![about, container(control).width(FillPortion(1))].spacing(20).align_y(Center).into()
 }
 
 fn switch<'a>(label: &'a str, hint: &'a str, on: bool, flip: Set) -> Element<'a, Action> {
     let control = toggler(on).on_toggle(move |_| Action::Settings(Edit::Set(flip)));
-    line(label, hint, theme::MUTED, control.into())
+    line(label, hint, theme::muted, control.into())
 }
 
 /// Each option has a label, whether it is picked, and what picks it
@@ -503,7 +522,7 @@ fn choice<'a, const N: usize>(label: &'a str, hint: &'a str, options: [(&'a str,
         let style = theme::nav(picked);
         button(text(label).size(13)).padding([6, 10]).style(style).on_press(Action::Settings(Edit::Set(pick))).into()
     });
-    line(label, hint, theme::MUTED, row(options).spacing(2).into())
+    line(label, hint, theme::muted, row(options).spacing(2).into())
 }
 
 fn typed<'a>(form: &'a SettingsForm, field: Field, label: &'a str, hint: &'a str, example: &str) -> Element<'a, Action> {
@@ -518,7 +537,7 @@ fn typed<'a>(form: &'a SettingsForm, field: Field, label: &'a str, hint: &'a str
         let label = text(if masked { "Show" } else { "Hide" }).size(13);
         button(label).padding([6, 12]).style(theme::secondary).on_press(Action::Settings(Edit::Reveal(field)))
     });
-    let error = form.errors.iter().find(|(f, _)| *f == field).map(|(_, why)| text(why).size(12).color(theme::DANGER));
+    let error = form.errors.iter().find(|(f, _)| *f == field).map(|(_, why)| text(why).size(12).style(theme::danger));
     let control = column![row![input].push(reveal).spacing(8).align_y(Center)].push(error).spacing(4);
-    line(label, hint, theme::MUTED, control.into())
+    line(label, hint, theme::muted, control.into())
 }

@@ -11,7 +11,7 @@ use crate::rsync::{self, SyncState};
 use futures_util::{Stream, StreamExt, stream};
 use iced::futures::channel::mpsc;
 use iced::widget::{button, center, column, container, progress_bar, row, scrollable, text};
-use iced::{Center, Color, Element, Fill, Task};
+use iced::{Center, Element, Fill, Task};
 use reqwest::Client;
 use std::future::ready;
 use std::sync::atomic::Ordering;
@@ -336,7 +336,7 @@ impl App {
 pub fn view(app: &App) -> Element<'_, Action> {
     let mut bar = row![text("Downloads").size(18).width(Fill)].spacing(12).align_y(Center);
     if !app.history.is_recorded() {
-        bar = bar.push(text("Not recorded in the history").size(13).color(theme::DANGER));
+        bar = bar.push(text("Not recorded in the history").size(13).style(theme::danger));
     }
     if !app.downloads.is_empty() {
         let clear = app.downloads.iter().any(|t| t.is_finished() && app.can_clear(t)).then_some(Action::ClearFinished);
@@ -354,27 +354,27 @@ pub fn view(app: &App) -> Element<'_, Action> {
     }
     let bar = container(bar).padding([12, 20]);
     if app.downloads.is_empty() {
-        return column![bar, center(text("No downloads yet").color(theme::MUTED))].into();
+        return column![bar, center(text("No downloads yet").style(theme::muted))].into();
     }
     let hidden = app.downloads.len() - app.listed().count();
     let mut list = column(app.listed().map(|t| entry(app, t))).spacing(10);
     if hidden > 0 {
-        list = list.push(text(format!("{hidden} older downloads are not shown")).size(13).color(theme::MUTED));
+        list = list.push(text(format!("{hidden} older downloads are not shown")).size(13).style(theme::muted));
     }
     column![bar, scrollable(container(list).padding([4, 20])).width(Fill).height(Fill)].into()
 }
 
 fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
-    let color = match task.status {
-        DownloadStatus::Completed => theme::SUCCESS,
-        DownloadStatus::Failed => theme::DANGER,
-        DownloadStatus::Downloading | DownloadStatus::Extracting | DownloadStatus::Choosing => theme::ACCENT,
-        _ => theme::MUTED,
+    let ink: theme::Ink = match task.status {
+        DownloadStatus::Completed => theme::success,
+        DownloadStatus::Failed => theme::danger,
+        DownloadStatus::Downloading | DownloadStatus::Extracting | DownloadStatus::Choosing => theme::accent,
+        _ => theme::muted,
     };
-    let small = |line: String, color: Color| text(line).size(13).color(color);
-    let mut status = row![small(task.status.to_string(), color)].spacing(14);
+    let small = |line: String, ink: theme::Ink| text(line).size(13).style(ink);
+    let mut status = row![small(task.status.to_string(), ink)].spacing(14);
     if let Some(mirror) = task.active_mirror() {
-        status = status.push(small(mirror, theme::MUTED));
+        status = status.push(small(mirror, theme::muted));
     }
     let running = matches!(task.status, DownloadStatus::Downloading | DownloadStatus::Extracting);
     let amount = match (task.bytes_downloaded, task.total_bytes) {
@@ -384,27 +384,27 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
         }
         (done, _) => Some(format_bytes(done)),
     };
-    status = status.push(amount.map(|amount| small(amount, theme::MUTED)));
-    let sync = match &task.sync {
-        SyncState::None if app.can_rsync() && task.can_sync() => Some(("Not synced".to_string(), theme::MUTED)),
+    status = status.push(amount.map(|amount| small(amount, theme::muted)));
+    let sync: Option<(String, theme::Ink)> = match &task.sync {
+        SyncState::None if app.can_rsync() && task.can_sync() => Some(("Not synced".to_string(), theme::muted)),
         SyncState::None => None,
-        SyncState::Queued => Some(("Waiting to sync".to_string(), theme::MUTED)),
-        SyncState::Syncing => Some(("Syncing...".to_string(), theme::ACCENT)),
-        SyncState::Synced => Some(("Synced".to_string(), theme::SUCCESS)),
-        SyncState::Failed(why) => Some((format!("Sync failed: {why}"), theme::DANGER)),
+        SyncState::Queued => Some(("Waiting to sync".to_string(), theme::muted)),
+        SyncState::Syncing => Some(("Syncing...".to_string(), theme::accent)),
+        SyncState::Synced => Some(("Synced".to_string(), theme::success)),
+        SyncState::Failed(why) => Some((format!("Sync failed: {why}"), theme::danger)),
     };
-    status = status.push(sync.map(|(line, color)| small(line, color)));
+    status = status.push(sync.map(|(line, ink)| small(line, ink)));
 
     let mut lines = column![text(&task.title).size(15), status].spacing(6).width(Fill);
     if running {
         lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(8).style(theme::progress));
     }
     if let Some(error) = &task.error {
-        let color = if task.status == DownloadStatus::Failed { theme::DANGER } else { theme::MUTED };
-        lines = lines.push(small(error.clone(), color));
+        let ink: theme::Ink = if task.status == DownloadStatus::Failed { theme::danger } else { theme::muted };
+        lines = lines.push(small(error.clone(), ink));
     }
     if let Some(saved) = &task.saved {
-        lines = lines.push(small(config::short(&saved.folder), theme::MUTED));
+        lines = lines.push(small(config::short(&saved.folder), theme::muted));
     }
 
     let act = |label, action| button(text(label).size(13)).padding([5, 12]).style(theme::secondary).on_press(action);
