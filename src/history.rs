@@ -23,8 +23,6 @@ pub struct Metadata {
     /// ComicVine IDs
     pub volume_id: Option<u64>,
     pub issue_id: Option<u64>,
-    /// The user chose the volume in the Info pane
-    pub picked: bool,
 }
 
 impl Metadata {
@@ -41,19 +39,6 @@ impl Metadata {
         self.series = Some(found.name.clone());
         self.volume_year = found.start_year.or(self.volume_year);
         self.volume_id = Some(found.volume_id);
-    }
-
-    /// The volume the user chose, to look the comic up as they did
-    pub fn choice(&self) -> Option<ComicVineMatch> {
-        Some(ComicVineMatch {
-            volume_id: self.volume_id.filter(|_| self.picked)?,
-            name: self.series.clone()?,
-            start_year: self.volume_year,
-            publisher: None,
-            issue_count: 0,
-            url: String::new(),
-            score: 1.0,
-        })
     }
 }
 

@@ -339,8 +339,7 @@ pub fn sync(file: &File) -> io::Result<()> {
     }
 }
 
-/// Bumped when an older version could not read `history.json` or
-/// `comicvine_overrides.json` any more
+/// Bumped when an older version could not read `history.json` any more
 const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Default, Serialize, Deserialize)]

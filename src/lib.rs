@@ -19,7 +19,6 @@ pub mod info;
 pub mod komga;
 pub mod naming;
 pub mod notify;
-pub mod overrides;
 pub mod ownership;
 pub mod peek;
 pub mod postprocess;

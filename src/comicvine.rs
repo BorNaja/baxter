@@ -6,7 +6,6 @@
 use crate::config::{self, AppConfig};
 use crate::diskcache::DiskCache;
 use crate::naming;
-use crate::overrides::Overrides;
 use anyhow::{Context, Result};
 use regex::Regex;
 use reqwest::{Client, Url, header::USER_AGENT};
@@ -185,8 +184,6 @@ pub struct ComicVine {
     answers: Arc<Mutex<HashMap<String, Arc<OnceCell<Value>>>>>,
     /// Held by the download looking up its series folder
     pub turn: Arc<tokio::sync::Mutex<()>>,
-    /// The volumes the user chose; shared by all clones
-    pub overrides: Arc<Mutex<Overrides>>,
 }
 
 /// Leaves out the key
@@ -217,28 +214,7 @@ impl ComicVine {
             last: Arc::default(),
             answers: Arc::default(),
             turn: Arc::default(),
-            overrides: Arc::default(),
         }
-    }
-
-    /// The volume the user chose for this series, if any
-    pub fn chosen(&self, parsed: &ParsedTitle) -> Option<ComicVineMatch> {
-        self.overrides.lock().unwrap_or_else(|e| e.into_inner()).find(parsed)
-    }
-
-    /// The candidates, with the chosen volume first
-    pub async fn ranked(&self, parsed: &ParsedTitle, hint: Option<&str>) -> Result<Vec<ComicVineMatch>> {
-        let mut matches = self.search(parsed, hint).await?;
-        if let Some(chosen) = self.chosen(parsed) {
-            let first = match matches.iter().position(|m| m.volume_id == chosen.volume_id) {
-                // As found, which tells more than what was saved
-                Some(at) => ComicVineMatch { score: 1.0, ..matches.remove(at) },
-                None => chosen,
-            };
-            matches.insert(0, first);
-            matches.truncate(MAX_MATCHES);
-        }
-        Ok(matches)
     }
 
     /// A client with the current key, if ComicVine is enabled and there is a key
@@ -406,7 +382,7 @@ pub mod tests {
     }
 
     /// As [`mock`], answering a search with `volumes`
-    async fn mock_search(status: &'static str, volumes: String) -> (ComicVine, Requests) {
+    pub async fn mock_search(status: &'static str, volumes: String) -> (ComicVine, Requests) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Requests::default();
@@ -549,7 +525,7 @@ pub mod tests {
             })
             .collect();
         let (vine, _) = mock_search("200 OK", format!("[{}]", volumes.join(","))).await;
-        let found = vine.ranked(&parse_title("Saga (2007)"), None).await.unwrap();
+        let found = vine.search(&parse_title("Saga (2007)"), None).await.unwrap();
         let ids: Vec<u64> = found.iter().map(|m| m.volume_id).collect();
         assert_eq!(ids, [7, 6, 5, 4, 3]);
         let top = &found[0];
@@ -557,20 +533,6 @@ pub mod tests {
             (top.name.as_str(), top.start_year, top.publisher.as_deref(), top.issue_count),
             ("Saga", Some(2007), Some("Image"), 70)
         );
-    }
-
-    #[tokio::test]
-    async fn a_chosen_volume_beats_the_auto_match() {
-        let (vine, _) = mock("200 OK").await;
-        let parsed = parse_title("Saga #3 (2012)");
-        let auto = vine.ranked(&parsed, None).await.unwrap();
-        assert_eq!(auto[0].volume_id, 1);
-        vine.overrides.lock().unwrap().set(&parsed, &auto[1]).unwrap();
-        // Also for the clones made before
-        let chosen = vine.clone().ranked(&parsed, None).await.unwrap();
-        assert_eq!((chosen[0].volume_id, chosen[0].confidence(), chosen.len()), (2, Confidence::High, 2));
-        vine.overrides.lock().unwrap().clear(&parsed).unwrap();
-        assert_eq!(vine.ranked(&parsed, None).await.unwrap()[0].volume_id, 1);
     }
 
     #[tokio::test]

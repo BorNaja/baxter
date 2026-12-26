@@ -85,9 +85,6 @@ impl App {
             let mut task = entry.task();
             let mut options = self.options_for(&task.url, entry.destination.clone(), entry.subfolder.clone());
             options.book.clone_from(&entry.book);
-            for lookup in [&mut options.tag, &mut options.series].into_iter().flatten() {
-                lookup.picked = task.meta.choice();
-            }
             if task.status == DownloadStatus::Pending {
                 options.resume = entry.resume();
                 task.bytes_downloaded = options.resume.as_ref().and_then(|r| r.part.metadata().ok()).map_or(0, |m| m.len());

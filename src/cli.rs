@@ -7,7 +7,6 @@ use crate::config::{self, AppConfig};
 use crate::download::{self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, MirrorState, format_bytes};
 use crate::history::{self, History, State};
 use crate::komga;
-use crate::overrides::{self, Overrides};
 use crate::rsync::{self, SyncState};
 use crate::scraper::{self, ComicResult, DownloadGroup, FeedSource};
 use anyhow::{Context, Result};
@@ -22,7 +21,7 @@ use std::ops::RangeInclusive;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 
@@ -283,11 +282,6 @@ async fn get(args: GetArgs) -> Result<()> {
     let client = download::http_client()?;
     let mut vine = ComicVine::new(client.clone());
     vine.cache = comicvine::cache();
-    if let Some(path) = overrides::path() {
-        let (overrides, warning) = Overrides::load(path);
-        vine.overrides = Arc::new(Mutex::new(overrides));
-        warning.iter().for_each(|w| say(w));
-    }
     let vine = vine.enabled(&config);
     let history = open_history()?;
     let mut getter =
@@ -485,7 +479,7 @@ impl Getter {
         let output_dir = self.config.output_dir.clone();
         let options = DownloadOptions::new(&self.config, self.vine.clone(), self.extractor, url, output_dir, None);
         let options = DownloadOptions { book, ..options };
-        let mut task = DownloadTask::queued(id, title, url.into(), options.clone(), self.vine.as_ref());
+        let mut task = DownloadTask::queued(id, title, url.into(), options.clone());
         task.status = DownloadStatus::Downloading;
         let title = task.title.clone();
         let quiet = self.quiet;

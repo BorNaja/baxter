@@ -279,7 +279,11 @@ mod tests {
             assert_eq!(names(&path), [first.as_str(), &second, "ComicInfo.xml"]);
             let mut cbz = Cbz::open(&path).unwrap();
             let pages = cbz.pages().to_vec();
-            let found: Vec<_> = pages.iter().map(|p| cbz.info(p).unwrap()).map(|i| (i.width, i.height, i.format)).collect();
+            let found: Vec<_> = pages
+                .iter()
+                .map(|p| cbz::header(&cbz.read(p).unwrap()).unwrap())
+                .map(|i| (i.width, i.height, i.format))
+                .collect();
             assert_eq!(found, [(600, 400, expected), (40, 60, expected)]);
             assert!(pages[0].size < large.len() as u64);
             assert_eq!(entries(&path)[2].1, b"<ComicInfo/>");

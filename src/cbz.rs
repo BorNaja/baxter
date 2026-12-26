@@ -24,8 +24,6 @@ pub struct Page {
     pub name: String,
     /// Bytes unpacked
     pub size: u64,
-    /// Bytes in the archive
-    pub compressed: u64,
 }
 
 /// What a page holds, as its header says
@@ -49,7 +47,7 @@ impl Cbz {
             let entry = archive.by_index_raw(index)?;
             let name = entry.name()?.to_string();
             if !entry.is_dir() && is_image(&name) && !is_junk(Path::new(&name)) {
-                pages.push(Page { index, name, size: entry.size(), compressed: entry.compressed_size() });
+                pages.push(Page { index, name, size: entry.size() });
             }
         }
         pages.sort_by(|a, b| natural_cmp(&a.name, &b.name));
@@ -64,11 +62,6 @@ impl Cbz {
     /// The bytes of a page, with their checksum checked
     pub fn read(&mut self, page: &Page) -> Result<Vec<u8>> {
         read_entry(&mut self.archive, page)
-    }
-
-    /// Dimensions as stored, before any turn its EXIF data asks for
-    pub fn info(&mut self, page: &Page) -> Result<PageInfo> {
-        header(&self.read(page)?)
     }
 
     /// Fails unless there is a page and every one decodes. `cancelled` is
@@ -272,8 +265,7 @@ pub mod tests {
         let pages = cbz.pages().to_vec();
         assert_eq!(pages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["2.png", "10.jpg"]);
         assert_eq!(pages[1].size, jpg.len() as u64);
-        assert!(pages[1].compressed > 0);
-        assert_eq!(cbz.info(&pages[1]).unwrap(), PageInfo { width: 30, height: 40, format: ImageFormat::Jpeg });
+        assert_eq!(header(&cbz.read(&pages[1]).unwrap()).unwrap(), PageInfo { width: 30, height: 40, format: ImageFormat::Jpeg });
         cbz.verify(&|| false).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }

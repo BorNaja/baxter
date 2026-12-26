@@ -115,16 +115,16 @@ impl App {
             None => {
                 let (id, ComicResult { title, page_url, .. }) = (self.next_id(), detail.comic);
                 let options = self.options_for(&page_url, self.config.output_dir.clone(), None);
-                DownloadTask::queued(id, title, page_url, options, self.vine.as_ref())
+                DownloadTask::queued(id, title, page_url, options)
             }
         };
         match detail.picker {
             Some(picker) => {
-                let tasks = books::split(&page, picker.chosen(), &mut self.last_id, self.vine.as_ref());
+                let tasks = books::split(&page, picker.chosen(), &mut self.last_id);
                 self.downloads.extend(tasks);
             }
             // The page has a single book by now
-            None => self.downloads.push(DownloadTask::queued(page.id, page.title, page.url, page.options, self.vine.as_ref())),
+            None => self.downloads.push(DownloadTask::queued(page.id, page.title, page.url, page.options)),
         }
         self.record(&[]);
         self.start_downloads()

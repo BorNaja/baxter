@@ -18,13 +18,11 @@ use crate::comicvine::{self, ComicVine};
 use crate::config::{self, AppConfig};
 use crate::covers::Covers;
 use crate::diskcache::DiskCache;
-use crate::overrides::{self, Overrides};
 use crate::{download, history};
 use anyhow::{Context, Result};
 use iced::widget::{button, column, container, mouse_area, opaque, row, space, stack, text};
 use iced::{Element, Fill, Size, Subscription, Task, event, keyboard, window};
 use state::{Action, App, Message, Setup, View};
-use std::sync::{Arc, Mutex};
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Open the window, and return once it is closed
@@ -42,13 +40,6 @@ pub fn run() -> Result<()> {
     }
     let mut vine = ComicVine::new(client.clone());
     vine.cache = comicvine::cache();
-    let mut unread = None;
-    if let Some(path) = overrides::path() {
-        let (overrides, warning) = Overrides::load(path);
-        vine.overrides = Arc::new(Mutex::new(overrides));
-        unread = warning;
-    }
-    let warning = warning.or(unread);
     let setup = Setup { config, config_path: config::path(), client, vine, covers, history: history::path(), warning };
     let boot = move || {
         let (app, task) = App::new(setup.clone());

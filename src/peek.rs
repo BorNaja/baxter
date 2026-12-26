@@ -55,13 +55,6 @@ impl Peek {
         Ok(Self { pages: book.pages().into(), book: Arc::new(Mutex::new(book)) })
     }
 
-    /// Dimensions and format of the page at `index`, without decoding it
-    pub async fn info(&self, index: usize) -> Result<PageInfo> {
-        let page = self.pages.get(index).context("no such page")?.clone();
-        let book = self.book.clone();
-        spawn_blocking(move || book.lock().unwrap_or_else(PoisonError::into_inner).info(&page)).await?
-    }
-
     /// Read, check and decode the page at `index`
     pub async fn page(&self, index: usize) -> Shown {
         let failed = |why: &str| Shown { error: Some(why.into()), ..Shown::default() };
@@ -140,7 +133,6 @@ mod tests {
         assert_eq!(listed, [("2.jpg", jpg.len() as u64), ("10.jpg", jpg.len() as u64 / 2), ("11.jpg", 4)]);
 
         let info = PageInfo { width: 90, height: 140, format: ImageFormat::Jpeg };
-        assert_eq!(peek.info(0).await.unwrap(), info);
         let shown = peek.page(0).await;
         assert_eq!((shown.info, shown.error), (Some(info), None));
         assert_eq!(shown.image.map(|i| (i.width(), i.height())), Some((90, 140)));
@@ -149,7 +141,7 @@ mod tests {
         assert!(cut.info == Some(info) && cut.image.is_none() && cut.error.unwrap().contains("truncated JPEG"));
         let junk = peek.page(2).await;
         assert!(junk.info.is_none() && junk.image.is_none() && junk.error.is_some());
-        assert!(peek.info(3).await.is_err() && peek.page(3).await.error.is_some());
+        assert!(peek.page(3).await.error.is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,7 +1,6 @@
 //! The checklist of the books on one page, for a download that waits for the
 //! choice.
 
-use crate::comicvine::ComicVine;
 use crate::download::{DownloadOptions, DownloadTask};
 use crate::scraper::DownloadGroup;
 use std::sync::Arc;
@@ -36,7 +35,7 @@ impl BookPicker {
 
 /// A download for each of `books`, to take the place of `page`, which waited for the
 /// choice. The ids after the first are counted on from `last_id`.
-pub fn split(page: &DownloadTask, books: Vec<String>, last_id: &mut u64, vine: Option<&ComicVine>) -> Vec<DownloadTask> {
+pub fn split(page: &DownloadTask, books: Vec<String>, last_id: &mut u64) -> Vec<DownloadTask> {
     let task = |(n, book): (usize, String)| {
         // The first takes over the entry in the history
         let id = if n == 0 {
@@ -46,12 +45,9 @@ pub fn split(page: &DownloadTask, books: Vec<String>, last_id: &mut u64, vine: O
             *last_id
         };
         // The settings it was queued with, but cancelled and resumed on its own
-        let mut options =
+        let options =
             DownloadOptions { book: Some(book.clone()), keep_partial: Arc::default(), resume: None, ..page.options.clone() };
-        for lookup in [&mut options.tag, &mut options.series].into_iter().flatten() {
-            lookup.picked = None;
-        }
-        DownloadTask::queued(id, book, page.url.clone(), options, vine)
+        DownloadTask::queued(id, book, page.url.clone(), options)
     };
     books.into_iter().enumerate().map(task).collect()
 }
@@ -69,7 +65,7 @@ mod tests {
     async fn ticked_books_become_downloads_of_their_own() {
         let (dir, base) = (temp_dir(), two_books(false).await);
         let client = http_client().unwrap();
-        let mut page = DownloadTask::queued(1, "Saga".into(), base.clone(), into_dir(&dir), None);
+        let mut page = DownloadTask::queued(1, "Saga".into(), base.clone(), into_dir(&dir));
         page.groups = get_download_groups(&client, &base).await.unwrap();
 
         let mut picker = BookPicker::new(&page);
@@ -85,7 +81,7 @@ mod tests {
         picker.toggle_all();
 
         let mut last_id = 7;
-        let tasks = split(&page, picker.chosen(), &mut last_id, None);
+        let tasks = split(&page, picker.chosen(), &mut last_id);
         let list: Vec<_> = tasks.iter().map(|t| (t.id, t.title.as_str())).collect();
         assert_eq!((list, last_id), (vec![(1, "Saga Book 1 (2014)"), (8, "Saga Book 3 (2019)")], 8));
         assert!(!Arc::ptr_eq(&tasks[0].options.keep_partial, &tasks[1].options.keep_partial));

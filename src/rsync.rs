@@ -258,7 +258,7 @@ mod tests {
                 options.config.use_local_staging = staged;
                 options.config.staging_dir = base.join("stage").to_str().unwrap().into();
                 let looked_up = typed == out;
-                options.series = looked_up.then(|| Lookup { vine: vine.clone(), hint: None, picked: None });
+                options.series = looked_up.then(|| Lookup { vine: vine.clone(), hint: None });
                 options.folder = prefilled.then(String::new);
                 let Outcome::Saved(saved) = downloads::download_with("p.zip", &zip, &options).await.unwrap() else {
                     panic!("not saved")

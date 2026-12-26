@@ -145,8 +145,6 @@ pub struct Lookup {
     pub vine: ComicVine,
     /// The publisher the comic's page is filed under
     pub hint: Option<&'static str>,
-    /// The match chosen when the download was queued, kept in the history
-    pub picked: Option<ComicVineMatch>,
 }
 
 /// Longest a download waits to learn its series folder
@@ -154,14 +152,11 @@ const FOLDER_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Lookup {
     pub fn new(vine: ComicVine, url: &str) -> Self {
-        Self { vine, hint: comicvine::publisher_hint(url), picked: None }
+        Self { vine, hint: comicvine::publisher_hint(url) }
     }
 
-    /// The user's choice, or else the best match, unless that one is doubtful
+    /// The best match, unless it is doubtful
     async fn find(&self, parsed: &ParsedTitle) -> Result<Option<ComicVineMatch>> {
-        if let Some(found) = self.vine.chosen(parsed).or_else(|| self.picked.clone()) {
-            return Ok(Some(found));
-        }
         let best = self.vine.search(parsed, self.hint).await?.into_iter().next();
         Ok(best.filter(|m| m.confidence() != Confidence::Low))
     }
@@ -176,13 +171,9 @@ impl Lookup {
         Ok(comicinfo::xml(&meta))
     }
 
-    /// `Volume name (start year)`, the same for every issue of a series. None
-    /// for a weekly pack, or if ComicVine has no answer in time.
-    pub async fn folder(&self, title: &str) -> Option<String> {
-        self.series(title).await.map(|(folder, _)| folder)
-    }
-
-    /// The folder, and the match it was named after
+    /// `Volume name (start year)`, the same for every issue of a series, and the
+    /// match it was named after. None for a weekly pack, or if ComicVine has no
+    /// answer in time.
     async fn series(&self, title: &str) -> Option<(String, ComicVineMatch)> {
         if naming::is_weekly_pack(title) {
             return None;
@@ -246,15 +237,10 @@ impl DownloadTask {
         }
     }
 
-    /// A new download, with what the title and the user's own match say about it
-    pub fn queued(id: u64, title: String, page_url: String, options: DownloadOptions, vine: Option<&ComicVine>) -> Self {
+    /// A new download, with what the title says about it
+    pub fn queued(id: u64, title: String, page_url: String, options: DownloadOptions) -> Self {
         let mut task = Self { options, ..Self::new(id, title, page_url) };
         task.meta = Metadata::from_title(&task.title);
-        let chosen = vine.and_then(|v| v.chosen(&comicvine::parse_title(&task.title)));
-        if let Some(found) = chosen.filter(|_| !naming::is_weekly_pack(&task.title)) {
-            task.meta.matched(&found);
-            task.meta.picked = true;
-        }
         task
     }
 
@@ -304,8 +290,7 @@ impl DownloadTask {
                 self.options.resume = Some(resume);
             }
             DownloadEvent::Matched(found) => {
-                let picked = self.meta.picked;
-                self.meta = Metadata { picked, issue_id: found.issue_id.or(self.meta.issue_id), ..found };
+                self.meta = Metadata { issue_id: found.issue_id.or(self.meta.issue_id), ..found };
             }
             DownloadEvent::Extracting { size } => {
                 // It may have been cancelled while this was on its way
@@ -1804,7 +1789,7 @@ pub mod tests {
             let mut options = into_dir(&dir);
             options.config.use_local_staging = true;
             options.config.staging_dir = dir.join("staging").to_str().unwrap().into();
-            options.tag = Some(Lookup { vine, hint: None, picked: None });
+            options.tag = Some(Lookup { vine, hint: None });
             let (_cancel, cancelled) = oneshot::channel();
             let client = http_client().unwrap();
             let result = download_comic(&client, &url, "Saga #3 (2012)", &options, cancelled, &|_| ()).await;
@@ -2291,37 +2276,20 @@ pub mod tests {
     #[tokio::test]
     async fn series_folders_group_issues_by_start_year() {
         let (vine, _) = comicvine::tests::mock("200 OK").await;
-        let lookup = Lookup { vine, hint: None, picked: None };
+        let lookup = Lookup { vine, hint: None };
+        let folder = async |lookup: &Lookup, title: &str| lookup.series(title).await.map(|(folder, _)| folder);
         for title in ["Saga #3 (2012)", "Saga #60 (2022)"] {
-            assert_eq!(lookup.folder(title).await.as_deref(), Some("Saga (2012)"), "{title}");
+            assert_eq!(folder(&lookup, title).await.as_deref(), Some("Saga (2012)"), "{title}");
         }
         // No match, or a week of many series
-        assert_eq!(lookup.folder("Zzz #1 (2020)").await, None);
-        assert_eq!(lookup.folder("Saga Weekly Pack").await, None);
+        assert_eq!(folder(&lookup, "Zzz #1 (2020)").await, None);
+        assert_eq!(folder(&lookup, "Saga Weekly Pack").await, None);
         let (vine, _) = comicvine::tests::mock("500 Oops").await;
-        assert_eq!(Lookup { vine, ..lookup.clone() }.folder("Saga #3").await, None);
+        assert_eq!(folder(&Lookup { vine, ..lookup }, "Saga #3").await, None);
 
         // Without a start year, the issue's cover year
-        let picked = ComicVineMatch {
-            volume_id: 1,
-            name: "Saga".into(),
-            start_year: None,
-            publisher: None,
-            issue_count: 0,
-            url: String::new(),
-            score: 0.0,
-        };
-        let lookup = Lookup { picked: Some(picked.clone()), ..lookup };
-        assert_eq!(lookup.folder("Saga #3 (2015)").await.as_deref(), Some("Saga (2012)"));
-
-        // A saved override beats that too, in the folder and in ComicInfo.xml
-        let title = "Saga #3 (2015)";
-        let saved = ComicVineMatch { volume_id: 7, name: "Mine".into(), start_year: Some(1999), ..picked };
-        lookup.vine.overrides.lock().unwrap().set(&comicvine::parse_title(title), &saved).unwrap();
-        assert_eq!(lookup.folder(title).await.as_deref(), Some("Mine (1999)"));
-        let mut known = Metadata::default();
-        assert!(lookup.xml(title, &mut known).await.unwrap().contains("<Series>Mine</Series>"));
-        assert_eq!(known.volume_id, Some(7));
+        let (vine, _) = comicvine::tests::mock_search("200 OK", r#"[{"id":1,"name":"Saga"}]"#.into()).await;
+        assert_eq!(folder(&Lookup { vine, hint: None }, "Saga #3 (2015)").await.as_deref(), Some("Saga (2012)"));
     }
 
     #[tokio::test]
@@ -2335,7 +2303,7 @@ pub mod tests {
             options.config.use_local_staging = staged;
             options.config.staging_dir = root.join("stage").to_str().unwrap().into();
             let (vine, _) = comicvine::tests::mock(status).await;
-            options.series = Some(Lookup { vine, hint: None, picked: None });
+            options.series = Some(Lookup { vine, hint: None });
             download_with("x.cbz", b"PK1", &options).await.unwrap();
             assert_eq!(files_in(&out), [(expected.to_string(), b"PK1".to_vec())]);
             std::fs::remove_dir_all(root).unwrap();
