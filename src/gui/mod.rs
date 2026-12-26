@@ -4,7 +4,9 @@
 mod browse;
 mod detail;
 mod downloads;
+mod keys;
 mod peek;
+mod quit;
 mod settings;
 mod state;
 #[cfg(test)]
@@ -20,7 +22,7 @@ use crate::overrides::{self, Overrides};
 use crate::{download, history};
 use anyhow::{Context, Result};
 use iced::widget::{button, column, container, mouse_area, opaque, row, space, stack, text};
-use iced::{Element, Fill, Size, Subscription, Task, keyboard, window};
+use iced::{Element, Fill, Size, Subscription, Task, event, keyboard, window};
 use state::{Action, App, Message, Setup, View};
 use std::sync::{Arc, Mutex};
 use tokio::signal::unix::{SignalKind, signal};
@@ -63,7 +65,7 @@ pub fn run() -> Result<()> {
             platform_specific: window::settings::PlatformSpecific { application_id: "baxter".into(), ..Default::default() },
             ..Default::default()
         })
-        // `Message::Close` lets the downloads stop first
+        // `App::close` lets the downloads stop first
         .exit_on_close_request(false)
         .run()
         .context("Cannot open the window")
@@ -95,20 +97,14 @@ async fn told_to_stop() {
 }
 
 fn subscription(app: &App) -> Subscription<Message> {
-    let keys = keyboard::listen();
-    let keys = match &app.peek {
-        Some(_) => keys.filter_map(|event| match event {
+    let mut all = vec![window::close_requests().map(|_| Message::RequestQuit), event::listen_with(keys::on_event)];
+    if app.peek.is_some() && app.quitting.is_none() {
+        all.push(keyboard::listen().filter_map(|event| match event {
             keyboard::Event::KeyPressed { modified_key, .. } => peek::on_key(&modified_key).map(Message::Action),
             _ => None,
-        }),
-        None => keys.filter_map(|event| match event {
-            keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. } => {
-                Some(Message::Action(Action::CloseDetail))
-            }
-            _ => None,
-        }),
-    };
-    Subscription::batch([window::close_requests().map(|_| Message::Close), keys])
+        }));
+    }
+    Subscription::batch(all)
 }
 
 fn view(app: &App) -> Element<'_, Message> {
@@ -133,8 +129,10 @@ fn view(app: &App) -> Element<'_, Message> {
         opaque(mouse_area(panel).on_press(Action::CloseDetail))
     });
     let peek = app.peek.as_ref().map(|viewer| opaque(container(peek::view(viewer)).style(theme::page)));
+    let quit = app.quitting.map(|dont_ask| opaque(quit::view(app, dont_ask)));
+    let layers = [Some(base.into()), detail, peek, quit, Some(keys::Shield.into())];
     // A stack in any case: without the same root, `base` would lose its scroll position
-    let view: Element<'_, Action> = stack([Some(base.into()), detail, peek].into_iter().flatten()).into();
+    let view: Element<'_, Action> = stack(layers.into_iter().flatten()).into();
     view.map(Message::Action)
 }
 

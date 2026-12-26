@@ -2,6 +2,7 @@
 //! tasks would do is fed in by hand, or by running the events of a download.
 
 use super::downloads::events;
+use super::keys::{self, Shortcut};
 use super::peek::{Book, Page, Turn, Viewer};
 use super::settings::{Edit, Field};
 use super::state::{Action, App, Message, Setup, View};
@@ -18,6 +19,8 @@ use crate::peek::Peek;
 use crate::rsync::SyncState;
 use crate::scraper::{Batch, ComicDetails, ComicResult, DownloadGroup, FeedSource};
 use futures_util::StreamExt;
+use iced::keyboard::{self, Key, Location, Modifiers, key};
+use iced::{event, window};
 use image::ImageFormat;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -482,7 +485,15 @@ async fn closing_keeps_the_partial_file_and_cancelling_removes_it() {
         if cancelled {
             act(&mut a, Action::Cancel(id));
         }
+        let _ = a.update(Message::RequestQuit);
+        // One that is cancelled already is nothing to ask about
+        assert_eq!((a.quitting.is_some(), a.closing), (!cancelled, cancelled));
+        act(&mut a, Action::CloseAnyway);
+        assert!(a.closing);
+        // More requests change nothing
+        let _ = a.update(Message::RequestQuit);
         let _ = a.update(Message::Close);
+        assert_eq!(a.active.len(), 1);
         assert_eq!(a.downloads[0].options.keep_partial.load(Ordering::Relaxed), !cancelled);
         // A locked history is not written by anyone else meanwhile
         assert!(!History::load(dir.join("history.json")).0.is_recorded());
@@ -717,6 +728,232 @@ async fn a_new_komga_replaces_the_badges_of_the_old() {
     type_in(&mut a, Field::KomgaUrl, "");
     edit(&mut a, Edit::Save);
     assert!(!owned(&a));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An app with one download that runs
+fn downloading(dir: &Path, config: AppConfig) -> App {
+    let mut a = app(dir, config);
+    show(&mut a, 1, 2, true);
+    open(&mut a, &["Saga"]);
+    act(&mut a, Action::Download);
+    a
+}
+
+fn press(a: &mut App, modifiers: Modifiers, key: Key) {
+    if let Some(message) = pressed(modifiers, key, event::Status::Ignored, false) {
+        let _ = a.update(message);
+    }
+}
+
+fn pressed(modifiers: Modifiers, key: Key, status: event::Status, repeat: bool) -> Option<Message> {
+    let event = keyboard::Event::KeyPressed {
+        modified_key: key.clone(),
+        key,
+        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+        location: Location::Standard,
+        modifiers,
+        text: None,
+        repeat,
+    };
+    keys::on_event(iced::Event::Keyboard(event), status, window::Id::unique())
+}
+
+fn letter(c: &str) -> Key {
+    Key::Character(c.into())
+}
+
+const ESCAPE: Key = Key::Named(key::Named::Escape);
+
+#[tokio::test]
+async fn quitting_asks_only_while_something_runs() {
+    for (confirm, busy) in [(true, true), (true, false), (false, true), (false, false)] {
+        let requests: [fn(&mut App); 3] = [
+            |a| press(a, Modifiers::COMMAND, letter("Q")),
+            |a| press(a, Modifiers::ALT, Key::Named(key::Named::F4)),
+            |a| drop(a.update(Message::RequestQuit)),
+        ];
+        for request in requests {
+            let dir = temp_dir();
+            let config = AppConfig { confirm_close_active: confirm, ..AppConfig::default() };
+            let mut a = if busy { downloading(&dir, config) } else { app(&dir, config) };
+            request(&mut a);
+            let asked = confirm && busy;
+            assert_eq!((a.quitting, a.closing), (asked.then_some(false), !asked), "{confirm} {busy}");
+            drop(a);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_sync_is_asked_about_until_it_ends() {
+    let dir = temp_dir();
+    let mut a =
+        downloading(&dir, AppConfig { rsync_destination: "/nowhere".into(), rsync_auto_sync: true, ..AppConfig::default() });
+    let id = a.downloads[0].id;
+    let _ = a.update(Message::RequestQuit);
+    // From the download on to its sync
+    let _ = a.update(Message::Download { id, event: saved(&dir) });
+    assert!(a.active.is_empty() && a.syncing.is_some() && a.quitting.is_some());
+    let _ = a.update(Message::Synced { id, result: Ok(()) });
+    assert_eq!((a.quitting, a.closing), (None, false));
+    // Clicked just as the question went away
+    act(&mut a, Action::CloseAnyway);
+    assert!(a.closing && a.config.confirm_close_active);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn not_asking_again_is_saved_only_when_closing() {
+    let dir = temp_dir();
+    let path = dir.join("config.toml");
+    let mut a = downloading(&dir, AppConfig::default());
+    // Not saved, so it must not get into the file
+    type_in(&mut a, Field::Quality, "71");
+    for keep in [|a: &mut App| act(a, Action::KeepOpen), |a: &mut App| press(a, Modifiers::empty(), ESCAPE)] {
+        let _ = a.update(Message::RequestQuit);
+        assert_eq!(a.quitting, Some(false), "unticked each time");
+        act(&mut a, Action::DontAskAgain(true));
+        // Asking for it twice does not lose the tick
+        let _ = a.update(Message::RequestQuit);
+        assert_eq!(a.quitting, Some(true));
+        keep(&mut a);
+        assert!(a.quitting.is_none() && !a.closing && a.config.confirm_close_active && !path.exists());
+        assert_eq!(statuses(&a), [DownloadStatus::Downloading]);
+    }
+    let _ = a.update(Message::RequestQuit);
+    act(&mut a, Action::DontAskAgain(true));
+    act(&mut a, Action::CloseAnyway);
+    assert!(a.closing);
+    let written = config::load(&path).unwrap().unwrap();
+    assert_eq!((written.confirm_close_active, written.optimize_quality), (false, 85));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // Without a tick nothing is written, and a file that cannot be written does not matter
+    for tick in [false, true] {
+        let dir = temp_dir();
+        let mut a = downloading(&dir, AppConfig::default());
+        if tick {
+            a.config_path = Some(dir.clone());
+        }
+        let _ = a.update(Message::RequestQuit);
+        act(&mut a, Action::DontAskAgain(tick));
+        act(&mut a, Action::CloseAnyway);
+        assert!(a.closing && !dir.join("config.toml").exists());
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn keys_are_read_as_shortcuts() {
+    use event::Status::{Captured, Ignored};
+    let read = |modifiers, key, status, repeat| match pressed(modifiers, key, status, repeat) {
+        Some(Message::Shortcut(shortcut)) => Some(shortcut),
+        _ => None,
+    };
+    for (key, shortcut) in [
+        ("q", Shortcut::Quit),
+        ("1", Shortcut::Show(View::Browse)),
+        ("2", Shortcut::Show(View::Downloads)),
+        ("3", Shortcut::Show(View::Settings)),
+        (",", Shortcut::Show(View::Settings)),
+        ("l", Shortcut::FindComics),
+        ("r", Shortcut::Refresh),
+        ("s", Shortcut::SaveSettings),
+    ] {
+        // Also while a text input has the focus, but once per press
+        assert_eq!(read(Modifiers::COMMAND, letter(key), Captured, false), Some(shortcut));
+        assert_eq!(read(Modifiers::COMMAND, letter(key), Ignored, true), None);
+        assert_eq!(read(Modifiers::empty(), letter(key), Ignored, false), None);
+    }
+    // Those of the text inputs
+    for key in ["a", "c", "v", "x"] {
+        assert_eq!(read(Modifiers::COMMAND, letter(key), Captured, false), None);
+    }
+    let named = |modifiers, name, repeat| read(modifiers, Key::Named(name), Ignored, repeat);
+    assert_eq!(named(Modifiers::ALT, key::Named::F4, false), Some(Shortcut::Quit));
+    assert_eq!(named(Modifiers::empty(), key::Named::F4, false), None);
+    assert_eq!(named(Modifiers::empty(), key::Named::F5, false), Some(Shortcut::Refresh));
+    assert_eq!(named(Modifiers::empty(), key::Named::Tab, true), Some(Shortcut::NextInput));
+    assert_eq!(named(Modifiers::SHIFT, key::Named::Tab, false), Some(Shortcut::PreviousInput));
+    // It leaves the text input first
+    assert_eq!(read(Modifiers::empty(), ESCAPE, Captured, false), None);
+}
+
+#[test]
+fn shortcuts_follow_what_is_on_screen() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    show(&mut a, 1, 2, true);
+    let ctrl = |a: &mut App, key: &str| press(a, Modifiers::COMMAND, letter(key));
+    for (key, view) in
+        [("2", View::Downloads), ("3", View::Settings), ("1", View::Browse), (",", View::Settings), ("l", View::Browse)]
+    {
+        ctrl(&mut a, key);
+        assert_eq!(a.view, view);
+    }
+    // Refresh keeps the feed, and is for Browse only
+    act(&mut a, Action::Feed(FeedSource::Marvel));
+    show(&mut a, 1, 2, true);
+    ctrl(&mut a, "2");
+    ctrl(&mut a, "r");
+    assert!(a.browse.loading.is_none() && a.view == View::Downloads);
+    ctrl(&mut a, "1");
+    open(&mut a, &["Saga"]);
+    ctrl(&mut a, "r");
+    assert!(a.browse.loading.is_none(), "not below an overlay");
+    // Another view is not left covered
+    ctrl(&mut a, "1");
+    assert!(a.detail.is_none());
+    press(&mut a, Modifiers::empty(), Key::Named(key::Named::F5));
+    assert!(a.browse.loading.is_some());
+    show(&mut a, 1, 2, true);
+
+    // Only valid changes are saved, and only from the settings
+    let path = dir.join("config.toml");
+    type_in(&mut a, Field::Quality, "71");
+    ctrl(&mut a, "s");
+    assert!(!path.exists());
+    ctrl(&mut a, "3");
+    type_in(&mut a, Field::Quality, "7");
+    ctrl(&mut a, "s");
+    assert!(!path.exists());
+    type_in(&mut a, Field::Quality, "71");
+    ctrl(&mut a, "s");
+    assert_eq!(config::load(&path).unwrap().unwrap().optimize_quality, 71);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn escape_closes_the_topmost_first() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("a.cbz"), zip_of(&[("1.png", &page(4, 6, ImageFormat::Png))])).unwrap();
+    let mut a = downloading(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    let done = a.downloads[0].id;
+    let _ = a.update(Message::Download { id: done, event: saved(&dir) });
+    open(&mut a, &["Saga"]);
+    act(&mut a, Action::Download);
+    act(&mut a, Action::Show(View::Settings));
+    edit(&mut a, Edit::AskReset);
+    act(&mut a, Action::Open(0));
+    act(&mut a, Action::Peek(done));
+    let _ = a.update(Message::RequestQuit);
+    let up = |a: &App| [a.quitting.is_some(), a.peek.is_some(), a.detail.is_some(), a.settings.asking];
+    assert_eq!(up(&a), [true; 4]);
+    // The question is answered before anything else happens
+    press(&mut a, Modifiers::COMMAND, letter("1"));
+    assert_eq!((up(&a), a.view), ([true; 4], View::Settings));
+    for closed in 1..=4 {
+        press(&mut a, Modifiers::empty(), ESCAPE);
+        assert_eq!(up(&a), [0, 1, 2, 3].map(|n| n >= closed));
+    }
+    assert!(!a.closing);
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }

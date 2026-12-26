@@ -3,6 +3,7 @@
 use super::browse::Browse;
 use super::detail::Detail;
 use super::downloads::{Active, SHUTDOWN_TIMEOUT};
+use super::keys::Shortcut;
 use super::peek::{self, Fit, Turn, Viewer, Zoom};
 use super::settings::{Edit, SettingsForm};
 use crate::archive::Extractor;
@@ -81,11 +82,16 @@ pub enum Action {
     Fit(Fit),
     Zoom(Zoom),
     Settings(Edit),
+    /// Answers to whether to close while something still runs
+    KeepOpen,
+    CloseAnyway,
+    DontAskAgain(bool),
 }
 
 /// What reaches the app: from the user, the system or background work
 pub enum Message {
     Action(Action),
+    Shortcut(Shortcut),
     Feed {
         id: u64,
         result: Result<Batch>,
@@ -125,6 +131,9 @@ pub enum Message {
     },
     /// The note with this id was up long enough
     SettingsNoteOver(u64),
+    /// The window is to be closed, which the user may have to confirm
+    RequestQuit,
+    /// Close without asking
     Close,
     ShutdownTimeout,
 }
@@ -195,6 +204,8 @@ pub struct App {
 
     /// The last id given to a request or download
     pub last_id: u64,
+    /// Set while the user is asked whether to close: whether "Don't show this again" is ticked
+    pub quitting: Option<bool>,
     /// The window closes once the downloads have stopped
     pub closing: bool,
 }
@@ -230,6 +241,7 @@ impl App {
             komga_request: 0,
             ledger: Ledger::default(),
             komga_note: None,
+            quitting: None,
             closing: false,
             config,
             client,
@@ -245,6 +257,10 @@ impl App {
             return self.update_closing(message);
         }
         let task = self.handle(message);
+        if !self.is_busy() {
+            // Nothing is left to ask about
+            self.quitting = None;
+        }
         let notices = self.take_notices().into_iter();
         // Nothing to do if there is no notifier
         let notices = notices.map(|notice| Task::future(async move { notify::run(notify::desktop(&notice)).await }).discard());
@@ -254,6 +270,7 @@ impl App {
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Action(action) => self.act(action),
+            Message::Shortcut(shortcut) => self.shortcut(shortcut),
             Message::Feed { id, result } => self.show_feed(id, result),
             Message::Cover { url, result } => {
                 self.images.insert(url, result.map_or(Cover::Failed, Cover::Ready));
@@ -284,15 +301,18 @@ impl App {
                 self.settings.end_note(id);
                 Task::none()
             }
+            Message::RequestQuit => self.request_quit(),
             Message::Close => self.close(),
             Message::ShutdownTimeout => Task::none(),
         }
     }
 
-    fn act(&mut self, action: Action) -> Task<Message> {
+    pub fn act(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Show(view) => {
                 self.settings.leave();
+                // By a shortcut, they may still cover the view
+                (self.detail, self.peek) = (None, None);
                 self.view = view;
                 return match view {
                     View::Browse => self.browse.scroll_back(),
@@ -350,6 +370,9 @@ impl App {
             Action::Fit(fit) => self.fit(fit),
             Action::Zoom(zoom) => self.zoom(zoom),
             Action::Settings(edit) => return self.edit_settings(edit),
+            Action::KeepOpen => self.quitting = None,
+            Action::CloseAnyway => return self.close_anyway(),
+            Action::DontAskAgain(tick) => self.quitting = self.quitting.map(|_| tick),
         }
         Task::none()
     }
@@ -439,7 +462,7 @@ impl App {
 
     /// Stop everything in the background. The window closes when the last download
     /// has ended, or after a while.
-    fn close(&mut self) -> Task<Message> {
+    pub fn close(&mut self) -> Task<Message> {
         self.closing = true;
         self.browse.loading = None;
         self.peek = None;

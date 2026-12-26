@@ -65,6 +65,8 @@ pub struct AppConfig {
     /// Say when downloads are done
     pub notifications: bool,
     pub notify_mode: NotifyMode,
+    /// Ask before the GUI closes while something downloads or syncs
+    pub confirm_close_active: bool,
 }
 
 impl Default for AppConfig {
@@ -101,6 +103,7 @@ impl Default for AppConfig {
             rsync_extra_args: String::new(),
             notifications: true,
             notify_mode: NotifyMode::QueueComplete,
+            confirm_close_active: true,
         }
     }
 }
@@ -418,6 +421,7 @@ pub mod tests {
             rsync_extra_args: r#"-e "ssh -p 2222""#.into(),
             notifications: false,
             notify_mode: NotifyMode::PerDownload,
+            confirm_close_active: false,
         }
     }
 
@@ -433,7 +437,7 @@ pub mod tests {
         // Missing keys keep their defaults
         fs::write(&path, "auto_unzip = false\n").unwrap();
         let old = load(&path).unwrap().unwrap();
-        assert!(old.notifications);
+        assert!(old.notifications && old.confirm_close_active);
         assert_eq!(old.notify_mode, NotifyMode::QueueComplete);
         assert_eq!(load(&path).unwrap(), Some(AppConfig { auto_unzip: false, ..AppConfig::default() }));
         assert!(load(&path).unwrap().unwrap().organize_series_folders);

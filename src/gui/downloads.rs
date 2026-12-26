@@ -113,7 +113,7 @@ impl App {
         !self.config.rsync_destination.trim().is_empty()
     }
 
-    fn syncs_itself(&self) -> bool {
+    pub(super) fn syncs_itself(&self) -> bool {
         self.config.rsync_auto_sync && self.can_rsync()
     }
 

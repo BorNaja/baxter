@@ -22,6 +22,7 @@ const GRID_PAGE: usize = 12;
 /// Comics on a page of the list
 const LIST_PAGE: usize = 24;
 const RESULTS: &str = "results";
+pub const SEARCH: &str = "search";
 /// How far below the window the end may be, in pixels, when more is loaded
 const NEAR_END: f32 = 500.0;
 /// Below this width the search gets a row of its own
@@ -350,6 +351,7 @@ fn controls(browse: &Browse, narrow: bool) -> Element<'_, Action> {
         button(text(feed.label()).size(14)).padding([6, 12]).style(style).on_press(Action::Feed(feed.clone())).into()
     });
     let search = text_input("Search getcomics.org", &browse.query)
+        .id(SEARCH)
         .on_input(Action::Query)
         .on_submit(Action::Search)
         .style(theme::input)

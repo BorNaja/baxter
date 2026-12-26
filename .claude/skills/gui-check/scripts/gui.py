@@ -18,6 +18,8 @@ SESSION = WORK / "session"
 SERVER = WORK / "server.pid"
 PORT = 8765
 SIZE = 60_000_000
+# The masks of X
+MODIFIERS = {"shift": 1, "ctrl": 4, "alt": 8}
 
 
 def wait_for(what, check, seconds=15):
@@ -86,8 +88,16 @@ class Screen:
         self.x.XFlush(self.d)
         time.sleep(0.04)
 
-    def key(self, keysym):
+    def key(self, keysym, held=0):
+        # A faked press of Ctrl itself changes no modifiers in gamescope's Xwayland
+        self.hold(held)
         self.press(self.test.XTestFakeKeyEvent, self.x.XKeysymToKeycode(self.d, c.c_ulong(keysym)))
+        self.hold(0)
+
+    def hold(self, mask):
+        self.x.XkbLockModifiers(self.d, 0x100, sum(MODIFIERS.values()), mask)
+        self.x.XFlush(self.d)
+        time.sleep(0.04)
 
     def mouse(self, x, y, button, times=1):
         self.test.XTestFakeMotionEvent(self.d, -1, x, y, c.c_ulong(0))
@@ -107,7 +117,10 @@ class Screen:
             for char in value:
                 self.key(ord(char))
         elif name == "key":
-            self.key(self.x.XStringToKeysym(value.encode()))
+            *held, last = value.split("+")
+            self.key(self.x.XStringToKeysym(last.encode()), sum(MODIFIERS[name] for name in held))
+        elif name == "close":
+            self.close_window()
         elif name == "resize":
             self.x.XResizeWindow(self.d, c.c_ulong(self.window()), *map(int, value.split(",")))
             self.x.XFlush(self.d)
@@ -165,8 +178,9 @@ def close():
     if not running:
         print("Not running")
         return
-    pid, display, _ = running
-    Screen(display).close_window()
+    # It stops the downloads as closing the window does, but without the question before that
+    pid, _, _ = running
+    os.kill(pid, signal.SIGTERM)
     wait_for("the GUI did not close", lambda: comm(pid) != "baxter")
     print("Closed")
 

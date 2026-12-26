@@ -226,7 +226,7 @@ impl SettingsForm {
         self.dirty
     }
 
-    fn can_save(&self) -> bool {
+    pub fn can_save(&self) -> bool {
         self.dirty && self.errors.is_empty()
     }
 
@@ -337,6 +337,12 @@ pub fn view(app: &App) -> Element<'_, Action> {
                     }),
                     ("For each", draft.notify_mode == NotifyMode::PerDownload, |c| c.notify_mode = NotifyMode::PerDownload),
                 ],
+            ),
+            switch(
+                "Confirm before closing",
+                "Ask before closing during active downloads or sync",
+                draft.confirm_close_active,
+                |c| c.confirm_close_active ^= true,
             ),
             typed(form, Field::CoverCache, "Cover cache", "Most space for covers on disk, in MiB; 0 keeps none", ""),
         ],

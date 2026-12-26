@@ -149,10 +149,9 @@ fn scaled(image: Size, area: Size, fit: Fit, zoom: f32) -> Size {
     image * (scale * zoom)
 }
 
-/// What a key does while the viewer is open
+/// What a key does while the viewer is open, besides the shortcuts
 pub fn on_key(key: &Key) -> Option<Action> {
     Some(match key.as_ref() {
-        Key::Named(Named::Escape) => Action::ClosePeek,
         Key::Named(Named::ArrowLeft) | Key::Character("k") => Action::Turn(Turn::Previous),
         Key::Named(Named::ArrowRight | Named::Space) | Key::Character("j" | " ") => Action::Turn(Turn::Next),
         Key::Named(Named::Home) => Action::Turn(Turn::First),
@@ -348,7 +347,6 @@ mod tests {
             (Key::Named(Named::Space), Action::Turn(Turn::Next)),
             (Key::Named(Named::Home), Action::Turn(Turn::First)),
             (Key::Named(Named::End), Action::Turn(Turn::Last)),
-            (Key::Named(Named::Escape), Action::ClosePeek),
             (Key::Character("+".into()), Action::Zoom(Zoom::In)),
             (Key::Character("-".into()), Action::Zoom(Zoom::Out)),
             (Key::Character("0".into()), Action::Zoom(Zoom::Reset)),

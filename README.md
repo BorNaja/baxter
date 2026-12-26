@@ -46,6 +46,20 @@ rsync_destination = "nas:/comics"
 
 `convert_cbr` needs `unrar`, `7z` or `bsdtar`. RustComic's [CONFIGURATION.md](https://github.com/BorNaja/RustComic/blob/main/CONFIGURATION.md) describes the shared settings.
 
+## Keyboard
+
+| Keys | |
+|---|---|
+| `Ctrl+1`, `Ctrl+2`, `Ctrl+3` | Browse, Downloads, Settings (also `Ctrl+,`) |
+| `Ctrl+L` | Search |
+| `Ctrl+R`, `F5` | Refresh the results |
+| `Ctrl+S` | Save the settings |
+| `Tab`, `Shift+Tab` | Next or previous text input |
+| `Esc` | Close what is on top |
+| `Ctrl+Q`, `Alt+F4` | Quit |
+
+On macOS it is `Cmd` instead of `Ctrl`. Quitting during a download or sync asks first, unless that is turned off in the settings.
+
 ## Development
 
 `src/lib.rs` exports the engine, `src/gui/` is the [iced](https://iced.rs) GUI, and `src/main.rs` starts it or a command.
