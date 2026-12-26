@@ -1,0 +1,498 @@
+//! The settings, and the file that keeps them between sessions.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Unknown keys are ignored, so that the `config.toml` of rustcomic loads too
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// Download destination; may start with `~`
+    pub output_dir: String,
+    /// Where to work before moving to `output_dir`; empty means `baxter/staging` in the cache directory
+    pub staging_dir: String,
+    pub clean_filenames: bool,
+    pub auto_unzip: bool,
+    pub convert_cbr: bool,
+    pub group_by_series: bool,
+    /// Save to `<output_dir>/<Title (Year)>/`, both taken from ComicVine
+    pub organize_series_folders: bool,
+    pub use_local_staging: bool,
+    /// How many comics download at once
+    pub max_concurrent_downloads: usize,
+    /// Decode every page of a downloaded `.cbz`, check that a `.cbr` or `.cb7` is
+    /// whole, and fail the download on a bad one. Off, a comic archive is still
+    /// renamed after its contents, but a damaged or unknown one is kept.
+    pub verify_archives: bool,
+    /// Remove `__MACOSX`, `Thumbs.db` and the like from downloaded `.cbz` files
+    pub strip_junk_files: bool,
+    /// Resize and re-encode the pages of downloaded `.cbz` files
+    pub optimize_images: bool,
+    pub optimize_format: PageFormat,
+    /// The longest side a page may keep
+    pub optimize_max_dimension: u32,
+    pub optimize_quality: u8,
+    /// Search filters
+    pub date: Option<u32>,
+    pub min: Option<u32>,
+    pub max: Option<u32>,
+    /// Size cap of the cover cache on disk, in MiB
+    pub max_cover_cache_mb: u64,
+    /// Experimental: look comics up on ComicVine
+    pub comicvine_enabled: bool,
+    /// Blank falls back to `COMICVINE_API_KEY`
+    pub comicvine_api_key: String,
+    /// Add `ComicInfo.xml` to downloaded `.cbz` files that have none
+    pub embed_comicinfo_xml: bool,
+    /// A Komga server, whose books are marked as owned
+    pub komga_url: Option<String>,
+    pub komga_api_key: Option<String>,
+    /// Where `rsync` pushes downloads, as `host:path` or a directory; empty is off
+    pub rsync_destination: String,
+    /// Sync each download as it completes
+    pub rsync_auto_sync: bool,
+    /// Remove the local files once they are synced
+    pub rsync_delete_local: bool,
+    /// More arguments for `rsync`, quoted as for a shell
+    pub rsync_extra_args: String,
+    /// Say when downloads are done
+    pub notifications: bool,
+    pub notify_mode: NotifyMode,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            output_dir: "~/Downloads/Comics".into(),
+            staging_dir: String::new(),
+            clean_filenames: true,
+            auto_unzip: true,
+            convert_cbr: false,
+            group_by_series: false,
+            organize_series_folders: true,
+            use_local_staging: true,
+            max_concurrent_downloads: 2,
+            verify_archives: true,
+            strip_junk_files: true,
+            optimize_images: false,
+            optimize_format: PageFormat::Jpeg,
+            optimize_max_dimension: 2048,
+            optimize_quality: 85,
+            date: None,
+            min: None,
+            max: None,
+            max_cover_cache_mb: 100,
+            comicvine_enabled: false,
+            comicvine_api_key: String::new(),
+            embed_comicinfo_xml: false,
+            komga_url: None,
+            komga_api_key: None,
+            rsync_destination: String::new(),
+            rsync_auto_sync: false,
+            rsync_delete_local: false,
+            rsync_extra_args: String::new(),
+            notifications: true,
+            notify_mode: NotifyMode::QueueComplete,
+        }
+    }
+}
+
+/// What optimized pages are encoded as
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageFormat {
+    Jpeg,
+    Webp,
+}
+
+/// When a notification is sent
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyMode {
+    /// Once, when nothing is left to download or sync
+    QueueComplete,
+    PerDownload,
+}
+
+pub const MIN_CONCURRENT: usize = 1;
+pub const MAX_CONCURRENT: usize = 5;
+pub const MIN_DIMENSION: u32 = 512;
+pub const MAX_DIMENSION: u32 = 8192;
+pub const MIN_QUALITY: u8 = 50;
+pub const MAX_QUALITY: u8 = 98;
+
+impl AppConfig {
+    /// The download limit, within bounds whatever the file says
+    pub fn concurrent_downloads(&self) -> usize {
+        self.max_concurrent_downloads.clamp(MIN_CONCURRENT, MAX_CONCURRENT)
+    }
+
+    /// The page size limit, within bounds whatever the file says
+    pub fn max_dimension(&self) -> u32 {
+        self.optimize_max_dimension.clamp(MIN_DIMENSION, MAX_DIMENSION)
+    }
+
+    /// The encoding quality, within bounds whatever the file says
+    pub fn quality(&self) -> u8 {
+        self.optimize_quality.clamp(MIN_QUALITY, MAX_QUALITY)
+    }
+
+    /// The API key from the settings, or else the environment; empty without one
+    pub fn comicvine_key(&self) -> String {
+        match self.comicvine_api_key.trim() {
+            "" => std::env::var("COMICVINE_API_KEY").unwrap_or_default().trim().to_string(),
+            key => key.to_string(),
+        }
+    }
+
+    /// The URL, without trailing slashes, and the key, if both are set
+    pub fn komga(&self) -> Option<(String, String)> {
+        let url = self.komga_url.as_deref()?.trim().trim_end_matches('/');
+        let key = self.komga_api_key.as_deref()?.trim();
+        (!url.is_empty() && !key.is_empty()).then(|| (url.into(), key.into()))
+    }
+
+    pub fn output_path(&self) -> PathBuf {
+        if self.output_dir.trim().is_empty() { absolute(&Self::default().output_dir) } else { absolute(&self.output_dir) }
+    }
+
+    /// The directory that staging work goes into
+    pub fn staging_root(&self) -> PathBuf {
+        if self.staging_dir.trim().is_empty() {
+            default_staging(std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from), dirs::home_dir())
+        } else {
+            absolute(&self.staging_dir)
+        }
+    }
+}
+
+/// `path` with `~` expanded, from the current directory if it is relative
+pub fn absolute(path: &str) -> PathBuf {
+    let expanded = shellexpand(path);
+    std::path::absolute(&expanded).unwrap_or(expanded)
+}
+
+/// Simple shell expansion for ~ in paths
+pub fn shellexpand(path: &str) -> PathBuf {
+    let rest = if path == "~" { Some("") } else { path.strip_prefix("~/") };
+    match (rest, dirs::home_dir()) {
+        // Trim so that "~//x" stays inside home: joining "/x" would replace it.
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// `path` with the home directory written as `~`
+pub fn short(path: &Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        None => path.display().to_string(),
+    }
+}
+
+/// `$XDG_CACHE_HOME/baxter/<name>`, or the same under `~/.cache`
+pub fn cache_dir(name: &str) -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    Some(base_dir(xdg, dirs::home_dir(), ".cache")?.join("baxter").join(name))
+}
+
+/// `$XDG_CACHE_HOME/baxter/staging`, or the same under `~/.cache`. On disk,
+/// as the temp directory is often held in memory.
+fn default_staging(xdg: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    match base_dir(xdg, home, ".cache") {
+        Some(base) => base.join("baxter/staging"),
+        None => std::env::temp_dir().join("baxter-staging"),
+    }
+}
+
+/// `$XDG_CONFIG_HOME/baxter/config.toml`, or the same under `~/.config`
+pub fn path() -> Option<PathBuf> {
+    path_in(std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from), dirs::home_dir())
+}
+
+fn path_in(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    Some(base_dir(xdg, home, ".config")?.join("baxter/config.toml"))
+}
+
+/// An XDG base directory: the variable's value, or `fallback` under `home`
+fn base_dir(xdg: Option<PathBuf>, home: Option<PathBuf>, fallback: &str) -> Option<PathBuf> {
+    // The XDG specification says to ignore a relative path
+    xdg.filter(|p| p.is_absolute()).or_else(|| Some(home?.join(fallback)))
+}
+
+/// The saved settings, or None if there is no file yet
+pub fn load(path: &Path) -> Result<Option<AppConfig>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("Cannot read the file"),
+    };
+    Ok(Some(toml::from_str(&text)?))
+}
+
+/// Replace the file as a whole, so that it is never left half written
+pub fn save(path: &Path, config: &AppConfig) -> Result<()> {
+    Ok(write_atomic(path, toml::to_string_pretty(config)?.as_bytes())?)
+}
+
+/// Write to a file beside `path`, then rename it over `path`
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // A symlinked file, as dotfile managers make, stays a link
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut temp = target.clone().into_os_string();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    // The file may hold an API key, so only its owner may read it
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // A leftover of a killed run would keep its own permissions
+    let _ = fs::remove_file(&temp);
+    let write = || {
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        // On disk before the rename, so that a crash leaves the old or the new
+        file.sync_all()
+    };
+    // The file is closed by now
+    write().and_then(|()| replace(&temp, &target)).inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
+}
+
+/// Rename the finished file `from` to `to`, over what is there. Both must be closed:
+/// SMB, FUSE and the like may refuse to replace or move a file that is open.
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::assert_closed(&[from, to]);
+    fs::rename(from, to)
+}
+
+/// Wait until `file` is on disk. A network mount may only now say that it is full.
+pub fn sync(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        // The file system cannot tell, which is no failed write
+        Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) => Ok(()),
+        other => other,
+    }
+}
+
+/// Bumped when an older version could not read `history.json` or
+/// `comicvine_overrides.json` any more
+const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Contents<T> {
+    schema_version: u32,
+    items: T,
+}
+
+/// The items of a JSON file, none without one. A broken file is moved aside,
+/// with a warning; an error means the file must not be written over.
+pub fn read_items<T: DeserializeOwned>(path: &Path) -> Result<(Vec<T>, Option<String>), String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(e) => return Err(e.to_string()),
+    };
+    match serde_json::from_slice::<Contents<Vec<T>>>(&bytes) {
+        Ok(contents) if contents.schema_version <= SCHEMA_VERSION => Ok((contents.items, None)),
+        Ok(_) => Err("written by a newer version".into()),
+        Err(e) => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let backup = path.with_extension(format!("corrupt-{now}.json"));
+            fs::rename(path, &backup).map_err(|e| format!("broken, and cannot be moved aside: {e}"))?;
+            Ok((Vec::new(), Some(format!("{} was broken ({e}); kept as {}", short(path), short(&backup)))))
+        }
+    }
+}
+
+pub fn write_items<T: Serialize>(path: &Path, items: &[T]) -> io::Result<()> {
+    write_atomic(path, &serde_json::to_vec_pretty(&Contents { schema_version: SCHEMA_VERSION, items })?)
+}
+
+/// The file whose lock guards `path`, not locked yet
+pub fn lock_file(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    File::options().create(true).truncate(false).write(true).open(path.with_extension("lock"))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::download::tests::temp_dir;
+
+    fn changed() -> AppConfig {
+        AppConfig {
+            output_dir: "~/Comics é".into(),
+            staging_dir: "/tmp/stage".into(),
+            clean_filenames: false,
+            auto_unzip: false,
+            convert_cbr: true,
+            group_by_series: true,
+            organize_series_folders: false,
+            use_local_staging: false,
+            max_concurrent_downloads: 4,
+            verify_archives: false,
+            strip_junk_files: false,
+            optimize_images: true,
+            optimize_format: PageFormat::Webp,
+            optimize_max_dimension: 1600,
+            optimize_quality: 70,
+            date: Some(2020),
+            min: Some(2),
+            max: None,
+            max_cover_cache_mb: 5,
+            comicvine_enabled: true,
+            komga_url: Some("http://nas:25600".into()),
+            komga_api_key: Some("key".into()),
+            comicvine_api_key: "k".into(),
+            embed_comicinfo_xml: true,
+            rsync_destination: "host:/c".into(),
+            rsync_auto_sync: true,
+            rsync_delete_local: true,
+            rsync_extra_args: r#"-e "ssh -p 2222""#.into(),
+            notifications: false,
+            notify_mode: NotifyMode::PerDownload,
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let dir = temp_dir();
+        let path = dir.join("new/config.toml");
+        assert_eq!(load(&path).unwrap(), None);
+        for config in [changed(), AppConfig::default()] {
+            save(&path, &config).unwrap();
+            assert_eq!(load(&path).unwrap(), Some(config));
+        }
+        // Missing keys keep their defaults
+        fs::write(&path, "auto_unzip = false\n").unwrap();
+        let old = load(&path).unwrap().unwrap();
+        assert!(old.notifications);
+        assert_eq!(old.notify_mode, NotifyMode::QueueComplete);
+        assert_eq!(load(&path).unwrap(), Some(AppConfig { auto_unzip: false, ..AppConfig::default() }));
+        assert!(load(&path).unwrap().unwrap().organize_series_folders);
+        for broken in ["auto_unzip = \"yes\"", "not toml ["] {
+            fs::write(&path, broken).unwrap();
+            assert!(load(&path).is_err(), "{broken}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Fails if this process has one of `paths` open. Checks nothing without /proc, as on macOS.
+    pub fn assert_closed(paths: &[&Path]) {
+        let Ok(open) = fs::read_dir("/proc/self/fd") else { return };
+        let open: Vec<PathBuf> = open.flatten().filter_map(|fd| fs::read_link(fd.path()).ok()).collect();
+        for path in paths.iter().filter_map(|p| fs::canonicalize(p).ok()) {
+            assert!(!open.contains(&path), "{} is still open", path.display());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn finds_open_files() {
+        let dir = temp_dir();
+        let (from, to) = (dir.join("a"), dir.join("b"));
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "old").unwrap();
+        for path in [&from, &to] {
+            let held = File::open(path).unwrap();
+            assert!(std::panic::catch_unwind(|| assert_closed(&[&from, &to])).is_err());
+            drop(held);
+        }
+        replace(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = temp_dir();
+        // Nothing can be renamed over a directory
+        fs::create_dir(dir.join("taken")).unwrap();
+        assert!(write_atomic(&dir.join("taken"), b"secret").is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn optimization_is_off_and_clamped() {
+        let config: AppConfig = toml::from_str("").unwrap();
+        assert!(config.verify_archives && config.strip_junk_files && !config.optimize_images);
+        assert_eq!((config.optimize_format, config.max_dimension(), config.quality()), (PageFormat::Jpeg, 2048, 85));
+        let out = |optimize_max_dimension, optimize_quality| {
+            let config = AppConfig { optimize_max_dimension, optimize_quality, ..AppConfig::default() };
+            (config.max_dimension(), config.quality())
+        };
+        assert_eq!((out(0, 0), out(u32::MAX, u8::MAX)), ((512, 50), (8192, 98)));
+    }
+
+    #[test]
+    fn concurrent_downloads_default_and_clamp() {
+        assert_eq!(AppConfig::default().max_concurrent_downloads, 2);
+        // A file from before the setting
+        assert_eq!(toml::from_str::<AppConfig>("").unwrap().concurrent_downloads(), 2);
+        let clamped =
+            |max_concurrent_downloads| AppConfig { max_concurrent_downloads, ..AppConfig::default() }.concurrent_downloads();
+        assert_eq!([0, 1, 3, 5, 99].map(clamped), [1, 1, 3, 5, 5]);
+    }
+
+    /// Keys of the terminal UI are ignored whatever they hold, and the rest is kept
+    #[test]
+    fn a_rustcomic_config_still_loads() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        let shared = toml::to_string_pretty(&changed()).unwrap();
+        for ui in [
+            "view = \"scroll\"\ngrid_results = 30\nlist_results = 48\nmax_grid_columns = 3\ntheme = \"nord\"\nnotify_terminal = true\n",
+            "view = 3\ngrid_results = \"x\"\ntheme = [\"nord\"]\n",
+        ] {
+            fs::write(&path, format!("{ui}{shared}")).unwrap();
+            assert_eq!(load(&path).unwrap(), Some(changed()));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_location_follows_xdg() {
+        let path = |xdg: &str| path_in(Some(xdg.into()), Some("/h".into())).unwrap();
+        assert_eq!(path("/x"), PathBuf::from("/x/baxter/config.toml"));
+        for ignored in ["", "relative"] {
+            assert_eq!(path(ignored), PathBuf::from("/h/.config/baxter/config.toml"));
+        }
+        assert_eq!(path_in(None, None), None);
+    }
+
+    #[test]
+    fn default_staging_is_in_the_cache() {
+        let root = |xdg: &str| default_staging(Some(xdg.into()), Some("/h".into()));
+        assert_eq!(root("/c"), PathBuf::from("/c/baxter/staging"));
+        for ignored in ["", "relative"] {
+            assert_eq!(root(ignored), PathBuf::from("/h/.cache/baxter/staging"));
+        }
+        assert_eq!(default_staging(None, None), std::env::temp_dir().join("baxter-staging"));
+        assert!(AppConfig::default().staging_root().ends_with("baxter/staging"));
+    }
+
+    #[test]
+    fn expands_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(shellexpand("~"), home);
+        assert_eq!(shellexpand("~/Comics"), home.join("Comics"));
+        assert_eq!(shellexpand("~//Comics"), home.join("Comics"));
+        assert_eq!(shellexpand("/tmp/~"), PathBuf::from("/tmp/~"));
+        assert_eq!(shellexpand("~other/x"), PathBuf::from("~other/x"));
+    }
+}
