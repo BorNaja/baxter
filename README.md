@@ -1,8 +1,8 @@
 # baxter
 
-Search for and download comics from [getcomics.org](https://getcomics.org/). baxter is the engine and command line of [RustComic](https://github.com/BorNaja/RustComic) without its terminal UI, with a desktop GUI on top.
+Search for and download comics from [getcomics.org](https://getcomics.org/). baxter is a desktop app on the engine of [RustComic](https://github.com/BorNaja/RustComic), which is the one for the terminal and for scripts.
 
-**Status:** early. The `search`, `get` and `sync` commands work. The GUI browses, downloads, syncs and shows the pages of finished `.cbz` downloads, and has a form for the settings.
+**Status:** early. It browses, downloads, syncs and shows the pages of finished `.cbz` downloads, and has a form for the settings.
 
 ## Install
 
@@ -24,25 +24,23 @@ To only build it, run `cargo build --release`. The binary is `target/release/bax
 
 ## Usage
 
-`baxter` without a command opens the GUI, which needs Vulkan or OpenGL. The commands work without a display:
+Start Baxter from the menu, or run `baxter`. It needs a display, and Vulkan or OpenGL. Comics are saved to `~/Downloads/Comics` unless set otherwise. Syncing needs `rsync` or a Komga server set up in the settings.
+
+### Command line and scripts
+
+**Breaking change in 0.2.0:** the `search`, `get` and `sync` commands of 0.1.0 are gone. baxter ignores any arguments and opens its window, so change scripts and timers that call them.
+
+Use [`rustcomic`](https://github.com/BorNaja/RustComic) instead, which has the same commands:
 
 ```bash
-# Search, pick some, download them
-baxter search "saga" --limit 50 | fzf -m | baxter get
-
-# Download some books of a page that has several
-baxter get --pick 1,3-5 <URL>
-
-# See what a sync would send, then send it
-baxter sync --dry-run
-baxter sync
+rustcomic search "saga" --limit 50 | fzf -m | rustcomic get
 ```
 
-`baxter <command> --help` lists all options. Comics are saved to `~/Downloads/Comics` unless set otherwise. `sync` needs `rsync` or a Komga server set up in the settings.
+It has its own settings and download history, so `rustcomic sync` does not send what baxter downloaded.
 
 ### Less memory
 
-With a working Vulkan driver, this saves the GUI about 19 MB, as it then does not load OpenGL too:
+With a working Vulkan driver, this saves about 19 MB, as it then does not load OpenGL too:
 
 ```bash
 WGPU_BACKEND=vulkan baxter
@@ -82,7 +80,7 @@ On macOS it is `Cmd` instead of `Ctrl`. Quitting during a download or sync asks 
 
 ## Development
 
-`src/lib.rs` exports the engine, `src/gui/` is the [iced](https://iced.rs) GUI, and `src/main.rs` starts it or a command.
+`src/lib.rs` exports the engine, `src/gui/` is the [iced](https://iced.rs) GUI, and `src/main.rs` starts it.
 
 ```bash
 cargo fmt --check

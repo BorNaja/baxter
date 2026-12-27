@@ -5,6 +5,7 @@ use crate::cbz::{is_image, is_junk};
 use crate::config;
 use crate::container;
 use crate::naming::{self, has_extension};
+use crate::process;
 use anyhow::{Context, anyhow};
 use std::collections::HashSet;
 use std::env::consts::EXE_EXTENSION;
@@ -63,6 +64,7 @@ impl Extractor {
             Extractor::Bsdtar => command.arg("-xf").arg(file).arg("-C").arg(dir),
         };
         command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        process::hide_console(&mut command);
         command
     }
 }

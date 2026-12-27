@@ -1,5 +1,4 @@
-//! The desktop GUI, on top of the engine. Only [`run`] opens a window; nothing
-//! here is touched by the subcommands.
+//! The desktop GUI, on top of the engine. Only [`run`] opens a window.
 
 mod browse;
 mod detail;
@@ -29,7 +28,7 @@ pub fn run() -> Result<()> {
     // iced would panic
     #[cfg(target_os = "linux")]
     if ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"].iter().all(|name| std::env::var_os(name).is_none_or(|v| v.is_empty())) {
-        anyhow::bail!("There is no display to open the GUI on. See `baxter --help` for the commands.");
+        anyhow::bail!("There is no display to open the window on");
     }
     let (config, warning) = settings();
     let client = download::http_client()?;

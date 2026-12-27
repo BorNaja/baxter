@@ -90,7 +90,7 @@ pub struct DownloadOptions {
     /// The partial file of the download, to go on with
     pub resume: Option<Resume>,
     /// Whether it can be tried again later: it then keeps its partial file when the
-    /// network fails. `baxter get` never comes back to one.
+    /// network fails.
     pub resumable: bool,
     /// Set when the app quits: a cancelled download then leaves its partial file
     pub keep_partial: Arc<AtomicBool>,

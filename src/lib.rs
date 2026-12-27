@@ -4,7 +4,6 @@
 pub mod archive;
 pub mod books;
 pub mod cbz;
-pub mod cli;
 pub mod comicinfo;
 pub mod comicvine;
 pub mod config;
@@ -22,6 +21,7 @@ pub mod notify;
 pub mod ownership;
 pub mod peek;
 pub mod postprocess;
+pub mod process;
 pub mod rsync;
 pub mod scraper;
 pub mod signals;

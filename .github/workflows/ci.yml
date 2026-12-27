@@ -29,8 +29,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo build --locked
-      - name: Check that the commands load no GUI library
-        run: .github/check-headless.sh target/debug/baxter
+      - name: Check the linked libraries and that the binary starts
+        run: .github/check-linked.sh target/debug/baxter
 
   test:
     name: Test (${{ matrix.os }})

@@ -3,7 +3,6 @@ use regex::Regex;
 use reqwest::{Client, StatusCode, Url};
 // Use ::scraper to reference the external crate (not our local module)
 use ::scraper::{ElementRef, Html, Selector};
-use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -13,13 +12,12 @@ const BASE_URL: &str = "https://getcomics.org";
 const PAGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A comic result from the search
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ComicResult {
     pub title: String,
     /// As the listing gives them; not every post does
     pub year: Option<String>,
     pub size: Option<String>,
-    #[serde(rename = "url")]
     pub page_url: String,
     pub thumbnail_url: Option<String>,
 }

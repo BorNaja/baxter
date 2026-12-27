@@ -45,12 +45,10 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - run: cargo build --release --locked --target "$TARGET"
-      # The Intel binary would need Rosetta on this runner
-      - if: matrix.target != 'x86_64-apple-darwin'
-        run: target/"$TARGET"/release/baxter search --help
-      - name: Check that the commands load no GUI library
+      # Only on Linux: elsewhere it would open a window and stay
+      - name: Check the linked libraries and that the binary starts
         if: runner.os == 'Linux'
-        run: .github/check-headless.sh "target/$TARGET/release/baxter"
+        run: .github/check-linked.sh "target/$TARGET/release/baxter"
       - name: Package
         run: |
           # A branch name may hold slashes

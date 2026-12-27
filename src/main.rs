@@ -1,12 +1,6 @@
-use anyhow::Result;
-use baxter::cli::{self, Cli};
-use baxter::gui;
-use clap::Parser;
+// Else a console window opens beside the GUI. Debug builds keep it, for their output.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-fn main() -> Result<()> {
-    match Cli::parse().command {
-        Some(command) => tokio::runtime::Runtime::new()?.block_on(cli::run(command)),
-        // iced brings its own runtime, which cannot be inside another one
-        None => gui::run(),
-    }
+fn main() -> anyhow::Result<()> {
+    baxter::gui::run()
 }
