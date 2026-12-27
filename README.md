@@ -4,15 +4,23 @@ Search for and download comics from [getcomics.org](https://getcomics.org/). bax
 
 **Status:** early. The `search`, `get` and `sync` commands work. The GUI browses, downloads, syncs and shows the pages of finished `.cbz` downloads, and has a form for the settings.
 
-## Build
+## Install
 
-Needs Rust 1.91 or newer and a C compiler.
+Needs Rust 1.91 or newer, a C compiler and `git`. The scripts are for Linux.
 
 ```bash
-cargo build --release
+git clone https://github.com/BorNaja/baxter
+cd baxter
+./install.sh
 ```
 
-The binary is `target/release/baxter`.
+`install.sh` builds the release binary, copies it to `~/.local/bin/baxter` and adds a menu entry with an icon.
+
+`./update.sh` clones the newest code from GitHub, copies it over the folder and installs it again. It lists what differs, asks first and saves the old folder as `baxter-backup-<time>.tar.gz` beside it.
+
+`./uninstall.sh` removes the binary, the menu entry and the icon. It keeps your comics, settings, history and cache.
+
+To only build it, run `cargo build --release`. The binary is `target/release/baxter`.
 
 ## Usage
 
@@ -31,6 +39,16 @@ baxter sync
 ```
 
 `baxter <command> --help` lists all options. Comics are saved to `~/Downloads/Comics` unless set otherwise. `sync` needs `rsync` or a Komga server set up in the settings.
+
+### Less memory
+
+With a working Vulkan driver, this saves the GUI about 19 MB, as it then does not load OpenGL too:
+
+```bash
+WGPU_BACKEND=vulkan baxter
+```
+
+Without one, the window does not open, so baxter does not set this itself. If a software Vulkan driver such as lavapipe is installed too, `VK_LOADER_DRIVERS_DISABLE='*lvp*'` keeps it from loading.
 
 ## Settings
 

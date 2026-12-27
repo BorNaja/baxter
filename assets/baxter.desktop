@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Baxter
+GenericName=Comic Downloader
+Comment=Search, download, and manage comics from getcomics.org
+Exec=baxter
+Icon=baxter
+Terminal=false
+Categories=Network;FileTransfer;
+StartupWMClass=baxter
