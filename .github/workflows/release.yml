@@ -1,0 +1,99 @@
+name: Release
+
+# A manual run builds and uploads the archives, and publishes nothing
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest runner, as the binary needs at least the glibc it was built with
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      # Else the .exe needs the Visual C++ runtime installed
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target "$TARGET"
+      # The Intel binary would need Rosetta on this runner
+      - if: matrix.target != 'x86_64-apple-darwin'
+        run: target/"$TARGET"/release/baxter search --help
+      - name: Check that the commands load no GUI library
+        if: runner.os == 'Linux'
+        run: .github/check-headless.sh "target/$TARGET/release/baxter"
+      - name: Package
+        run: |
+          # A branch name may hold slashes
+          name="baxter-${GITHUB_REF_NAME//\//-}-$TARGET"
+          mkdir staging
+          cp README.md LICENSE staging/
+          case $TARGET in
+            *-windows-*)
+              cp "target/$TARGET/release/baxter.exe" staging/
+              (cd staging && 7z a "../$name.zip" ./*)
+              ;;
+            *-linux-*)
+              cp "target/$TARGET/release/baxter" staging/
+              mkdir staging/assets
+              cp -r assets/baxter.desktop assets/icons staging/assets/
+              tar -C staging -czf "$name.tar.gz" baxter README.md LICENSE assets
+              ;;
+            *)
+              cp "target/$TARGET/release/baxter" staging/
+              tar -C staging -czf "$name.tar.gz" baxter README.md LICENSE
+              ;;
+          esac
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            baxter-*.tar.gz
+            baxter-*.zip
+          if-no-files-found: error
+
+  publish:
+    # Not for a manual run on a tag either
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: sha256sum baxter-* > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            baxter-*
+            SHA256SUMS.txt
+          fail_on_unmatched_files: true
+          generate_release_notes: true
