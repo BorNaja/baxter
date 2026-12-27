@@ -7,6 +7,7 @@ use crate::container;
 use crate::naming::{self, has_extension};
 use anyhow::{Context, anyhow};
 use std::collections::HashSet;
+use std::env::consts::EXE_EXTENSION;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -45,7 +46,7 @@ impl Extractor {
         let path = std::env::var_os("PATH")?;
         [Extractor::Unrar, Extractor::SevenZip, Extractor::Bsdtar]
             .into_iter()
-            .find(|e| std::env::split_paths(&path).any(|dir| dir.join(e.name()).is_file()))
+            .find(|e| std::env::split_paths(&path).any(|dir| dir.join(e.name()).with_extension(EXE_EXTENSION).is_file()))
     }
 
     /// Extract `file` into `dir`. Both paths are absolute, so neither reads as a switch.
@@ -624,7 +625,7 @@ fn copy_over(from: &Path, to: &Path) -> io::Result<()> {
     name.push(format!(".{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let part = to.with_file_name(name);
     // `from` is removed next, and closing a copy hides that it could not be written
-    let copied = fs::copy(from, &part).and_then(|_| config::sync(&File::open(&part)?));
+    let copied = fs::copy(from, &part).and_then(|_| config::sync_path(&part));
     if let Err(e) = copied.and_then(|()| config::replace(&part, to)) {
         let _ = fs::remove_file(&part);
         return Err(e);
@@ -664,9 +665,12 @@ pub mod tests {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     walk(root, &path, files);
-                } else {
+                // Locks a staging directory on Windows
+                } else if !path.ends_with(".lock") {
                     let name = path.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
-                    files.push((name, fs::read(&path).unwrap()));
+                    // On Windows, a file that is locked cannot be read; ours are empty
+                    let content = if name.ends_with(".lock") { Vec::new() } else { fs::read(&path).unwrap() };
+                    files.push((name, content));
                 }
             }
         }
@@ -897,6 +901,7 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlinks_are_not_packed() {
         use std::os::unix::fs::symlink;
         let (root, dir) = folders();

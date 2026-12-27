@@ -678,7 +678,7 @@ fn settings_are_checked_as_they_are_typed() {
     let new = dir.join("new/folder").display().to_string();
     let cases: [(Field, &[&str], &[&str]); 14] = [
         (Field::OutputDir, &["", "~/Comics", &new], &["Comics", "~other/x", &file]),
-        (Field::StagingDir, &["", "/tmp"], &["./x", &file]),
+        (Field::StagingDir, &["", &new], &["./x", &file]),
         (Field::Concurrent, &["1", " 5 "], &["", "0", "6", "x", "-1"]),
         (Field::CoverCache, &["0", "100"], &["", "1.5", "99999999999999999999"]),
         (Field::Year, &["", "2020"], &["20", "abc"]),
@@ -689,9 +689,12 @@ fn settings_are_checked_as_they_are_typed() {
         (Field::VineKey, &["", "abc"], &[]),
         (Field::KomgaUrl, &["", "http://nas:25600", "https://x/komga/"], &["nas:25600", "nas", "ftp://nas", "http://nas/?a=1"]),
         (Field::KomgaKey, &["", "abc-1"], &["secret key", "secrét"]),
-        (Field::Destination, &["", "nas:/comics", "rsync://h/m", "h::m", "~/x", "/mnt/x"], &["nas", "./x", &file]),
+        (Field::Destination, &["", "nas:/comics", "rsync://h/m", "h::m", "~/x"], &["nas", "./x"]),
         (Field::ExtraArgs, &["", "-e 'ssh -p 2'"], &["-e 'ssh", "x\\"]),
     ];
+    // On Windows, "C:" reads as a host, as it does to rsync
+    let local: (Field, &[&str], &[&str]) = (Field::Destination, &["/mnt/x"], &[&file]);
+    let cases = cases.into_iter().chain(cfg!(unix).then_some(local));
     // Shows all the fields
     a.config.optimize_images = true;
     edit(&mut a, Edit::Discard);

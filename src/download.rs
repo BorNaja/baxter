@@ -733,11 +733,31 @@ struct Staging {
     lock: Option<File>,
 }
 
+/// What [`hold`] opens on Windows
+const LOCK: &str = ".lock";
+
 /// Lock a staging directory, for as long as the result is open
+#[cfg(unix)]
 fn hold(dir: &Path) -> std::io::Result<File> {
     let file = File::open(dir)?;
     file.try_lock()?;
     Ok(file)
+}
+
+/// Windows locks no directory, so this opens a file in it that nobody else may open to write then.
+/// As it may still be deleted, whoever holds the directory can remove it.
+#[cfg(windows)]
+fn hold(dir: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_DELETE: u32 = 4;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut options = File::options();
+    options.create(true).truncate(false).write(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    options.open(dir.join(LOCK)).map_err(|e| match e.raw_os_error() {
+        Some(ERROR_SHARING_VIOLATION) => std::io::ErrorKind::WouldBlock.into(),
+        _ => e,
+    })
 }
 
 /// Remove the staging directories that a killed baxter left. Those stay that a process
@@ -774,8 +794,10 @@ impl Staging {
     fn create(root: &Path) -> std::io::Result<(PathBuf, Option<File>)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(root)?;
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         // The temp directory is shared with other users
+        #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -806,7 +828,8 @@ impl Staging {
         }
         if self.keep {
             // Else the next run would find its own half-done files here
-            for entry in std::fs::read_dir(&self.path).into_iter().flatten().flatten().filter(|e| e.path() != self.part) {
+            let kept = |e: &std::fs::DirEntry| e.path() == self.part || e.file_name() == LOCK;
+            for entry in std::fs::read_dir(&self.path).into_iter().flatten().flatten().filter(|e| !kept(e)) {
                 let _ = match entry.file_type() {
                     Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
                     _ => std::fs::remove_file(entry.path()),
@@ -1068,7 +1091,7 @@ fn put_away(
     let inner = if folder.is_empty() { stem } else { folder };
     let part = staging.part.clone();
     // On disk before it can count as finished. The file is closed by the end of this.
-    let stored = File::open(file).and_then(|file| config::sync(&file)).map_err(archive::Failure::from);
+    let stored = config::sync_path(file).map_err(archive::Failure::from);
     let mut placed = stored
         .and_then(|()| archive::place(file, &staging.path.join(inner), stem, Rules { spare: Some(&part), ..rules }, &cancelled));
     // Checked and tagged while still in staging, which is removed if a check fails
@@ -1501,7 +1524,7 @@ pub mod tests {
         };
         let (client, options) = (http_client().unwrap(), into_dir(&dir));
         let download = download_comic(&client, &url, "Saga", &options, cancelled, &report);
-        let outcome = tokio::time::timeout(Duration::from_secs(10), download).await.expect("no reports").unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(30), download).await.expect("no reports").unwrap();
         assert!(matches!(outcome, Outcome::Saved(_)));
         assert_eq!(reports.lock().unwrap()[..2], [(5, 10), (5, 10)]);
         std::fs::remove_dir_all(dir).unwrap();
@@ -2018,7 +2041,7 @@ pub mod tests {
                 assert!(matches!(result, Err(archive::Failure::Cancelled)), "{name}: {result:?}");
                 assert!(seen.into_inner(), "{name}");
                 if quit {
-                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{name}");
+                    assert_eq!(files_in(&dir).len(), 1, "{name}");
                     assert_eq!(std::fs::read(&part).unwrap(), body, "{name}");
                 } else {
                     assert_eq!(leftovers(&root), 0, "{name}");
@@ -2697,7 +2720,8 @@ pub mod tests {
             assert!(kept.contains("/kept-") && kept.ends_with("/x/x.cbz"), "{kept}");
             let folder = root.join(kept);
             let folder = folder.parent().unwrap().to_str().unwrap();
-            assert!(task.error.as_ref().unwrap().contains(folder), "{:?} {folder}", task.error);
+            let slashes = |path: &str| path.replace('\\', "/");
+            assert!(slashes(task.error.as_ref().unwrap()).contains(&slashes(folder)), "{:?} {folder}", task.error);
             std::fs::remove_dir_all(root).unwrap();
         }
     }

@@ -24,3 +24,4 @@ pub mod peek;
 pub mod postprocess;
 pub mod rsync;
 pub mod scraper;
+pub mod signals;

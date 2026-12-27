@@ -311,6 +311,7 @@ mod tests {
             (3, None, DownloadStatus::Pending),
         ];
         assert_eq!(found, expected);
+        drop(history);
         fs::remove_dir_all(dir).unwrap();
     }
 

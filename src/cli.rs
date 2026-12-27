@@ -9,6 +9,7 @@ use crate::history::{self, History, State};
 use crate::komga;
 use crate::rsync::{self, SyncState};
 use crate::scraper::{self, ComicResult, DownloadGroup, FeedSource};
+use crate::signals;
 use anyhow::{Context, Result};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand};
@@ -18,11 +19,9 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::io::{self, IsTerminal, Read, Write};
 use std::ops::RangeInclusive;
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Mutex;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 
 /// Search for and download comics from getcomics.org
@@ -346,13 +345,7 @@ impl Stop {
 
     /// The handlers stay in place, so from here on only this ends the program
     fn on_signals() -> io::Result<Self> {
-        let (mut interrupt, mut terminate) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
-        Ok(Self::new(async move {
-            tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
-            }
-        }))
+        Ok(Self::new(signals::stop()?))
     }
 
     async fn wait(&mut self) {
@@ -536,7 +529,7 @@ impl Getter {
 fn print_paths(paths: &[PathBuf], out: &mut impl Write) -> io::Result<()> {
     let mut lines = Vec::new();
     for path in paths {
-        lines.extend_from_slice(path.as_os_str().as_bytes());
+        lines.extend_from_slice(path.as_os_str().as_encoded_bytes());
         lines.push(b'\n');
     }
     match out.write_all(&lines).and_then(|()| out.flush()) {
@@ -790,6 +783,7 @@ mod tests {
         drop(reader);
         getter.run(&targets[2..], None, &mut stop, &mut writer).await.unwrap();
         assert_eq!(getter.history.entries.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2]);
+        drop(getter);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -825,6 +819,7 @@ mod tests {
         assert_eq!(contents(&out), [b"one".to_vec(), b"three".to_vec()]);
         let entries: Vec<_> = getter.history.entries.iter().map(|e| (e.id, e.book.as_deref().unwrap())).collect();
         assert_eq!(entries, [(1, "Saga Book 3 (2019)"), (2, "Saga Book 1 (2014)"), (3, "Saga Book 3 (2019)")]);
+        drop(getter);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -863,8 +858,13 @@ mod tests {
         assert!(getter.run(&[Ok(format!("{base}/saga"))], Some(to), &mut stop, &mut Vec::new()).await.is_err());
         let entry = &getter.history.entries[0];
         assert_eq!(entry.state, State::Finished);
-        assert_eq!(entry.sync, SyncState::Failed("The rsync destination is the download directory".into()));
+        // On Windows, "C:" reads as a host, as it does to rsync
+        if cfg!(unix) {
+            assert_eq!(entry.sync, SyncState::Failed("The rsync destination is the download directory".into()));
+        }
+        assert!(matches!(entry.sync, SyncState::Failed(_)));
         assert!(entry.files[0].is_file() && entry.destination == getter.config.output_dir);
+        drop(getter);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -880,6 +880,7 @@ mod tests {
         // Else the GUI would go on with it by itself
         assert_eq!((entry.state, &entry.part), (State::Failed, &None));
         assert_eq!(std::fs::read_dir(dir.join("out")).unwrap().count(), 0);
+        drop(getter);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -899,6 +900,7 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), "Interrupted");
         assert_eq!(getter.history.entries.iter().map(|e| e.state).collect::<Vec<_>>(), [State::Cancelled]);
         assert!(out.is_empty() && files_in(&dir).iter().all(|(name, _)| name.starts_with("history")));
+        drop(getter);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -944,6 +946,7 @@ mod tests {
         sync(&config, &to, false).run(&mut history, &mut out).await.unwrap();
         assert_eq!(states(&history), before);
         assert!(out.is_empty());
+        drop(history);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

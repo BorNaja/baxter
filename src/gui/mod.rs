@@ -18,12 +18,11 @@ use crate::comicvine::{self, ComicVine};
 use crate::config::{self, AppConfig, ThemeName};
 use crate::covers::Covers;
 use crate::diskcache::DiskCache;
-use crate::{download, history};
+use crate::{download, history, signals};
 use anyhow::{Context, Result};
 use iced::widget::{button, column, container, mouse_area, opaque, row, space, stack, text};
 use iced::{Element, Fill, Size, Subscription, Task, event, keyboard, system, window};
 use state::{Action, App, Message, Setup, View};
-use tokio::signal::unix::{SignalKind, signal};
 
 /// Open the window, and return once it is closed
 pub fn run() -> Result<()> {
@@ -78,12 +77,9 @@ fn settings() -> (AppConfig, Option<String>) {
 /// Ends on Ctrl+C or when a session manager ends the program, which then closes like
 /// the window does
 async fn told_to_stop() {
-    let (Ok(mut interrupt), Ok(mut terminate)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate())) else {
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
+    match signals::stop() {
+        Ok(stop) => stop.await,
+        Err(_) => std::future::pending().await,
     }
 }
 

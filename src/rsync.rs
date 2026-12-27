@@ -76,7 +76,13 @@ fn relative(root: &Path, file: &Path) -> Option<PathBuf> {
     let rest = file.strip_prefix(root).ok()?;
     // A ".." left in the rest would lead out of the destination
     let inside = rest.components().all(|c| matches!(c, Component::Normal(_)));
-    (inside && !rest.as_os_str().is_empty()).then(|| Path::new(".").join(rest))
+    // With "/" also on Windows, where rsync knows no other separator
+    let mut path = OsString::from(".");
+    for part in rest.components() {
+        path.push("/");
+        path.push(part);
+    }
+    (inside && !rest.as_os_str().is_empty()).then(|| path.into())
 }
 
 /// The directory to send `files` from: `configured`, the download root, unless
@@ -317,7 +323,7 @@ mod tests {
         let deleting = args(&config("/c", "", true));
         assert_eq!(deleting[..3], ["-aR", "--remove-source-files", "--backup"]);
         assert!(deleting[3].starts_with("--suffix=.bak-"), "{deleting:?}");
-        assert_eq!(deleting[4..], ["--", file, "/c"]);
+        assert_eq!(deleting[4..], ["--", file, super::config::absolute("/c").to_str().unwrap()]);
         assert_eq!(backup_suffix(1_798_243_200 + 3 * 3600 + 4 * 60 + 5), ".bak-20261226-030405");
         assert_eq!(
             args(&config("s:/c", r#"-e "ssh -p 2222" --bwlimit=100"#, false)),
@@ -333,6 +339,7 @@ mod tests {
         assert_eq!(args(&config("~/c", "", false)).last(), Some(&home));
     }
 
+    #[cfg(unix)]
     fn shell(script: &str) -> Command {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
@@ -350,6 +357,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn reports_why_a_run_failed() {
         assert_eq!(run(shell("echo chatter; exit 0")).await, Ok(()));
@@ -376,6 +384,8 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // An rsync on Windows would read "C:\…" as a host
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_comic_of_the_same_name_does_not_replace_the_only_copy() {
         if std::process::Command::new("rsync").arg("--version").output().is_err() {

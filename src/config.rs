@@ -280,10 +280,11 @@ pub fn absolute(path: &str) -> PathBuf {
 
 /// Simple shell expansion for ~ in paths
 pub fn shellexpand(path: &str) -> PathBuf {
-    let rest = if path == "~" { Some("") } else { path.strip_prefix("~/") };
+    let separator = std::path::is_separator;
+    let rest = path.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(separator));
     match (rest, dirs::home_dir()) {
         // Trim so that "~//x" stays inside home: joining "/x" would replace it.
-        (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches(separator)),
         _ => PathBuf::from(path),
     }
 }
@@ -380,6 +381,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // The file may hold an API key, so only its owner may read it
     let mut options = File::options();
     options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     // A leftover of a killed run would keep its own permissions
     let _ = fs::remove_file(&temp);
@@ -410,6 +412,12 @@ pub fn sync(file: &File) -> io::Result<()> {
         Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) => Ok(()),
         other => other,
     }
+}
+
+/// [`sync`] for a file that is closed already
+pub fn sync_path(path: &Path) -> io::Result<()> {
+    // Windows flushes only a file that is open for writing. Elsewhere, one that is read-only must work too.
+    sync(&File::options().read(true).write(cfg!(windows)).open(path)?)
 }
 
 /// Bumped when an older version could not read `history.json` any more
@@ -523,12 +531,16 @@ pub mod tests {
 
     #[test]
     fn saving_keeps_foreign_keys_and_is_private() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir();
         let path = dir.join("config.toml");
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        #[cfg(unix)]
+        let mode = |path: &Path| std::os::unix::fs::PermissionsExt::mode(&fs::metadata(path).unwrap().permissions()) & 0o777;
+        // Windows has no such modes: the file inherits who may read it from the user's folder
+        #[cfg(windows)]
+        let mode = |_: &Path| 0o600;
         fs::write(&path, "notify_terminal = true\nkomga_url = \"http://old\"\nmax = 9\n[extra]\na = 1\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
         // Set in the file, but no longer in the settings
         let config = AppConfig { komga_url: None, max: None, ..changed() };
         assert_eq!(save(&path, &config).unwrap(), None);
@@ -667,7 +679,9 @@ pub mod tests {
     #[test]
     fn file_location_follows_xdg() {
         let path = |xdg: &str| path_in(Some(xdg.into()), Some("/h".into())).unwrap();
-        assert_eq!(path("/x"), PathBuf::from("/x/baxter/config.toml"));
+        // On Windows, a path without a drive is not absolute
+        let x = if cfg!(windows) { "C:/x" } else { "/x" };
+        assert_eq!(path(x), Path::new(x).join("baxter/config.toml"));
         for ignored in ["", "relative"] {
             assert_eq!(path(ignored), PathBuf::from("/h/.config/baxter/config.toml"));
         }
@@ -677,7 +691,8 @@ pub mod tests {
     #[test]
     fn default_staging_is_in_the_cache() {
         let root = |xdg: &str| default_staging(Some(xdg.into()), Some("/h".into()));
-        assert_eq!(root("/c"), PathBuf::from("/c/baxter/staging"));
+        let c = if cfg!(windows) { "C:/c" } else { "/c" };
+        assert_eq!(root(c), Path::new(c).join("baxter/staging"));
         for ignored in ["", "relative"] {
             assert_eq!(root(ignored), PathBuf::from("/h/.cache/baxter/staging"));
         }
