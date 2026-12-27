@@ -4,12 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release runs it too, before it publishes
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Called by the release, this is the name of that, so that neither cancels the other
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 # No Linux packages to install: Wayland, X11, Vulkan and OpenGL are loaded at run time
