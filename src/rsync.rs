@@ -3,6 +3,7 @@
 use crate::config::{self, AppConfig};
 use crate::ownership::date;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -98,15 +99,21 @@ fn backup_suffix(seconds: u64) -> String {
     format!(".bak-{}-{hour:02}{minute:02}{second:02}", date(seconds).replace('-', ""))
 }
 
-/// The arguments of one run; `files` are relative to its directory
-fn arguments(config: &AppConfig, files: &[PathBuf]) -> Result<Vec<OsString>, String> {
+/// Make a run compare the files by their contents and change nothing. It prints a line for
+/// each that [`arrived`] reads. These come last, to win over the user's own arguments.
+const COMPARE: [&str; 4] = ["--dry-run", "--checksum", "-ii", "--out-format=%i/%n"];
+
+/// The arguments of one run, which only compares if `compare` is set; `files` are relative to
+/// its directory. The local files are never left to `--remove-source-files`: the openrsync of
+/// macOS, on either side, mixes up which file has arrived, and deletes ones that have not.
+fn arguments(config: &AppConfig, files: &[PathBuf], compare: bool) -> Result<Vec<OsString>, String> {
     let destination = config.rsync_destination.trim();
     let extra = split_args(&config.rsync_extra_args)?;
     let mut args: Vec<OsString> = vec!["-aR".into()];
     if config.rsync_delete_local {
         // What is there may be the only copy of another comic that had the same name
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        args.extend(["--remove-source-files".into(), "--backup".into(), format!("--suffix={}", backup_suffix(now)).into()]);
+        args.extend(["--backup".into(), format!("--suffix={}", backup_suffix(now)).into()]);
     }
     if kind(destination) != Kind::Local {
         args.push(IO_TIMEOUT.into());
@@ -115,6 +122,9 @@ fn arguments(config: &AppConfig, files: &[PathBuf]) -> Result<Vec<OsString>, Str
         args.extend(["-e".into(), BATCH_SSH.into()]);
     }
     args.extend(extra.into_iter().map(OsString::from));
+    if compare {
+        args.extend(COMPARE.map(OsString::from));
+    }
     args.push("--".into());
     args.extend(files.iter().map(|f| f.clone().into_os_string()));
     args.push(match kind(destination) {
@@ -141,14 +151,40 @@ fn never_ask(command: &mut Command, current: Option<&OsStr>) {
     }
 }
 
-async fn run(mut command: Command) -> Result<(), String> {
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+/// The path with each `\#` and three octal digits, as rsync prints some bytes, as that byte
+fn unescape(path: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::with_capacity(path.len());
+    let mut rest = path;
+    while let Some((&first, after)) = rest.split_first() {
+        let byte = rest.strip_prefix(b"\\#").and_then(|r| r.get(..3)).and_then(|digits| {
+            let digits = std::str::from_utf8(digits).ok().filter(|d| d.bytes().all(|b| b.is_ascii_digit()))?;
+            u8::from_str_radix(digits, 8).ok()
+        });
+        plain.push(byte.unwrap_or(first));
+        rest = if byte.is_some() { &rest[5..] } else { after };
+    }
+    plain
+}
+
+/// The files that a run with [`COMPARE`] found the same at the destination. One that the
+/// user's arguments leave out has no line.
+fn arrived(output: &[u8]) -> HashSet<Vec<u8>> {
+    let lines = output.split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let same = lines.filter(|line| line.starts_with(b".f"));
+    // What differs is told in letters, so that the first "/" is that of the format
+    let paths = same.filter_map(|line| line.iter().position(|b| *b == b'/').map(|at| &line[at + 1..]));
+    paths.map(|path| unescape(path.strip_prefix(b"./").unwrap_or(path))).collect()
+}
+
+/// What it printed
+async fn run(mut command: Command) -> Result<Vec<u8>, String> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let output = command.output().await.map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => "rsync is not installed".to_string(),
         _ => format!("Cannot run rsync: {e}"),
     })?;
     if output.status.success() {
-        return Ok(());
+        return Ok(output.stdout);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     Err(reason(&stderr).map_or_else(|| format!("rsync failed, {}", output.status), str::to_string))
@@ -168,7 +204,7 @@ fn prune(root: &Path, files: &[PathBuf]) {
 
 /// Send `files`, all under `root`, to the configured destination
 pub async fn sync(config: &AppConfig, root: &Path, files: &[PathBuf]) -> Result<(), String> {
-    // A retry after `--remove-source-files` sent only some finds the others gone
+    // A retry after only some were sent and deleted finds those gone
     let present: Vec<&PathBuf> = files.iter().filter(|f| f.exists()).collect();
     if present.is_empty() {
         return Err("The local files are gone".into());
@@ -182,7 +218,7 @@ pub async fn sync(config: &AppConfig, root: &Path, files: &[PathBuf]) -> Result<
     if destination.is_empty() {
         return Err("No rsync destination is set".into());
     }
-    // Onto itself, `--remove-source-files` would delete the only copy
+    // Onto itself, deleting what arrived would delete the only copy
     if kind(destination) == Kind::Local {
         let real = |path: &Path| std::fs::canonicalize(path).ok();
         let target = real(&config::absolute(destination));
@@ -190,14 +226,38 @@ pub async fn sync(config: &AppConfig, root: &Path, files: &[PathBuf]) -> Result<
             return Err("The rsync destination is the download directory".into());
         }
     }
-    let mut command = Command::new("rsync");
-    command.args(arguments(config, &relative)?).current_dir(root);
-    never_ask(&mut command, std::env::var_os("RSYNC_PASSWORD").as_deref());
-    run(command).await?;
+    let rsync = |compare| {
+        let mut command = Command::new("rsync");
+        command.args(arguments(config, &relative, compare)?).current_dir(root);
+        never_ask(&mut command, std::env::var_os("RSYNC_PASSWORD").as_deref());
+        Ok::<_, String>(run(command))
+    };
+    rsync(false)?.await?;
     if config.rsync_delete_local {
+        let compared =
+            rsync(true)?.await.map_err(|e| format!("Sent, but the local files are kept, as checking them failed: {e}"))?;
+        remove_arrived(root, &relative, &arrived(&compared))?;
         prune(root, files);
     }
     Ok(())
+}
+
+/// Delete those of `files`, relative to `root`, that have `arrived`. An error if any is kept.
+fn remove_arrived(root: &Path, files: &[PathBuf], arrived: &HashSet<Vec<u8>>) -> Result<(), String> {
+    let mut kept = 0;
+    for file in files {
+        // As `relative` made it
+        let name = file.as_os_str().as_encoded_bytes();
+        if !arrived.contains(name.strip_prefix(b"./").unwrap_or(name)) {
+            kept += 1;
+        } else if let Err(e) = std::fs::remove_file(root.join(file)) {
+            return Err(format!("Sent, but cannot delete {}: {e}", file.display()));
+        }
+    }
+    match kept {
+        0 => Ok(()),
+        _ => Err(format!("{kept} of {} files are not the same at the destination, and are kept here", files.len())),
+    }
 }
 
 /// `config` for runs that check and connect, but change nothing
@@ -232,7 +292,7 @@ mod tests {
 
     fn args(config: &AppConfig) -> Vec<String> {
         let files = ["./Void Rivals (2023)/issue 1.cbz".into()];
-        arguments(config, &files).unwrap().into_iter().map(|a| a.into_string().unwrap()).collect()
+        arguments(config, &files, false).unwrap().into_iter().map(|a| a.into_string().unwrap()).collect()
     }
 
     #[test]
@@ -283,7 +343,7 @@ mod tests {
 
                 let from = root(out.clone(), options.config.output_path(), &saved.paths);
                 let files: Vec<PathBuf> = saved.paths.iter().map(|f| relative(&from, f).unwrap()).collect();
-                let args = arguments(&config("s:/c", "", true), &files).unwrap();
+                let args = arguments(&config("s:/c", "", true), &files, false).unwrap();
                 let listed: Vec<_> = args.iter().skip_while(|a| *a != "--").skip(1).collect();
                 let expected = [format!("{sent}One.cbz"), format!("{sent}extra/Two.cbz"), "s:/c".into()].map(OsString::from);
                 assert_eq!(listed, expected.iter().collect::<Vec<_>>(), "{typed:?} {staged}");
@@ -321,9 +381,9 @@ mod tests {
         let file = "./Void Rivals (2023)/issue 1.cbz";
         assert_eq!(args(&config("s:/c", "", false)), ["-aR", IO_TIMEOUT, "-e", BATCH_SSH, "--", file, "s:/c"]);
         let deleting = args(&config("/c", "", true));
-        assert_eq!(deleting[..3], ["-aR", "--remove-source-files", "--backup"]);
-        assert!(deleting[3].starts_with("--suffix=.bak-"), "{deleting:?}");
-        assert_eq!(deleting[4..], ["--", file, super::config::absolute("/c").to_str().unwrap()]);
+        assert_eq!(deleting[..2], ["-aR", "--backup"]);
+        assert!(deleting[2].starts_with("--suffix=.bak-"), "{deleting:?}");
+        assert_eq!(deleting[3..], ["--", file, super::config::absolute("/c").to_str().unwrap()]);
         assert_eq!(backup_suffix(1_798_243_200 + 3 * 3600 + 4 * 60 + 5), ".bak-20261226-030405");
         assert_eq!(
             args(&config("s:/c", r#"-e "ssh -p 2222" --bwlimit=100"#, false)),
@@ -334,7 +394,9 @@ mod tests {
         }
         assert!(args(&config("s:/c", "--exclude=x -z", false)).contains(&BATCH_SSH.to_string()));
         assert!(!args(&config("s::m", "", false)).contains(&"-e".to_string()));
-        assert!(arguments(&config("s:/c", "-e \"ssh", false), &[]).is_err());
+        let comparing = arguments(&config("/c", "--checksum-choice=md5", true), &[], true).unwrap();
+        assert_eq!(comparing[3..8], [&["--checksum-choice=md5"][..], &COMPARE].concat());
+        assert!(arguments(&config("s:/c", "-e \"ssh", false), &[], false).is_err());
         let home = dirs::home_dir().unwrap().join("c").display().to_string();
         assert_eq!(args(&config("~/c", "", false)).last(), Some(&home));
     }
@@ -360,7 +422,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn reports_why_a_run_failed() {
-        assert_eq!(run(shell("echo chatter; exit 0")).await, Ok(()));
+        assert_eq!(run(shell("echo chatter; exit 0")).await, Ok(b"chatter\n".to_vec()));
         let failed = "echo 'Permission denied (publickey).' >&2; \
                       echo 'rsync: connection unexpectedly closed (0 bytes)' >&2; \
                       echo 'rsync error: unexplained error (code 255)' >&2; exit 255";
@@ -403,6 +465,48 @@ mod tests {
         let found = crate::archive::tests::files_in(&there);
         assert_eq!(found[0], ("Saga/Saga.cbz".to_string(), b"another".to_vec()));
         assert!(found.len() == 2 && found[1].0.starts_with("Saga/Saga.cbz.bak-") && found[1].1 == b"one", "{found:?}");
+        for dir in [root, there] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The report of GNU rsync 3 and, with fewer letters, of openrsync
+    #[test]
+    fn only_what_is_the_same_has_arrived() {
+        let report = b".d         /./\n.d       /A/\n<fcst....../A/differs.cbz\n<f+++++++/A/new.cbz\n\
+            .f         /A/same.cbz\n.f..t..../ B/later.cbz\r\nsent 9 bytes\n.f         /\\#303\\#251 \\#x \\#999.cbz\n";
+        let expected = ["A/same.cbz", " B/later.cbz", "\u{e9} \\#x \\#999.cbz"].map(|n| n.as_bytes().to_vec());
+        assert_eq!(arrived(report), HashSet::from(expected));
+    }
+
+    /// What rsync leaves out by the user's arguments, it does without an error
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_what_arrived_is_deleted() {
+        if std::process::Command::new("rsync").arg("--version").output().is_err() {
+            return;
+        }
+        let (root, there) = (temp_dir(), temp_dir());
+        let files = ["A/1.cbz", "B/2.cbz", "B/3 \u{e9}.cbz", "B/in/4.cbz"].map(|name| root.join(name));
+        for (extra, left) in [("--exclude=2.cbz", &files[1..2]), ("--dry-run", &files[..]), ("", &[])] {
+            for file in &files {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, format!("{extra}{}", file.display())).unwrap();
+            }
+            let result = sync(&config(there.to_str().unwrap(), extra, true), &root, &files).await;
+            let kept: Vec<_> = files.iter().filter(|f| f.exists()).collect();
+            assert_eq!(kept, left.iter().collect::<Vec<_>>(), "{extra}: {result:?}");
+            assert_eq!(result.is_err(), !left.is_empty(), "{extra}: {result:?}");
+        }
+        // One that cannot be put in place is kept, and the others stay for the next try
+        for file in &files {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "new").unwrap();
+        }
+        std::fs::remove_file(there.join("B/2.cbz")).unwrap();
+        std::fs::create_dir_all(there.join("B/2.cbz/taken")).unwrap();
+        assert!(sync(&config(there.to_str().unwrap(), "", true), &root, &files).await.is_err());
+        assert!(files.iter().all(|f| f.exists()));
         for dir in [root, there] {
             std::fs::remove_dir_all(dir).unwrap();
         }
