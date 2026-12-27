@@ -15,7 +15,7 @@ python3 $G do key:Escape click:700,82 type:saga key:Return wait:4 shot:search
 python3 $G stop                   # close the window, stop the test server
 ```
 
-Then read `target/gui-check/<name>.png`. The window is 1200x820, and coordinates are pixels in the screenshot, so take one before clicking.
+Then read `target/gui-check/<name>.png`. The window is 1200x820, or as `start --size=1440,900` says, and coordinates are pixels in the screenshot, so take one before clicking.
 
 Steps for `do`: `click:X,Y`, `scroll:X,Y,TICKS` (negative is up), `type:text` (lower case and digits only), `key:Keysym` (also with `ctrl`, `alt` or `shift` held, as in `key:ctrl+q`), `close` (like the user closing the window, which asks first while something downloads or syncs), `resize:W,H`, `wait:SECONDS`, `shot:NAME`.
 

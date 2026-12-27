@@ -10,10 +10,10 @@ use crate::ownership::{Owned, Source};
 use crate::scraper::{self, Batch, ComicResult, FeedSource};
 use anyhow::Result;
 use iced::widget::{
-    button, center, column, container, grid, image, operation, responsive, row, scrollable, sensor, space, text, text_input,
+    Row, button, center, column, container, grid, image, operation, responsive, row, scrollable, sensor, space, text, text_input,
     tooltip,
 };
-use iced::{Center, ContentFit, Element, Fill, Task, Theme, task};
+use iced::{Center, ContentFit, Element, Fill, FillPortion, Task, Theme, task};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -27,6 +27,8 @@ pub const SEARCH: &str = "search";
 const NEAR_END: f32 = 500.0;
 /// Below this width the search gets a row of its own
 const NARROW: f32 = 960.0;
+/// How high a line of a title is
+const TITLE_LINE: f32 = 18.2;
 
 /// The earliest year, and the lowest and highest issue
 type Filters = [Option<u32>; 3];
@@ -126,6 +128,22 @@ impl Browse {
         match self.view {
             ViewMode::Scroll => 0..len,
             _ => (self.page.saturating_sub(1) * self.page_size()).min(len)..(self.page * self.page_size()).min(len),
+        }
+    }
+
+    /// The comics to draw, and how many placeholders to draw after them for those on their
+    /// way. A page of which nothing is there yet has only placeholders.
+    pub fn drawn(&self) -> (Range<usize>, usize) {
+        let shown = self.shown();
+        match &self.loading {
+            None => (shown, 0),
+            Some(load) if load.fresh || load.page != self.page => (0..0, self.page_size()),
+            // They are added below the window, where a line says so
+            Some(_) if self.view == ViewMode::Scroll && !shown.is_empty() => (shown, 0),
+            Some(_) => {
+                let rest = self.page_size() - shown.len();
+                (shown, rest)
+            }
         }
     }
 
@@ -244,11 +262,18 @@ impl App {
     /// The results show from `y` on, `height` of all their `content`
     pub fn scrolled(&mut self, y: f32, height: f32, content: f32) -> Task<Message> {
         let browse = &mut self.browse;
-        let shown = browse.shown();
+        let (shown, waiting) = browse.drawn();
+        if shown.is_empty() {
+            // Only placeholders, or nothing: the comics come back to where they were
+            return Task::none();
+        }
         browse.offset = y;
-        browse.top = shown.start + near(y, 0.0, content, shown.len()).start;
-        let near = near(y, height, content, shown.len());
-        let near = shown.start + near.start..shown.start + near.end;
+        let near = |height| {
+            let near = near(y, height, content, shown.len() + waiting);
+            (shown.start + near.start).min(shown.end)..(shown.start + near.end).min(shown.end)
+        };
+        browse.top = near(0.0).start;
+        let near = near(height);
         if near == browse.near {
             return Task::none();
         }
@@ -287,7 +312,7 @@ impl App {
             Ok(batch) => batch,
             Err(e) => {
                 self.error = Some(format!("Cannot load {}: {e:#}", load.feed.label()));
-                return Task::none();
+                return self.browse.scroll_back();
             }
         };
         let browse = &mut self.browse;
@@ -405,26 +430,29 @@ fn filters(browse: &Browse) -> Element<'_, Action> {
 
 fn results(app: &App) -> Element<'_, Action> {
     let browse = &app.browse;
-    if browse.comics.is_empty() {
-        let (note, act) = match (&browse.loading, browse.page, browse.end) {
-            (Some(_), ..) => ("Loading...", None),
-            (None, 0, _) => ("Nothing loaded", Some(("Try again", Action::Feed(browse.feed.clone())))),
-            (None, _, true) => ("No comics found", None),
-            (None, _, false) => ("No comics match so far", Some(("Look further", Action::NextPage))),
+    let (shown, waiting) = browse.drawn();
+    if browse.comics.is_empty() && waiting == 0 {
+        let (note, act) = match (browse.page, browse.end) {
+            (0, _) => ("Nothing loaded", Some(("Try again", Action::Feed(browse.feed.clone())))),
+            (_, true) => ("No comics found", None),
+            (_, false) => ("No comics match so far", Some(("Look further", Action::NextPage))),
         };
         let act = act.map(|(label, action)| button(label).style(theme::secondary).on_press(action));
         return center(column![text(note).style(theme::muted)].push(act).spacing(12).align_x(Center)).into();
     }
-    let shown = browse.shown();
     let comics = browse.comics.iter().zip(&browse.owned).enumerate().skip(shown.start).take(shown.len());
     let mut content = match browse.view {
-        ViewMode::List => column![column(comics.map(|(index, (comic, owned))| line(index, comic, owned))).spacing(4)],
+        ViewMode::List => {
+            let lines = comics.map(|(index, (comic, owned))| line(index, comic, owned));
+            column![column(lines.chain((0..waiting).map(|_| waiting_line()))).spacing(4)]
+        }
         _ => {
             let cards = comics.map(|(index, (comic, owned))| card(app, index, comic, owned));
+            let cards = cards.chain((0..waiting).map(|_| waiting_card()));
             column![grid(cards).fluid(220).spacing(14).height(grid::aspect_ratio(220, 390))]
         }
     };
-    if browse.view == ViewMode::Scroll {
+    if browse.view == ViewMode::Scroll && waiting == 0 {
         content = content.push(more(browse));
     }
     scrollable(content.padding([4, 20]))
@@ -474,16 +502,39 @@ fn line<'a>(index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> E
     button(content).padding([8, 12]).width(Fill).style(theme::card).on_press(Action::Open(index)).into()
 }
 
+/// Stands for a [`card`] on its way, in the same places
+fn waiting_card<'a>() -> Element<'a, Action> {
+    let content = column![
+        container(space()).width(Fill).height(Fill).style(theme::skeleton),
+        container(waiting_text(8, TITLE_LINE)).height(38),
+        waiting_text(5, 20.0),
+    ];
+    container(content.spacing(6)).padding(8).width(Fill).height(Fill).style(theme::panel).into()
+}
+
+/// Stands for a [`line`] on its way
+fn waiting_line<'a>() -> Element<'a, Action> {
+    let content =
+        row![waiting_text(6, TITLE_LINE).width(32), waiting_text(5, TITLE_LINE), waiting_text(9, TITLE_LINE).width(110)];
+    container(content.spacing(12)).padding([8, 12]).width(Fill).style(theme::panel).into()
+}
+
+/// A bar in place of a line of text that is `height` high, over so many tenths of the width
+pub fn waiting_text<'a>(tenths: u16, height: f32) -> Row<'a, Action> {
+    let bar = container(space()).width(FillPortion(tenths)).height(height * 0.6).style(theme::skeleton);
+    row![bar, space().width(FillPortion(10 - tenths))].height(height).align_y(Center)
+}
+
 /// The cover at `url` as a whole in the space there is, or a placeholder for it
 pub fn cover<'a>(app: &'a App, url: Option<&str>) -> Element<'a, Action> {
-    let note = match url.and_then(|url| app.cover(url)) {
-        Some(Cover::Ready(handle)) => {
-            return image(handle).content_fit(ContentFit::Contain).border_radius(6).width(Fill).height(Fill).into();
+    match url.map(|url| app.cover(url)) {
+        Some(Some(Cover::Ready(handle))) => {
+            image(handle).content_fit(ContentFit::Contain).border_radius(6).width(Fill).height(Fill).into()
         }
-        Some(Cover::Loading { .. }) => "Loading cover",
-        Some(Cover::Failed) | None => "No cover",
-    };
-    container(text(note).size(12)).center(Fill).style(theme::placeholder).into()
+        // On its way, or to be loaded once it is near the screen
+        Some(Some(Cover::Loading { .. }) | None) => container(space()).width(Fill).height(Fill).style(theme::skeleton).into(),
+        Some(Some(Cover::Failed)) | None => container(text("No cover").size(12)).center(Fill).style(theme::placeholder).into(),
+    }
 }
 
 pub fn badge(owned: &Owned) -> Element<'_, Action> {

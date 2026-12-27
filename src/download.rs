@@ -32,6 +32,16 @@ const COMIC_EXTENSIONS: [&str; 6] = ["cb7", "cbr", "cbz", "pdf", "zip", "rar"];
 /// How many leading bytes are kept to detect HTML
 const SNIFF_LEN: usize = 512;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// Progress is reported this often while nothing comes in, so that a stall shows
+const IDLE_INTERVAL: Duration = Duration::from_secs(1);
+/// How fast old data stops to count for the speed: after this long, by 63%
+const RATE_WINDOW: f64 = 4.0;
+/// How long data has to flow before the speed says anything
+const RATE_WARM_UP: Duration = Duration::from_secs(2);
+/// Without data for this long, a download has no speed
+const STALLED: Duration = Duration::from_secs(3);
+/// A longer time left is no estimate
+const MAX_ETA: f64 = 24.0 * 60.0 * 60.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadStatus {
@@ -203,6 +213,61 @@ impl Lookup {
     }
 }
 
+/// The speed of a transfer: a moving average, in which each moment counts less the longer ago it is
+#[derive(Debug, Clone)]
+pub struct Rate {
+    start: Instant,
+    last: Instant,
+    /// When data last came in
+    moved: Instant,
+    /// How much of the file is there
+    bytes: u64,
+    /// In bytes per second, with zero for all the time before `start`
+    average: f64,
+}
+
+impl Rate {
+    /// A transfer that goes on from `bytes`, which do not count
+    fn new(now: Instant, bytes: u64) -> Self {
+        Self { start: now, last: now, moved: now, bytes, average: 0.0 }
+    }
+
+    fn is_stalled(&self) -> bool {
+        self.last - self.moved >= STALLED
+    }
+
+    /// `bytes` of the file are there `now`
+    fn add(&mut self, now: Instant, bytes: u64) {
+        let came = bytes.saturating_sub(self.bytes);
+        if came > 0 && self.is_stalled() {
+            // The pause says nothing about the speed from here on
+            *self = Self::new(now, bytes);
+            return;
+        }
+        let seconds = now.saturating_duration_since(self.last).as_secs_f64();
+        if seconds == 0.0 {
+            // Counted with the next ones
+            return;
+        }
+        let old = (-seconds / RATE_WINDOW).exp();
+        self.average = self.average * old + came as f64 / seconds * (1.0 - old);
+        (self.last, self.bytes) = (now, bytes);
+        if came > 0 {
+            self.moved = now;
+        }
+    }
+
+    /// In bytes per second, or None while there is none to tell
+    fn speed(&self) -> Option<f64> {
+        let elapsed = self.last - self.start;
+        if elapsed < RATE_WARM_UP || self.is_stalled() {
+            return None;
+        }
+        // Without the time before the start
+        Some(self.average / (1.0 - (-elapsed.as_secs_f64() / RATE_WINDOW).exp()))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadTask {
     pub id: u64,
@@ -220,6 +285,8 @@ pub struct DownloadTask {
     pub status: DownloadStatus,
     pub bytes_downloaded: u64,
     pub total_bytes: u64,
+    /// Set while a file is being written
+    rate: Option<Rate>,
     pub error: Option<String>,
     pub sync: SyncState,
     pub options: DownloadOptions,
@@ -239,6 +306,7 @@ impl DownloadTask {
             status: DownloadStatus::Pending,
             bytes_downloaded: 0,
             total_bytes: 0,
+            rate: None,
             error: None,
             sync: SyncState::None,
             options: DownloadOptions::default(),
@@ -256,7 +324,17 @@ impl DownloadTask {
     /// Take in what the running download reports. Returns whether it went well, once
     /// it ended by itself.
     pub fn apply(&mut self, event: DownloadEvent) -> Option<bool> {
+        self.apply_at(event, Instant::now())
+    }
+
+    fn apply_at(&mut self, event: DownloadEvent, now: Instant) -> Option<bool> {
         let mut ended = None;
+        match (&event, &mut self.rate) {
+            (DownloadEvent::Progress { downloaded, .. }, Some(rate)) => rate.add(now, *downloaded),
+            (DownloadEvent::Started { offset, .. }, rate) => *rate = Some(Rate::new(now, *offset)),
+            // Another mirror, or the end of the transfer
+            (_, rate) => *rate = None,
+        }
         match event {
             DownloadEvent::Mirrors(mirrors) => {
                 self.mirrors = mirrors
@@ -376,6 +454,19 @@ impl DownloadTask {
             return 0.0;
         }
         (self.bytes_downloaded as f64 / self.total_bytes as f64) * 100.0
+    }
+
+    /// In bytes per second, once it is known
+    pub fn speed(&self) -> Option<f64> {
+        self.rate.as_ref()?.speed()
+    }
+
+    /// How long the rest will take, if that can be told
+    pub fn time_left(&self) -> Option<Duration> {
+        // Nothing is left of a file of unknown size
+        let left = self.total_bytes.saturating_sub(self.bytes_downloaded);
+        let seconds = left as f64 / self.speed()?;
+        (left > 0 && seconds <= MAX_ETA).then(|| Duration::from_secs_f64(seconds))
     }
 
     /// The mirror being tried and its place among the direct ones, as "Mirror 2/3"
@@ -1185,6 +1276,10 @@ async fn write_body(
                 file.flush().await?;
                 return Ok(None);
             }
+            () = tokio::time::sleep(IDLE_INTERVAL) => {
+                report(DownloadEvent::Progress { downloaded, total });
+                continue;
+            }
         };
         let Some(chunk) = chunk else { break };
         let chunk = match chunk {
@@ -1298,6 +1393,146 @@ pub mod tests {
     use crate::archive::tests::{files_in, zip_of};
     use std::net::SocketAddr;
     use std::sync::Mutex;
+
+    /// A transfer at a time that the test decides
+    struct Transfer {
+        task: DownloadTask,
+        now: Instant,
+        bytes: u64,
+        total: u64,
+    }
+
+    impl Transfer {
+        fn new(offset: u64, total: u64) -> Self {
+            let task = DownloadTask::new(1, "Saga".into(), String::new());
+            let mut transfer = Self { task, now: Instant::now(), bytes: offset, total };
+            transfer.start(offset);
+            transfer
+        }
+
+        fn start(&mut self, offset: u64) {
+            self.bytes = offset;
+            let resume = Resume { part: "a.part".into(), url: String::new(), total: self.total };
+            self.task.apply_at(DownloadEvent::Started { resume, offset }, self.now);
+        }
+
+        /// For `seconds` at `speed`, reported ten times a second
+        fn run(&mut self, seconds: f64, speed: u64) {
+            for _ in 0..(seconds * 10.0).round() as u32 {
+                self.now += Duration::from_millis(100);
+                self.bytes += speed / 10;
+                self.task.apply_at(DownloadEvent::Progress { downloaded: self.bytes, total: self.total }, self.now);
+            }
+        }
+
+        fn left(&self) -> Option<u64> {
+            self.task.time_left().map(|t| t.as_secs_f64().round() as u64)
+        }
+    }
+
+    fn close_to(speed: Option<f64>, expected: f64) -> bool {
+        speed.is_some_and(|speed| (speed / expected - 1.0).abs() < 0.01)
+    }
+
+    #[test]
+    fn speed_is_smoothed_over_the_last_seconds() {
+        let mut t = Transfer::new(0, 100_000);
+        t.run(1.9, 1000);
+        assert_eq!((t.task.speed(), t.left()), (None, None), "too early to tell");
+        t.run(0.1, 1000);
+        assert!(close_to(t.task.speed(), 1000.0), "{:?}", t.task.speed());
+        assert_eq!(t.left(), Some(98));
+
+        // One burst hardly shows, but a lasting change does
+        t.run(8.0, 1000);
+        t.run(0.1, 10_000);
+        assert!(t.task.speed().unwrap() < 1300.0);
+        t.run(4.0, 3000);
+        let speed = t.task.speed().unwrap();
+        assert!((2000.0..2700.0).contains(&speed), "{speed}");
+        t.run(20.0, 3000);
+        assert!(close_to(t.task.speed(), 3000.0));
+
+        // How often it is reported makes no difference
+        let mut rare = Rate::new(t.now, 0);
+        for second in 1..=8 {
+            rare.add(t.now + Duration::from_secs(second), second * 500);
+        }
+        assert!(close_to(rare.speed(), 500.0));
+        // Two reports at once
+        rare.add(t.now + Duration::from_secs(8), 4500);
+        assert!(close_to(rare.speed(), 500.0));
+    }
+
+    #[test]
+    fn a_new_transfer_forgets_the_old_speed() {
+        let mut t = Transfer::new(0, 1_000_000);
+        t.run(5.0, 50_000);
+        assert!(t.left().is_some());
+        // The next mirror
+        t.task.apply_at(DownloadEvent::Mirror { index: 1, state: MirrorState::Trying }, t.now);
+        assert_eq!((t.task.speed(), t.left()), (None, None));
+        // It goes on from the partial file, which did not come in now
+        t.start(250_000);
+        t.run(1.0, 1000);
+        assert_eq!((t.task.speed(), t.left()), (None, None));
+        t.run(1.0, 1000);
+        assert!(close_to(t.task.speed(), 1000.0), "{:?}", t.task.speed());
+        assert_eq!(t.left(), Some(748));
+        // Nor does a retry start with it
+        t.task.apply_at(DownloadEvent::Finished(Err(anyhow::anyhow!("offline"))), t.now);
+        assert_eq!((t.task.speed(), t.left()), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_stall_is_reported() {
+        let dir = temp_dir();
+        let (url, gate) = gated_server("Saga.cbz", b"0123456789").await;
+        let (_cancel, cancelled) = oneshot::channel();
+        let reports = Mutex::new(Vec::new());
+        let report = |event| {
+            if let DownloadEvent::Progress { downloaded, total } = event {
+                let mut reports = reports.lock().unwrap();
+                reports.push((downloaded, total));
+                if reports.len() == 2 {
+                    gate.send(true).unwrap();
+                }
+            }
+        };
+        let (client, options) = (http_client().unwrap(), into_dir(&dir));
+        let download = download_comic(&client, &url, "Saga", &options, cancelled, &report);
+        let outcome = tokio::time::timeout(Duration::from_secs(10), download).await.expect("no reports").unwrap();
+        assert!(matches!(outcome, Outcome::Saved(_)));
+        assert_eq!(reports.lock().unwrap()[..2], [(5, 10), (5, 10)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_time_is_left_when_it_cannot_be_told() {
+        let mut t = Transfer::new(0, 1_000_000);
+        t.run(5.0, 1000);
+        t.run(2.0, 0);
+        assert!(t.left().is_some(), "a hiccup");
+        t.run(1.0, 0);
+        assert_eq!((t.task.speed(), t.left()), (None, None), "stalled");
+        // Going on, the pause does not count
+        t.run(2.2, 1000);
+        assert!(close_to(t.task.speed(), 1000.0), "{:?}", t.task.speed());
+
+        // The server did not say how much there is
+        let mut t = Transfer::new(0, 0);
+        t.run(5.0, 1000);
+        assert!(close_to(t.task.speed(), 1000.0));
+        assert_eq!(t.left(), None);
+        // All of it is there
+        let mut t = Transfer::new(0, 5000);
+        t.run(5.0, 1000);
+        assert_eq!(t.left(), None);
+        // More than a day
+        let mut t = Transfer::new(0, u64::MAX);
+        t.run(5.0, 1000);
+        assert_eq!(t.left(), None);
+    }
     use std::sync::atomic::AtomicU32;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;

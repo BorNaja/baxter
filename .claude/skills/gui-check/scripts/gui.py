@@ -143,7 +143,7 @@ def screenshot(name, socket):
     print(path)
 
 
-def start(fresh, download):
+def start(fresh, download, size):
     if session():
         sys.exit("The GUI runs already")
     subprocess.run(["cargo", "build", "--quiet"], cwd=REPO, check=True)
@@ -160,14 +160,18 @@ def start(fresh, download):
     SESSION.unlink(missing_ok=True)
     xdg = {f"XDG_{name}_HOME": str(WORK / name.lower()) for name in ("CONFIG", "DATA", "CACHE")}
     run = 'echo "$$ $DISPLAY $GAMESCOPE_WAYLAND_DISPLAY" > "$1"; unset WAYLAND_DISPLAY; exec "$2"'
-    size = ["-W", "1200", "-H", "820", "-w", "1200", "-h", "820"]
+    width, height = size.split(",")
+    size = ["-W", width, "-H", height, "-w", width, "-h", height]
     # The time limit is for a session that nobody stopped
     command = ["timeout", "1800", "gamescope", "--backend", "headless", *size, "--"]
     command += ["sh", "-c", run, "sh", str(SESSION), str(REPO / "target/debug/baxter")]
     with open(WORK / "gui.log", "w") as log:
         subprocess.Popen(command, env={**os.environ, **xdg}, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     _, display, _ = wait_for("the GUI did not start", session)
-    wait_for("no window", Screen(display).window)
+    screen = Screen(display)
+    wait_for("no window", screen.window)
+    # It opens at a size of its own
+    screen.do(f"resize:{width},{height}", None)
     # The first feed and its covers
     time.sleep(4)
     print("Running")
@@ -237,8 +241,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def main():
     command, *rest = sys.argv[1:] or ["help"]
-    if command == "start" and set(rest) <= {"--fresh", "--download"}:
-        start("--fresh" in rest, "--download" in rest)
+    sizes = [option.removeprefix("--size=") for option in rest if option.startswith("--size=")]
+    if command == "start" and len(sizes) <= 1 and {o for o in rest if not o.startswith("--size=")} <= {"--fresh", "--download"}:
+        start("--fresh" in rest, "--download" in rest, *(sizes or ["1200,820"]))
     elif command == "do" and rest:
         _, display, socket = session() or sys.exit("The GUI is not running")
         screen = Screen(display)
@@ -252,7 +257,7 @@ def main():
     elif command == "serve":
         http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
     else:
-        sys.exit("Usage: gui.py start [--fresh] [--download] | do STEP... | close | stop")
+        sys.exit("Usage: gui.py start [--fresh] [--download] [--size=W,H] | do STEP... | close | stop")
 
 
 main()

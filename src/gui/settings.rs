@@ -5,7 +5,7 @@ use super::state::{Action, App, Message};
 use super::theme;
 use crate::config::{self, AppConfig, NotifyMode, PageFormat, ThemeName, ViewMode};
 use crate::{history, rsync};
-use iced::widget::{button, column, container, pick_list, row, scrollable, space, text, text_input, toggler};
+use iced::widget::{button, column, container, pick_list, responsive, row, scrollable, space, text, text_input, toggler};
 use iced::{Center, Element, Fill, FillPortion, Task, system};
 use reqwest::Url;
 use std::fmt::{self, Display};
@@ -18,6 +18,10 @@ use std::time::Duration;
 const NOTE_TIME: Duration = Duration::from_secs(4);
 /// 1 TiB
 const MAX_COVER_CACHE_MB: u64 = 1024 * 1024;
+/// From this width on, the cards are in two columns
+const WIDE: f32 = 1120.0;
+/// Between two cards
+const GAP: f32 = 14.0;
 
 /// A setting that is typed
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +63,11 @@ impl Field {
 
     fn is_secret(self) -> bool {
         matches!(self, Self::VineKey | Self::KomgaKey)
+    }
+
+    /// Whether the switch it depends on is off, so that it is not shown
+    fn is_hidden(self, draft: &AppConfig) -> bool {
+        matches!(self, Self::Dimension | Self::Quality) && !draft.optimize_images
     }
 
     fn read(self, config: &AppConfig) -> String {
@@ -156,6 +165,15 @@ fn is_server(url: &str) -> bool {
 /// Flips a switch, or picks one of several
 type Set = fn(&mut AppConfig);
 
+/// The choices for notifications, which are two settings in the file: a label, when to notify if at all, and what picks it
+pub const NOTIFY: [(&str, Option<NotifyMode>, Set); 3] = [
+    ("Off", None, |c| c.notifications = false),
+    ("All done", Some(NotifyMode::QueueComplete), |c| {
+        (c.notifications, c.notify_mode) = (true, NotifyMode::QueueComplete);
+    }),
+    ("For each", Some(NotifyMode::PerDownload), |c| (c.notifications, c.notify_mode) = (true, NotifyMode::PerDownload)),
+];
+
 /// What the user does in the form
 #[derive(Clone)]
 pub enum Edit {
@@ -214,11 +232,18 @@ impl SettingsForm {
     /// Compare with the `saved` settings, and look for mistakes. Not for the view, as it
     /// asks the file system.
     fn check(&mut self, saved: &AppConfig) {
-        self.dirty = self.draft != *saved || Field::ALL.iter().any(|f| f.read(saved) != self.typed[*f as usize]);
+        self.dirty = self.draft != *saved;
         self.whole = self.draft.clone();
         self.errors.clear();
         for field in Field::ALL {
-            if let Err(why) = field.write(&mut self.whole, &self.typed[field as usize]) {
+            let typed = &self.typed[field as usize];
+            let written = field.write(&mut self.whole, typed);
+            // Nobody sees what is wrong there, so its saved value stays and nothing is held up
+            if written.is_err() && field.is_hidden(&self.draft) {
+                continue;
+            }
+            self.dirty |= field.read(saved) != *typed;
+            if let Err(why) = written {
                 self.errors.push((field, why));
             }
         }
@@ -261,7 +286,13 @@ impl App {
         }
         match edit {
             Edit::Type(field, value) => form.typed[field as usize] = value,
-            Edit::Set(set) => set(&mut form.draft),
+            Edit::Set(set) => {
+                set(&mut form.draft);
+                if !form.draft.notifications {
+                    // One that was picked before "Off" shows nowhere, so it must not be saved
+                    form.draft.notify_mode = self.config.notify_mode;
+                }
+            }
             Edit::Theme(theme) => form.draft.theme = theme,
             Edit::Reveal(field) if form.is_masked(field) => form.revealed.push(field),
             Edit::Reveal(field) => form.revealed.retain(|f| *f != field),
@@ -322,13 +353,36 @@ impl App {
 
 pub fn view(app: &App) -> Element<'_, Action> {
     let form = &app.settings;
+    // Always there, as the cards would lose their scroll position if they moved up
+    let note = match &form.note {
+        Some((_, Ok(note))) => container(text(note).size(14)).padding([8, 20]).style(theme::success_bar),
+        Some((_, Err(why))) => container(text(why).size(14)).padding([8, 20]).style(theme::error_bar),
+        None => container(space()),
+    };
+    let cards = responsive(|size| {
+        let (cards, most) = if size.width < WIDE {
+            (column![general(form), archives(form), services(form), sync(form)], 920)
+        } else {
+            // About as high as each other. Tab goes down the left one, then down the right one.
+            let left = column![general(form), services(form)].spacing(GAP);
+            let right = column![archives(form), sync(form)].spacing(GAP);
+            (column![row![left, right].spacing(GAP)], 1400)
+        };
+        let cards = cards.push(paths(app)).spacing(GAP).max_width(most);
+        let cards = container(cards).center_x(Fill).padding([4, 20]);
+        scrollable(cards).width(Fill).height(Fill).into()
+    });
+    column![bar(form), note.width(Fill), cards].into()
+}
+
+fn general(form: &SettingsForm) -> Element<'_, Action> {
     let draft = &form.draft;
     let themes = pick_list(ThemeName::ALL, Some(draft.theme), |theme| Action::Settings(Edit::Theme(theme)))
         .style(theme::picker)
         .padding([6, 10])
         .text_size(14)
         .width(200);
-    let general = card(
+    card(
         "General & Browse",
         [
             line("Theme", "Shown at once, kept once saved. System follows the desktop", theme::muted, themes.into()),
@@ -346,16 +400,10 @@ pub fn view(app: &App) -> Element<'_, Action> {
             typed(form, Field::Year, "Filter: from year", "Only comics from this year on", "Any"),
             typed(form, Field::MinIssue, "Filter: lowest issue", "Only issues from this number on", "Any"),
             typed(form, Field::MaxIssue, "Filter: highest issue", "Only issues up to this number", "Any"),
-            switch("Notifications", "Say when downloads are done", draft.notifications, |c| c.notifications ^= true),
             choice(
-                "Notify",
-                "Once for all, or for each download",
-                [
-                    ("When all are done", draft.notify_mode == NotifyMode::QueueComplete, |c| {
-                        c.notify_mode = NotifyMode::QueueComplete;
-                    }),
-                    ("For each", draft.notify_mode == NotifyMode::PerDownload, |c| c.notify_mode = NotifyMode::PerDownload),
-                ],
+                "Notifications",
+                "Say when downloads are done",
+                NOTIFY.map(|(label, mode, pick)| (label, mode == draft.notifications.then_some(draft.notify_mode), pick)),
             ),
             switch(
                 "Confirm before closing",
@@ -365,8 +413,12 @@ pub fn view(app: &App) -> Element<'_, Action> {
             ),
             typed(form, Field::CoverCache, "Cover cache", "Most space for covers on disk, in MiB; 0 keeps none", ""),
         ],
-    );
-    let archives = card(
+    )
+}
+
+fn archives(form: &SettingsForm) -> Element<'_, Action> {
+    let draft = &form.draft;
+    card(
         "Archives & Post-processing",
         [
             switch(
@@ -396,26 +448,35 @@ pub fn view(app: &App) -> Element<'_, Action> {
             switch("Group by series", "Save to a folder named after the series in the title", draft.group_by_series, |c| {
                 c.group_by_series ^= true;
             }),
-            switch("Optimize images", "Scale down and re-encode the pages of .cbz files", draft.optimize_images, |c| {
-                c.optimize_images ^= true;
-            }),
-            choice(
-                "Page format",
-                "For optimized pages",
+            with_parts(
+                switch("Optimize images", "Scale down and re-encode the pages of .cbz files", draft.optimize_images, |c| {
+                    c.optimize_images ^= true;
+                }),
+                draft.optimize_images,
                 [
-                    ("JPEG", draft.optimize_format == PageFormat::Jpeg, |c| c.optimize_format = PageFormat::Jpeg),
-                    ("WebP", draft.optimize_format == PageFormat::Webp, |c| c.optimize_format = PageFormat::Webp),
+                    choice(
+                        "Page format",
+                        "For optimized pages",
+                        [
+                            ("JPEG", draft.optimize_format == PageFormat::Jpeg, |c| c.optimize_format = PageFormat::Jpeg),
+                            ("WebP", draft.optimize_format == PageFormat::Webp, |c| c.optimize_format = PageFormat::Webp),
+                        ],
+                    ),
+                    typed(form, Field::Dimension, "Longest side", "Of optimized pages, in pixels, from 512 to 8192", ""),
+                    typed(form, Field::Quality, "Quality", "Of optimized pages, from 50 to 98", ""),
                 ],
             ),
-            typed(form, Field::Dimension, "Longest side", "Of optimized pages, in pixels, from 512 to 8192", ""),
-            typed(form, Field::Quality, "Quality", "Of optimized pages, from 50 to 98", ""),
             switch("Local staging", "Work in the staging directory, then move the result", draft.use_local_staging, |c| {
                 c.use_local_staging ^= true;
             }),
             typed(form, Field::StagingDir, "Staging directory", "Blank is in the cache directory", ""),
         ],
-    );
-    let services = card(
+    )
+}
+
+fn services(form: &SettingsForm) -> Element<'_, Action> {
+    let draft = &form.draft;
+    card(
         "ComicVine & Komga",
         [
             switch("ComicVine", "Experimental: look comics up. Needs an API key", draft.comicvine_enabled, |c| {
@@ -428,8 +489,12 @@ pub fn view(app: &App) -> Element<'_, Action> {
             typed(form, Field::KomgaUrl, "Komga address", "Its books are marked as owned. Needs a key too", "http://nas:25600"),
             typed(form, Field::KomgaKey, "Komga API key", "From the account settings of Komga", ""),
         ],
-    );
-    let sync = card(
+    )
+}
+
+fn sync(form: &SettingsForm) -> Element<'_, Action> {
+    let draft = &form.draft;
+    card(
         "Rsync",
         [
             typed(form, Field::Destination, "Destination", "Where Sync sends downloads; blank is off", "host:path or /directory"),
@@ -444,13 +509,16 @@ pub fn view(app: &App) -> Element<'_, Action> {
             ),
             typed(form, Field::ExtraArgs, "Extra arguments", "For rsync, quoted as for a shell", "--bwlimit=2000"),
         ],
-    );
+    )
+}
+
+fn paths(app: &App) -> Element<'_, Action> {
     let path = |label, path: Option<PathBuf>| {
         let path = path.map_or_else(|| "None".to_string(), |p| config::short(&p));
         line(label, "", theme::muted, text(path).size(13).wrapping(text::Wrapping::WordOrGlyph).into())
     };
     let folder = |path: Option<PathBuf>| path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-    let paths = card(
+    card(
         "Paths in use",
         [
             path("Settings", app.config_path.clone()),
@@ -459,16 +527,7 @@ pub fn view(app: &App) -> Element<'_, Action> {
             path("Staging", Some(app.config.staging_root())),
             path("Downloads", Some(app.config.output_path())),
         ],
-    );
-    let cards = column![general, archives, services, sync, paths].spacing(14).max_width(920);
-    let cards = scrollable(container(cards).center_x(Fill).padding([4, 20])).width(Fill).height(Fill);
-    // Always there, as the cards would lose their scroll position if they moved up
-    let note = match &form.note {
-        Some((_, Ok(note))) => container(text(note).size(14)).padding([8, 20]).style(theme::success_bar),
-        Some((_, Err(why))) => container(text(why).size(14)).padding([8, 20]).style(theme::error_bar),
-        None => container(space()),
-    };
-    column![bar(form), note.width(Fill), cards].into()
+    )
 }
 
 fn bar(form: &SettingsForm) -> Element<'_, Action> {
@@ -521,6 +580,11 @@ fn switch<'a>(label: &'a str, hint: &'a str, on: bool, flip: Set) -> Element<'a,
     line(label, hint, theme::muted, control.into())
 }
 
+/// A switch, and below it what matters only while it is on
+fn with_parts<'a, const N: usize>(switch: Element<'a, Action>, on: bool, parts: [Element<'a, Action>; N]) -> Element<'a, Action> {
+    column![switch].extend(parts.into_iter().filter(|_| on)).spacing(16).into()
+}
+
 /// Each option has a label, whether it is picked, and what picks it
 fn choice<'a, const N: usize>(label: &'a str, hint: &'a str, options: [(&'a str, bool, Set); N]) -> Element<'a, Action> {
     let options = options.map(|(label, picked, pick)| {
@@ -545,4 +609,29 @@ fn typed<'a>(form: &'a SettingsForm, field: Field, label: &'a str, hint: &'a str
     let error = form.errors.iter().find(|(f, _)| *f == field).map(|(_, why)| text(why).size(12).style(theme::danger));
     let control = column![row![input].push(reveal).spacing(8).align_y(Center)].push(error).spacing(4);
     line(label, hint, theme::muted, control.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::widget::Tree;
+
+    /// How many widgets there are, at any depth
+    fn widgets(card: Element<'_, Action>) -> usize {
+        fn count(tree: &Tree) -> usize {
+            1 + tree.children.iter().map(count).sum::<usize>()
+        }
+        count(&Tree::new(&card))
+    }
+
+    #[test]
+    fn parts_of_a_switch_show_only_while_it_is_on() {
+        let form = |optimize_images| SettingsForm::new(&AppConfig { optimize_images, ..AppConfig::default() });
+        let (off, on) = (form(false), form(true));
+        assert!(widgets(archives(&off)) < widgets(archives(&on)));
+        for field in Field::ALL {
+            assert_eq!(field.is_hidden(&off.draft), matches!(field, Field::Dimension | Field::Quality), "{field:?}");
+            assert!(!field.is_hidden(&on.draft), "{field:?}");
+        }
+    }
 }

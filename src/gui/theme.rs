@@ -456,7 +456,14 @@ pub fn elevated(theme: &Theme) -> container::Style {
     container::Style::default().background(p.elevated).border(outline(p.border))
 }
 
-/// Where a cover is still to appear, on the surface around it
+/// Where something is still to appear, on a card or dialog. It does not move, so waiting costs no frames.
+pub fn skeleton(theme: &Theme) -> container::Style {
+    let p = colors(theme);
+    let line = border::rounded(6).width(1).color(mix(p.border, p.card, 0.7));
+    container::Style::default().background(p.raised).border(line)
+}
+
+/// Where a comic has no cover, on the surface around it
 pub fn placeholder(theme: &Theme) -> container::Style {
     let p = colors(theme);
     container::Style::default().border(border::rounded(6).width(1).color(p.border)).color(p.text_muted)
@@ -565,6 +572,20 @@ mod tests {
             assert_eq!(theme(name).mode() == Mode::Light, light, "{name}");
             // Pages are on a dark canvas in all of them
             assert_eq!(canvas(&theme(name)).mode(), Mode::Dark, "{name}");
+        }
+    }
+
+    #[test]
+    fn skeletons_show_in_every_theme() {
+        for name in ThemeName::ALL {
+            let style = skeleton(&theme(name));
+            let Some(iced::Background::Color(fill)) = style.background else { panic!("{name}: no fill") };
+            for surface in [palette(name).card, palette(name).elevated] {
+                let (fill, line) = (fill.relative_contrast(surface), style.border.color.relative_contrast(surface));
+                assert!(fill >= 1.1 && line >= 1.2, "{name}: {fill}, {line}");
+                // Fainter than what they stand for
+                assert!(fill < palette(name).text_muted.relative_contrast(surface), "{name}: {fill}");
+            }
         }
     }
 

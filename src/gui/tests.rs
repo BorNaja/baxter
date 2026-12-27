@@ -4,7 +4,7 @@
 use super::downloads::events;
 use super::keys::{self, Shortcut};
 use super::peek::{Book, Page, Turn, Viewer};
-use super::settings::{Edit, Field};
+use super::settings::{Edit, Field, NOTIFY};
 use super::state::{Action, App, Message, Setup, View};
 use super::theme;
 use crate::archive::tests::zip_of;
@@ -127,6 +127,36 @@ fn pages_turn_and_late_answers_are_ignored() {
     assert_eq!(a.browse.comics.len(), 15);
     assert!(a.error.as_deref().unwrap().contains("offline"));
     drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn placeholders_stand_for_the_comics_on_their_way() {
+    let dir = temp_dir();
+    for (view, page) in [(ViewMode::Scroll, 12), (ViewMode::Grid, 12), (ViewMode::List, 24)] {
+        let mut a = app(&dir, config(view));
+        assert_eq!(a.browse.drawn(), (0..0, page), "{view:?}");
+        bring(&mut a, 0..page as u32, 2, false);
+        assert_eq!(a.browse.drawn(), (0..page, 0), "{view:?}");
+        let _ = a.update(Message::Action(Action::Scrolled { y: 50.0, height: 100.0, content: 1000.0 }));
+
+        // Another feed: not under its name what is of the old one, unless it fails
+        act(&mut a, Action::Feed(FeedSource::Marvel));
+        assert_eq!(a.browse.drawn(), (0..0, page), "{view:?}");
+        let top = a.browse.covers().count();
+        act(&mut a, Action::Scrolled { y: 0.0, height: 100.0, content: 100.0 });
+        assert_eq!(a.browse.covers().count(), top);
+        let _ = a.update(Message::Feed { id: a.last_id, result: Err(anyhow::anyhow!("offline")) });
+        assert_eq!(a.browse.drawn(), (0..page, 0), "{view:?}");
+
+        act(&mut a, Action::NextPage);
+        let scrolls = view == ViewMode::Scroll;
+        assert_eq!(a.browse.drawn(), if scrolls { (0..page, 0) } else { (0..0, page) }, "{view:?}");
+        // It came up short
+        bring(&mut a, 100..103, 3, false);
+        act(&mut a, Action::NextPage);
+        assert_eq!(a.browse.drawn(), if scrolls { (0..page + 3, 0) } else { (page..page + 3, page - 3) }, "{view:?}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -662,6 +692,9 @@ fn settings_are_checked_as_they_are_typed() {
         (Field::Destination, &["", "nas:/comics", "rsync://h/m", "h::m", "~/x", "/mnt/x"], &["nas", "./x", &file]),
         (Field::ExtraArgs, &["", "-e 'ssh -p 2'"], &["-e 'ssh", "x\\"]),
     ];
+    // Shows all the fields
+    a.config.optimize_images = true;
+    edit(&mut a, Edit::Discard);
     for (field, good, bad) in cases {
         for value in good {
             type_in(&mut a, field, value);
@@ -691,7 +724,7 @@ fn settings_are_checked_as_they_are_typed() {
 #[test]
 fn edits_wait_for_save_and_can_be_taken_back() {
     let dir = temp_dir();
-    let mut a = app(&dir, AppConfig { comicvine_api_key: "key".into(), ..AppConfig::default() });
+    let mut a = app(&dir, AppConfig { comicvine_api_key: "key".into(), optimize_images: true, ..AppConfig::default() });
     let before = a.config.clone();
     assert!(!a.settings.is_dirty());
     // Typed and undone by hand
@@ -720,6 +753,74 @@ fn edits_wait_for_save_and_can_be_taken_back() {
     edit(&mut a, Edit::Reset);
     edit(&mut a, Edit::Save);
     assert_eq!((config::load(&dir.join("config.toml")).unwrap(), &a.config), (Some(AppConfig::default()), &AppConfig::default()));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn hidden_settings_keep_their_text_but_never_hold_up_saving() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { optimize_images: true, ..AppConfig::default() });
+    let flip = |a: &mut App| edit(a, Edit::Set(|c| c.optimize_images ^= true));
+    type_in(&mut a, Field::Quality, "7");
+    type_in(&mut a, Field::Dimension, "1024");
+    assert_eq!((wrong(&a), a.settings.can_save()), (vec![Field::Quality], false));
+    flip(&mut a);
+    assert_eq!((wrong(&a), a.settings.can_save()), (vec![], true));
+    // What was typed is back with the switch, and so is what is wrong with it
+    flip(&mut a);
+    assert_eq!((wrong(&a), a.settings.can_save()), (vec![Field::Quality], false));
+
+    // The one that is wrong keeps its saved value
+    flip(&mut a);
+    edit(&mut a, Edit::Save);
+    let saved = config::load(&dir.join("config.toml")).unwrap().unwrap();
+    assert_eq!((saved.optimize_images, saved.optimize_quality, saved.optimize_max_dimension), (false, 85, 1024));
+    assert!(!a.settings.is_dirty());
+
+    // Nothing to save, as it could not be
+    flip(&mut a);
+    type_in(&mut a, Field::Quality, "7");
+    flip(&mut a);
+    assert!(!a.settings.is_dirty());
+    // Other mistakes still count
+    type_in(&mut a, Field::Concurrent, "9");
+    assert_eq!((wrong(&a), a.settings.can_save()), (vec![Field::Concurrent], false));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn notifications_are_one_choice_but_two_settings() {
+    use NotifyMode::{PerDownload, QueueComplete};
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    let [off, all, each] = NOTIFY.map(|(_, _, pick)| pick);
+    // Off keeps the mode that was saved last
+    for (pick, expected) in [
+        (each, (true, PerDownload)),
+        (off, (false, PerDownload)),
+        (all, (true, QueueComplete)),
+        (off, (false, QueueComplete)),
+        (each, (true, PerDownload)),
+    ] {
+        edit(&mut a, Edit::Set(pick));
+        edit(&mut a, Edit::Save);
+        let saved = config::load(&dir.join("config.toml")).unwrap().unwrap();
+        assert_eq!((saved.notifications, saved.notify_mode), expected);
+        // The one that is then shown as picked
+        let shown = NOTIFY.iter().filter(|(_, mode, _)| *mode == saved.notifications.then_some(saved.notify_mode));
+        assert_eq!(shown.map(|(_, mode, _)| *mode).collect::<Vec<_>>(), [expected.0.then_some(expected.1)]);
+        assert!(!a.settings.is_dirty());
+    }
+
+    // Not one that was only tried
+    edit(&mut a, Edit::Set(off));
+    edit(&mut a, Edit::Save);
+    edit(&mut a, Edit::Set(all));
+    assert!(a.settings.is_dirty());
+    edit(&mut a, Edit::Set(off));
+    assert!(!a.settings.is_dirty());
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }

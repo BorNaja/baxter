@@ -143,7 +143,8 @@ pub fn view<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
         facts = facts.push(row![browse::badge(owned), reason].spacing(8).align_y(Center));
     }
     facts = match &detail.page {
-        Page::Loading => facts.push(muted("Loading the page...")),
+        // The facts, and a synopsis
+        Page::Loading => facts.push(waiting(&[6, 9, 9, 7])),
         Page::Failed(why) => {
             let retry = button(text("Try again").size(13)).style(theme::secondary).on_press(Action::RetryDetails);
             facts.push(text(format!("Cannot load the page: {why}")).size(14).style(theme::danger)).push(retry)
@@ -183,6 +184,11 @@ fn muted<'a>(line: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(line).size(13).style(theme::muted)
 }
 
+/// Bars in place of lines of text, each over so many tenths of the width
+fn waiting<'a>(lines: &[u16]) -> Element<'a, Action> {
+    column(lines.iter().map(|tenths| browse::waiting_text(*tenths, 18.0).into())).spacing(6).into()
+}
+
 fn heading<'a>(line: &'a str) -> text::Text<'a> {
     text(line).size(15).style(theme::accent)
 }
@@ -210,7 +216,8 @@ fn comicvine<'a>(app: &App, state: &'a VineState) -> Element<'a, Action> {
         return section.push(muted("Off. Turn it on in the settings, with an API key.")).into();
     }
     if state.loading {
-        section = section.push(muted("Looking for a match..."));
+        // The volume, what is known of it, and the issue
+        return section.push(waiting(&[5, 6, 4, 3, 7])).into();
     }
     if let Some(note) = &state.note {
         section = section.push(muted(note));
