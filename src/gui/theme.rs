@@ -2,10 +2,11 @@
 //! style functions here look them up from the theme that is drawn with.
 
 use crate::config::ThemeName;
+use iced::gradient::Linear;
 use iced::theme::palette::{Extended, Pair};
 use iced::theme::{self, Base, Mode};
 use iced::widget::{button, container, pick_list, progress_bar, text, text_input};
-use iced::{Border, Color, Theme, border, color};
+use iced::{Border, Color, Degrees, Theme, border, color};
 use std::sync::LazyLock;
 
 struct Palette {
@@ -436,6 +437,34 @@ pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A button that is off while something runs, and filled from the left up to `part`. Without
+/// that, a fainter fill says that it runs.
+pub fn filled_to(part: Option<f32>) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, _| {
+        let p = colors(theme);
+        let mut style = filled(p.disabled, p.text, p.border);
+        style.background = Some(match part {
+            None => tint(p, FILL / 2.0).into(),
+            Some(part) => {
+                // Two stops right next to each other make a sharp edge
+                let edge = part.clamp(0.0, 1.0) * (1.0 - EDGE);
+                Linear::new(Degrees(90.0)).add_stop(edge, tint(p, FILL)).add_stop(edge + EDGE, p.disabled).into()
+            }
+        });
+        style
+    }
+}
+
+/// How much of the accent is in the filled part of a button, so that its text is legible on it
+const FILL: f32 = 0.3;
+/// How wide the edge of that part is, of the whole button
+const EDGE: f32 = 0.002;
+
+/// The accent over a button that is off, which hides the cover behind it
+fn tint(p: &Palette, part: f32) -> Color {
+    mix(p.accent, p.disabled, part)
+}
+
 /// A comic of the grid, all of which can be pressed
 pub fn card(theme: &Theme, status: button::Status) -> button::Style {
     let p = colors(theme);
@@ -510,10 +539,6 @@ pub fn local_badge(theme: &Theme) -> container::Style {
 
 pub fn komga_badge(theme: &Theme) -> container::Style {
     badge(theme, colors(theme).komga)
-}
-
-pub fn progress_badge(theme: &Theme) -> container::Style {
-    badge(theme, colors(theme).accent)
 }
 
 pub fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
@@ -613,6 +638,8 @@ mod tests {
             check("text on raised", p.text, p.raised, 7.0);
             check("muted on raised", p.text_muted, p.raised, 3.3);
             check("a disabled button", p.on_disabled, p.disabled, 3.5);
+            check("a filled button", p.text, tint(p, FILL), 4.5);
+            check("the fill of a button", tint(p, FILL), p.disabled, 1.2);
             check("an accent button", p.on_accent, p.accent, 4.4);
             check("a hovered accent button", p.on_accent, p.accent_hover, 4.4);
             check("the error bar", p.on_error_bar, p.error_bar, 4.5);

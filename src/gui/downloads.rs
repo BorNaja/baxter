@@ -128,11 +128,16 @@ impl App {
         self.downloads.iter().filter(|t| t.is_unfinished()).count()
     }
 
+    /// The downloads that are not over yet of the page at `url`
+    pub fn unfinished_of(&self, url: &str) -> impl Iterator<Item = &DownloadTask> {
+        self.downloads.iter().filter(move |t| t.is_unfinished() && t.url == url)
+    }
+
     /// The download that is not over yet of the page at `url`, or of only this `book` of it. One
     /// that runs goes before one that waits.
     pub fn in_progress(&self, url: &str, book: Option<&str>) -> Option<&DownloadTask> {
-        let same = |t: &&DownloadTask| t.is_unfinished() && t.url == url && (book.is_none() || t.options.book.as_deref() == book);
-        self.downloads.iter().filter(same).max_by_key(|t| t.status != DownloadStatus::Pending)
+        let same = |t: &&DownloadTask| book.is_none() || t.options.book.as_deref() == book;
+        self.unfinished_of(url).filter(same).max_by_key(|t| t.status != DownloadStatus::Pending)
     }
 
     pub fn open_page(&self, id: u64) -> Task<Message> {

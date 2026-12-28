@@ -32,6 +32,8 @@ const NARROW: f32 = 960.0;
 const TITLE_LINE: f32 = 18.2;
 /// How high the content of a line of the list is, which its button needs
 const LINE: f32 = 24.0;
+/// How wide the button of a comic is, whatever it says, so that nothing moves as that changes
+const START: f32 = 96.0;
 
 /// The earliest year, and the lowest and highest issue
 type Filters = [Option<u32>; 3];
@@ -489,13 +491,12 @@ fn facts(comic: &ComicResult) -> Element<'_, Action> {
 }
 
 fn card<'a>(app: &'a App, index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> Element<'a, Action> {
-    let task = app.in_progress(&comic.page_url, None);
     // On the cover, as there is no room beside the facts in a narrow window
-    let start = container(download(index, task.is_none())).align_right(Fill).align_bottom(Fill).padding(6);
+    let start = container(download(app, index, comic)).align_right(Fill).align_bottom(Fill).padding(6);
     let content = column![
         stack![cover(app, comic.thumbnail_url.as_deref()), start],
         container(title(&comic.title, 2)).height(38),
-        row![facts(comic), space().width(Fill)].push(state(task, owned)).height(20).align_y(Center),
+        row![facts(comic), space().width(Fill)].push(owned.as_ref().map(badge)).height(20).align_y(Center),
     ];
     button(content.spacing(6)).padding(8).width(Fill).height(Fill).style(theme::card).on_press(Action::Open(index)).into()
 }
@@ -503,18 +504,45 @@ fn card<'a>(app: &'a App, index: usize, comic: &'a ComicResult, owned: &'a Optio
 /// A comic in the list
 fn line<'a>(app: &App, index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> Element<'a, Action> {
     let number = text(index + 1).size(12).style(theme::muted).width(32);
-    let task = app.in_progress(&comic.page_url, None);
-    let start = download(index, task.is_none());
-    let content = row![number, title(&comic.title, 1)].push(state(task, owned)).push(facts(comic)).push(start);
+    let start = download(app, index, comic);
+    let content = row![number, title(&comic.title, 1)].push(owned.as_ref().map(badge)).push(facts(comic)).push(start);
     let content = content.spacing(12).height(LINE).align_y(Center);
     button(content).padding([6, 12]).width(Fill).style(theme::card).on_press(Action::Open(index)).into()
 }
 
-/// Queues the comic. It is within the button that opens it, and keeps the clicks from that, also
-/// the second one of a double click, when it is not `possible` any more.
-fn download<'a>(index: usize, possible: bool) -> Element<'a, Action> {
-    let start = button(text("Download").size(12)).padding([4, 8]).style(theme::secondary);
-    opaque(start.on_press_maybe(possible.then_some(Action::Queue(index))))
+/// Queues the comic, and then shows how far it is. It is within the button that opens the comic,
+/// and keeps the clicks from that, also the second one of a double click, when it is off.
+fn download<'a>(app: &App, index: usize, comic: &ComicResult) -> Element<'a, Action> {
+    let start = |label| button(text(label).size(12).center().width(Fill)).padding([4, 0]).width(START);
+    let tasks: Vec<_> = app.unfinished_of(&comic.page_url).collect();
+    opaque(match on_button(&tasks) {
+        None => start("Download".into()).style(theme::secondary).on_press(Action::Queue(index)),
+        Some((label, part)) => start(label).style(theme::filled_to(part)),
+    })
+}
+
+/// What the button of a comic says while these downloads of its page are not over, and the part
+/// of it that is filled, if that is known. What runs goes before what waits, and books that
+/// download at once count as one.
+fn on_button(tasks: &[&DownloadTask]) -> Option<(String, Option<f32>)> {
+    use DownloadStatus::{Choosing, Downloading, Extracting, Pending};
+    let first = [Downloading, Extracting, Choosing, Pending].into_iter().find_map(|s| tasks.iter().find(|t| t.status == s))?;
+    let part = match first.status {
+        Downloading => {
+            let known = tasks.iter().filter(|t| t.status == Downloading && t.total_bytes > 0);
+            let (done, total) = known.fold((0.0, 0.0), |(done, total), t| {
+                (done + t.bytes_downloaded.min(t.total_bytes) as f64, total + t.total_bytes as f64)
+            });
+            if total > 0.0 {
+                // Rounded down, so that 100% is all of it
+                return Some((format!("{}%", (done * 100.0 / total) as u8), Some((done / total) as f32)));
+            }
+            None
+        }
+        Extracting => Some(1.0),
+        _ => Some(0.0),
+    };
+    Some((progress(first).to_string(), part))
 }
 
 /// How far a download that is not over yet is, in a word or two
@@ -524,14 +552,6 @@ pub fn progress(task: &DownloadTask) -> &'static str {
         DownloadStatus::Choosing => "Choose books",
         DownloadStatus::Extracting => "Processing",
         _ => "Downloading",
-    }
-}
-
-/// The badge of a comic: that it is on its way, or else that it is owned
-fn state<'a>(task: Option<&DownloadTask>, owned: &'a Option<Owned>) -> Option<Element<'a, Action>> {
-    match task {
-        Some(task) => Some(container(text(progress(task)).size(11)).padding([1, 6]).style(theme::progress_badge).into()),
-        None => owned.as_ref().map(badge),
     }
 }
 
@@ -616,5 +636,44 @@ mod tests {
         // Nothing there, or a layout that is out of date
         assert_eq!(near(0.0, 100.0, 0.0, 0), 0..0);
         assert_eq!(near(900.0, 100.0, 100.0, 5), 5..5);
+    }
+
+    #[test]
+    fn the_button_shows_how_far_the_downloads_of_a_page_are() {
+        use DownloadStatus::{Choosing, Completed, Downloading, Extracting, Pending};
+        let says = |tasks: &[(DownloadStatus, u64, u64)]| {
+            let task = |(status, done, total): &(DownloadStatus, u64, u64)| {
+                let mut task = DownloadTask::new(1, "Saga".into(), "https://page/".into());
+                (task.status, task.bytes_downloaded, task.total_bytes) = (status.clone(), *done, *total);
+                task
+            };
+            let tasks: Vec<_> = tasks.iter().map(task).collect();
+            on_button(&tasks.iter().collect::<Vec<_>>())
+        };
+        let some = |label: &str, part| Some((label.to_string(), part));
+        assert_eq!(says(&[]), None);
+        assert_eq!(says(&[(Completed, 5, 5)]), None);
+        // One that goes on later has bytes already
+        assert_eq!(says(&[(Pending, 3, 8)]), some("Queued", Some(0.0)));
+        assert_eq!(says(&[(Choosing, 0, 0)]), some("Choose books", Some(0.0)));
+        assert_eq!(says(&[(Extracting, 8, 8)]), some("Processing", Some(1.0)));
+
+        assert_eq!(says(&[(Downloading, 0, 8)]), some("0%", Some(0.0)));
+        assert_eq!(says(&[(Downloading, 2, 8)]), some("25%", Some(0.25)));
+        assert_eq!(says(&[(Downloading, 1999, 2000)]), some("99%", Some(0.9995)));
+        assert_eq!(says(&[(Downloading, 8, 8)]), some("100%", Some(1.0)));
+        // More than was announced, or nothing was
+        assert_eq!(says(&[(Downloading, 9, 8)]), some("100%", Some(1.0)));
+        assert_eq!(says(&[(Downloading, 5, 0)]), some("Downloading", None));
+        assert_eq!(says(&[(Downloading, u64::MAX, u64::MAX), (Downloading, 1, 1)]), some("100%", Some(1.0)));
+
+        // Books of one page: those that download count together, each up to its own size
+        assert_eq!(says(&[(Downloading, 1, 2), (Downloading, 1, 6)]), some("25%", Some(0.25)));
+        assert_eq!(says(&[(Downloading, 9, 2), (Downloading, 0, 2)]), some("50%", Some(0.5)));
+        assert_eq!(says(&[(Downloading, 5, 0), (Downloading, 1, 4)]), some("25%", Some(0.25)));
+        // In any order, what runs goes first
+        assert_eq!(says(&[(Pending, 0, 0), (Extracting, 9, 9), (Downloading, 1, 4)]), some("25%", Some(0.25)));
+        assert_eq!(says(&[(Pending, 0, 0), (Choosing, 0, 0), (Extracting, 9, 9)]), some("Processing", Some(1.0)));
+        assert_eq!(says(&[(Pending, 0, 0), (Choosing, 0, 0)]), some("Choose books", Some(0.0)));
     }
 }
