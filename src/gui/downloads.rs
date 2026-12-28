@@ -7,6 +7,7 @@ use crate::config::{self, NotifyMode};
 use crate::download::{self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, Outcome};
 use crate::notify::{self, Notice};
 use crate::peek;
+use crate::process;
 use crate::rsync::{self, SyncState};
 use futures_util::{Stream, StreamExt, stream};
 use iced::futures::channel::mpsc;
@@ -125,6 +126,18 @@ impl App {
 
     pub fn unfinished(&self) -> usize {
         self.downloads.iter().filter(|t| t.is_unfinished()).count()
+    }
+
+    pub fn open_page(&self, id: u64) -> Task<Message> {
+        let Some(task) = self.downloads.iter().find(|t| t.id == id) else { return Task::none() };
+        let url = task.url.clone();
+        Task::future(async move { Message::Opened(process::open_page(&url).await) })
+    }
+
+    pub fn show_folder(&self, id: u64) -> Task<Message> {
+        let saved = self.downloads.iter().find(|t| t.id == id).and_then(|t| t.saved.as_ref());
+        let Some(folder) = saved.map(|s| s.folder.clone()) else { return Task::none() };
+        Task::future(async move { Message::Opened(process::open_folder(folder).await) })
     }
 
     /// Start waiting downloads while fewer run than the settings allow
@@ -466,6 +479,12 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
     }
     if app.peekable.contains(&task.id) {
         entry = entry.push(act("Peek", Action::Peek(task.id)));
+    }
+    if task.is_finished() && task.saved.is_some() {
+        entry = entry.push(act("Show folder", Action::ShowFolder(task.id)));
+    }
+    if matches!(task.status, DownloadStatus::Failed | DownloadStatus::LinksSaved) {
+        entry = entry.push(act("Open page", Action::OpenPage(task.id)));
     }
     if task.can_retry() && app.has_stopped(task) {
         entry = entry.push(act("Retry", Action::Retry(task.id)));

@@ -19,6 +19,7 @@ use crate::komga;
 use crate::notify::{self, Notice};
 use crate::ownership::{Ledger, Library, Owned};
 use crate::peek::Peek;
+use crate::process;
 use crate::scraper::{Batch, ComicDetails, FeedSource};
 use crate::storage::Usage;
 use anyhow::Result;
@@ -76,6 +77,10 @@ pub enum Action {
     ClearFinished,
     /// Pick from the books that this download found on its page
     ChooseBooks(u64),
+    /// Open the page of this download in the browser
+    OpenPage(u64),
+    /// Show where this download is in the file manager
+    ShowFolder(u64),
     Sync,
     /// Look at the pages of this download
     Peek(u64),
@@ -124,6 +129,8 @@ pub enum Message {
         id: u64,
         result: Result<(), String>,
     },
+    /// Whether a page or folder could be opened
+    Opened(Result<(), String>),
     /// The downloads that have pages to look at
     Peekable(HashSet<u64>),
     /// Which files of the download are there, for the viewer
@@ -202,6 +209,8 @@ pub struct App {
     /// Set if ComicVine is enabled and has a key
     pub vine: Option<ComicVine>,
     pub extractor: Option<Extractor>,
+    /// Whether it was installed at the start
+    pub has_rsync: bool,
     pub view: View,
     pub browse: Browse,
     pub detail: Option<Detail>,
@@ -261,6 +270,7 @@ impl App {
             config_path,
             system: Mode::None,
             extractor: Extractor::find(),
+            has_rsync: process::find("rsync").is_some(),
             view: View::Browse,
             browse: Browse::new(&config),
             detail: None,
@@ -348,6 +358,12 @@ impl App {
                 let list = if self.komga_dirty && self.syncing.is_none() { self.list_komga() } else { Task::none() };
                 Task::batch([next, list])
             }
+            Message::Opened(result) => {
+                if let Err(why) = result {
+                    self.error = Some(why);
+                }
+                Task::none()
+            }
             Message::Peekable(found) => {
                 self.found_peekable(found);
                 Task::none()
@@ -427,6 +443,8 @@ impl App {
             Action::Dismiss(id) => self.clear(|t| t.id == id),
             Action::ClearFinished => self.clear(DownloadTask::is_finished),
             Action::ChooseBooks(id) => return self.choose_books(id),
+            Action::OpenPage(id) => return self.open_page(id),
+            Action::ShowFolder(id) => return self.show_folder(id),
             Action::Sync => {
                 self.queue_syncs();
                 return self.start_sync();

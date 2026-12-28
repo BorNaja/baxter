@@ -1585,3 +1585,15 @@ fn only_the_last_look_at_what_is_stored_counts() {
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn what_cannot_be_opened_is_said() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    let _ = a.update(Message::Opened(Ok(())));
+    assert_eq!(a.error, None);
+    let _ = a.update(Message::Opened(Err("no longer here".into())));
+    assert_eq!(a.error.as_deref(), Some("no longer here"));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}

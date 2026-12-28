@@ -4,6 +4,7 @@
 use super::state::{Action, App, Message};
 use super::storage::{self, Item};
 use super::{focus, theme};
+use crate::archive::Extractor;
 use crate::config::{self, AppConfig, NotifyMode, PageFormat, ThemeName, ViewMode};
 use crate::{notify, rsync};
 use iced::widget::{button, column, container, pick_list, responsive, row, scrollable, space, text, text_input, toggler};
@@ -382,11 +383,11 @@ pub fn view(app: &App) -> Element<'_, Action> {
     };
     let cards = responsive(|size| {
         let (cards, most) = if size.width < WIDE {
-            (column![general(form), archives(form), services(form), sync(form)], 920)
+            (column![general(form), archives(form, app.extractor), services(form), sync(form, app.has_rsync)], 920)
         } else {
             // About as high as each other. Tab goes down the left one, then down the right one.
             let left = column![general(form), services(form)].spacing(GAP);
-            let right = column![archives(form), sync(form)].spacing(GAP);
+            let right = column![archives(form, app.extractor), sync(form, app.has_rsync)].spacing(GAP);
             (column![row![left, right].spacing(GAP)], 1400)
         };
         let cards = cards.push(storage::view(app)).spacing(GAP).max_width(most);
@@ -446,8 +447,14 @@ fn general(form: &SettingsForm) -> Element<'_, Action> {
     )
 }
 
-fn archives(form: &SettingsForm) -> Element<'_, Action> {
+fn archives(form: &SettingsForm, extractor: Option<Extractor>) -> Element<'_, Action> {
     let draft = &form.draft;
+    let converts = match extractor {
+        Some(Extractor::Unrar) => "With unrar, which is installed",
+        Some(Extractor::SevenZip) => "With 7z, which is installed",
+        Some(Extractor::Bsdtar) => "With bsdtar, which is installed",
+        None => "Needs unrar, 7z or bsdtar. None was found when baxter started",
+    };
     card(
         "Archives & Post-processing",
         [
@@ -462,7 +469,7 @@ fn archives(form: &SettingsForm) -> Element<'_, Action> {
             switch("Unpack .zip packs", "A .zip of pages becomes a .cbz. Off keeps every .zip", draft.auto_unzip, |c| {
                 c.auto_unzip ^= true
             }),
-            switch("Convert .cbr to .cbz", "Needs unrar, 7z or bsdtar", draft.convert_cbr, |c| c.convert_cbr ^= true),
+            switch("Convert .cbr to .cbz", converts, draft.convert_cbr, |c| c.convert_cbr ^= true),
             switch("Strip junk files", "Remove __MACOSX, Thumbs.db and the like from .cbz files", draft.strip_junk_files, |c| {
                 c.strip_junk_files ^= true;
             }),
@@ -522,12 +529,16 @@ fn services(form: &SettingsForm) -> Element<'_, Action> {
     )
 }
 
-fn sync(form: &SettingsForm) -> Element<'_, Action> {
+fn sync(form: &SettingsForm, has_rsync: bool) -> Element<'_, Action> {
     let draft = &form.draft;
+    let destination = match has_rsync {
+        true => "Where Sync sends downloads; blank is off",
+        false => "Needs rsync, which was not found when baxter started",
+    };
     card(
         "Rsync",
         [
-            typed(form, Field::Destination, "Destination", "Where Sync sends downloads; blank is off", "host:path or /directory"),
+            typed(form, Field::Destination, "Destination", destination, "host:path or /directory"),
             switch("Sync by itself", "Send each download as it completes", draft.rsync_auto_sync, |c| c.rsync_auto_sync ^= true),
             line(
                 "Delete local files after sync",
@@ -640,7 +651,7 @@ mod tests {
     fn parts_of_a_switch_show_only_while_it_is_on() {
         let form = |optimize_images| SettingsForm::new(&AppConfig { optimize_images, ..AppConfig::default() });
         let (off, on) = (form(false), form(true));
-        assert!(widgets(archives(&off)) < widgets(archives(&on)));
+        assert!(widgets(archives(&off, None)) < widgets(archives(&on, None)));
         for field in Field::ALL {
             assert_eq!(field.is_hidden(&off.draft), matches!(field, Field::Dimension | Field::Quality), "{field:?}");
             assert!(!field.is_hidden(&on.draft), "{field:?}");
