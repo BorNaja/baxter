@@ -50,6 +50,7 @@ pub fn run() -> Result<()> {
         .window(window::Settings {
             size: Size::new(1200.0, 820.0),
             min_size: Some(Size::new(640.0, 480.0)),
+            icon: icon(),
             #[cfg(target_os = "linux")]
             platform_specific: window::settings::PlatformSpecific { application_id: "baxter".into(), ..Default::default() },
             ..Default::default()
@@ -58,6 +59,13 @@ pub fn run() -> Result<()> {
         .exit_on_close_request(false)
         .run()
         .context("Cannot open the window")
+}
+
+/// For the title bar on Windows and X11. Wayland and macOS take that of the installed app.
+fn icon() -> Option<window::Icon> {
+    let image = image::load_from_memory(include_bytes!("../../assets/icons/256x256.png")).ok()?.into_rgba8();
+    let (width, height) = image.dimensions();
+    window::icon::from_rgba(image.into_raw(), width, height).ok()
 }
 
 /// The saved settings, or the defaults and why the file cannot be used

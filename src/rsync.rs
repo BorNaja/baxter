@@ -229,7 +229,7 @@ pub async fn sync(config: &AppConfig, root: &Path, files: &[PathBuf]) -> Result<
         }
     }
     let rsync = |compare| {
-        let mut command = Command::new("rsync");
+        let mut command = Command::new(process::program("rsync"));
         command.args(arguments(config, &relative, compare)?).current_dir(root);
         never_ask(&mut command, std::env::var_os("RSYNC_PASSWORD").as_deref());
         Ok::<_, String>(run(command))

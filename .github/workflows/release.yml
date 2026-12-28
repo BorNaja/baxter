@@ -1,88 +1,194 @@
 name: Release
 
-# A manual run builds and uploads the archives, and publishes nothing
+# Only a pushed tag publishes. A manual run, or one for a pull request, builds the same
+# packages and keeps them as artifacts of the run.
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/check-linked.sh
+      - packaging/**
+      - assets/**
+      - build.rs
+      - Cargo.toml
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  # First, so that a wrong tag fails before anything is built
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      name: ${{ steps.read.outputs.name }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        run: |
+          version=$(packaging/version.sh)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME is not v$version, the version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # A branch name may hold slashes
+          echo "name=baxter-${GITHUB_REF_NAME//\//-}" >> "$GITHUB_OUTPUT"
+
   test:
+    # For a pull request, CI runs by itself
+    if: github.event_name != 'pull_request'
     uses: ./.github/workflows/ci.yml
 
-  build:
-    name: Build (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # The oldest runner, as the binary needs at least the glibc it was built with
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: Linux
+    needs: version
+    # The oldest runner, as the binary needs at least the glibc it was built with
+    runs-on: ubuntu-22.04
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      NAME: ${{ needs.version.outputs.name }}-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Check the linked libraries and that the binary starts
+        run: .github/check-linked.sh "target/$TARGET/release/baxter"
+      - name: Make the archive
+        run: |
+          mkdir -p staging/assets
+          cp "target/$TARGET/release/baxter" README.md LICENSE staging/
+          cp -r assets/baxter.desktop assets/icons staging/assets/
+          tar -C staging -czf "$NAME.tar.gz" baxter README.md LICENSE assets
+      - name: Make the AppImage and check that it starts
+        run: packaging/appimage.sh "target/$TARGET/release/baxter" "$NAME.AppImage"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: |
+            baxter-*.tar.gz
+            baxter-*.AppImage
+          if-no-files-found: error
+
+  macos:
+    name: macOS
+    needs: version
+    runs-on: macos-latest
+    env:
+      # The oldest that runs on Apple silicon
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      NAME: ${{ needs.version.outputs.name }}-universal-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Make the disk image and check what is in it
+        run: packaging/dmg.sh target/{aarch64,x86_64}-apple-darwin/release/baxter "$NAME.dmg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: baxter-*.dmg
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    needs: version
+    runs-on: windows-latest
     defaults:
       run:
-        shell: bash
+        shell: pwsh
     env:
-      TARGET: ${{ matrix.target }}
+      TARGET: x86_64-pc-windows-msvc
+      VERSION: ${{ needs.version.outputs.version }}
+      NAME: ${{ needs.version.outputs.name }}-x86_64-pc-windows-msvc
       # Else the .exe needs the Visual C++ runtime installed
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ env.TARGET }}
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target "$TARGET"
-      # Only on Linux: elsewhere it would open a window and stay
-      - name: Check the linked libraries and that the binary starts
-        if: runner.os == 'Linux'
-        run: .github/check-linked.sh "target/$TARGET/release/baxter"
-      - name: Package
+      - run: cargo build --release --locked --target $env:TARGET
+      - name: Check the icon and details of the .exe
         run: |
-          # A branch name may hold slashes
-          name="baxter-${GITHUB_REF_NAME//\//-}-$TARGET"
-          mkdir staging
-          cp README.md LICENSE staging/
-          case $TARGET in
-            *-windows-*)
-              cp "target/$TARGET/release/baxter.exe" staging/
-              (cd staging && 7z a "../$name.zip" ./*)
-              ;;
-            *-linux-*)
-              cp "target/$TARGET/release/baxter" staging/
-              mkdir staging/assets
-              cp -r assets/baxter.desktop assets/icons staging/assets/
-              tar -C staging -czf "$name.tar.gz" baxter README.md LICENSE assets
-              ;;
-            *)
-              cp "target/$TARGET/release/baxter" staging/
-              tar -C staging -czf "$name.tar.gz" baxter README.md LICENSE
-              ;;
-          esac
+          $exe = Resolve-Path "target/$env:TARGET/release/baxter.exe"
+          $info = (Get-Item $exe).VersionInfo
+          $info | Format-List ProductName, FileDescription, FileVersion, ProductVersion
+          if ($info.ProductName -ne 'Baxter' -or $info.ProductVersion -ne $env:VERSION) { throw 'Wrong details' }
+          # Without one of its own, Windows has no group icon to extract
+          Add-Type -Namespace Win32 -Name Shell -MemberDefinition '[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint count);'
+          $icons = [Win32.Shell]::ExtractIconEx("$exe", -1, $null, $null, 0)
+          "Icons: $icons"
+          if ($icons -lt 1) { throw 'No icon' }
+      - name: Make the archive
+        run: |
+          New-Item -ItemType Directory staging | Out-Null
+          Copy-Item "target/$env:TARGET/release/baxter.exe", README.md, LICENSE staging
+          Compress-Archive staging/* "$env:NAME.zip"
+      - name: Make the installer
+        run: |
+          $exe = Resolve-Path "target/$env:TARGET/release/baxter.exe"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:VERSION" "/DBinary=$exe" "/O$PWD" "/F$env:NAME-setup" packaging\baxter.iss
+          if ($LASTEXITCODE) { throw "ISCC failed: $LASTEXITCODE" }
+      - name: Check that it installs and uninstalls
+        timeout-minutes: 5
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\Baxter"
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Baxter.lnk"
+          $quiet = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER'
+          $setup = Start-Process ".\$env:NAME-setup.exe" $quiet -Wait -PassThru
+          if ($setup.ExitCode) { throw "The installer failed: $($setup.ExitCode)" }
+          foreach ($file in "$dir\baxter.exe", $link) { if (!(Test-Path $file)) { throw "$file is missing" } }
+          $remove = Start-Process "$dir\unins000.exe" $quiet -Wait -PassThru
+          if ($remove.ExitCode) { throw "The uninstaller failed: $($remove.ExitCode)" }
+          # It goes on in a copy of itself
+          for ($i = 0; $i -lt 30 -and (Test-Path "$dir\baxter.exe"); $i++) { Start-Sleep 1 }
+          foreach ($file in "$dir\baxter.exe", $link) { if (Test-Path $file) { throw "$file is left" } }
+          'Installed and uninstalled'
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
+          name: windows
           path: |
-            baxter-*.tar.gz
             baxter-*.zip
+            baxter-*.exe
+          if-no-files-found: error
+
+  checksums:
+    name: Checksums
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Check that no package is missing, and sum them all
+        run: |
+          for kind in .tar.gz .AppImage .dmg .zip -setup.exe; do
+            ls baxter-*"$kind"
+          done
+          sha256sum baxter-* | tee SHA256SUMS.txt
+          [ "$(wc -l < SHA256SUMS.txt)" = 5 ]
+      - uses: actions/upload-artifact@v7
+        with:
+          name: checksums
+          path: SHA256SUMS.txt
           if-no-files-found: error
 
   publish:
     # Not for a manual run on a tag either
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [test, build]
+    needs: [test, checksums]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -90,7 +196,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
-      - run: sha256sum baxter-* > SHA256SUMS.txt
+      - run: sha256sum --check --strict SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
           files: |

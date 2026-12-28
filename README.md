@@ -6,6 +6,20 @@ Search for and download comics from [getcomics.org](https://getcomics.org/). bax
 
 ## Install
 
+From 0.2.0 on, the [releases](https://github.com/BorNaja/baxter/releases) have these packages, and `SHA256SUMS.txt` to check them with:
+
+| System | File | |
+|---|---|---|
+| Linux (x86_64, glibc 2.35 or newer) | `.AppImage` | Make it executable with `chmod +x`, then open it |
+| | `.tar.gz` | The binary, the menu entry and the icons |
+| macOS 11 or newer | `.dmg` | Open it and drag Baxter to Applications |
+| Windows (x86_64) | `-setup.exe` | Installs for you only, without administrator rights |
+| | `.zip` | The program alone, to run from any folder |
+
+The macOS and Windows packages are not signed with a paid certificate, so the system warns the first time. On macOS, try to open Baxter once, then choose **Open Anyway** in System Settings, Privacy & Security. On Windows, choose **More info**, then **Run anyway**.
+
+### From source
+
 Needs Rust 1.91 or newer, a C compiler and `git`. The scripts are for Linux.
 
 ```bash
