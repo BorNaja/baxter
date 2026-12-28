@@ -3,7 +3,7 @@
 use super::state::{Action, App, Message};
 use super::theme;
 use crate::cbz::PageInfo;
-use crate::download::format_bytes;
+use crate::download;
 use crate::peek::{self, Peek};
 use anyhow::Result;
 use iced::keyboard::{Key, key::Named};
@@ -319,7 +319,7 @@ fn about(viewer: &Viewer) -> String {
         facts.push(format!("{} x {}", info.width, info.height));
         facts.push(format!("{:?}", info.format).to_uppercase());
     }
-    facts.push(format_bytes(page.size));
+    facts.push(download::size(page.size));
     facts.join("  |  ")
 }
 

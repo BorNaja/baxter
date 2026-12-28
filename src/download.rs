@@ -1528,21 +1528,22 @@ fn comic_filename(url: &Url, disposition: Option<&str>) -> Option<String> {
     from_url().or_else(from_header)
 }
 
-/// Format bytes into human-readable string
-pub fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
+/// The unit for `bytes`, and its name
+pub fn unit(bytes: u64) -> (u64, &'static str) {
+    [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")].into_iter().find(|(unit, _)| bytes >= *unit).unwrap_or((1, "B"))
+}
 
-    if bytes >= GB {
-        format!("{:.2} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.2} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.2} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{} B", bytes)
-    }
+/// In units of `unit`, with few digits
+pub fn amount_in(bytes: u64, unit: u64) -> String {
+    let amount = bytes as f64 / unit as f64;
+    let digits = if unit == 1 || amount >= 100.0 { 0 } else { 1 };
+    format!("{amount:.digits$}")
+}
+
+/// As "12.4 MiB"
+pub fn size(bytes: u64) -> String {
+    let (unit, name) = unit(bytes);
+    format!("{} {name}", amount_in(bytes, unit))
 }
 
 #[cfg(test)]
@@ -1551,6 +1552,23 @@ pub mod tests {
     use crate::archive::tests::{files_in, zip_of};
     use std::net::SocketAddr;
     use std::sync::Mutex;
+
+    #[test]
+    fn sizes_have_few_digits() {
+        for (bytes, expected) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1536, "1.5 KiB"),
+            (13_002_342, "12.4 MiB"),
+            (480 << 20, "480 MiB"),
+            (5 << 28, "1.2 GiB"),
+        ] {
+            assert_eq!(size(bytes), expected);
+        }
+        // Both in the unit of the whole
+        assert_eq!(amount_in(142 << 20, unit(480 << 20).0), "142");
+        assert_eq!(amount_in(512 << 20, unit(2 << 30).0), "0.5");
+    }
 
     /// A transfer at a time that the test decides
     struct Transfer {

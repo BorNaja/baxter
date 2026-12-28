@@ -394,22 +394,6 @@ pub fn view(app: &App) -> Element<'_, Action> {
     column![bar, scrollable(container(list).padding([4, 20])).width(Fill).height(Fill)].into()
 }
 
-/// The unit for `bytes`, and its name
-fn unit(bytes: u64) -> (u64, &'static str) {
-    [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")].into_iter().find(|(unit, _)| bytes >= *unit).unwrap_or((1, "B"))
-}
-
-fn amount_in(bytes: u64, unit: u64) -> String {
-    let amount = bytes as f64 / unit as f64;
-    let digits = if unit == 1 || amount >= 100.0 { 0 } else { 1 };
-    format!("{amount:.digits$}")
-}
-
-pub(super) fn size(bytes: u64) -> String {
-    let (unit, name) = unit(bytes);
-    format!("{} {name}", amount_in(bytes, unit))
-}
-
 /// Rounded up, as "27s", "4m 12s" or "1h 04m"
 fn duration(time: Duration) -> String {
     let seconds = time.as_secs_f64().ceil() as u64;
@@ -436,12 +420,12 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
     let amount = match (task.bytes_downloaded, task.total_bytes) {
         (0, 0) => None,
         (done, total) if task.is_unfinished() && total > 0 => {
-            let (unit, name) = unit(total);
-            Some(format!("{} / {} {name}", amount_in(done, unit), amount_in(total, unit)))
+            let (unit, name) = download::unit(total);
+            Some(format!("{} / {} {name}", download::amount_in(done, unit), download::amount_in(total, unit)))
         }
-        (done, _) => Some(size(done)),
+        (done, _) => Some(download::size(done)),
     };
-    let speed = task.speed().map(|speed| format!("{}/s", size(speed as u64)));
+    let speed = task.speed().map(|speed| format!("{}/s", download::size(speed as u64)));
     let left = task.time_left().map(|left| format!("{} left", duration(left)));
     let amount: Vec<String> = [amount, speed, left].into_iter().flatten().collect();
     status = status.push((!amount.is_empty()).then(|| small(amount.join(" · "), theme::muted)));
@@ -511,22 +495,5 @@ mod tests {
         ] {
             assert_eq!(duration(Duration::from_secs_f64(seconds)), expected);
         }
-    }
-
-    #[test]
-    fn sizes_have_few_digits() {
-        for (bytes, expected) in [
-            (0, "0 B"),
-            (1023, "1023 B"),
-            (1536, "1.5 KiB"),
-            (13_002_342, "12.4 MiB"),
-            (480 << 20, "480 MiB"),
-            (5 << 28, "1.2 GiB"),
-        ] {
-            assert_eq!(size(bytes), expected);
-        }
-        // Both in the unit of the whole
-        assert_eq!(amount_in(142 << 20, unit(480 << 20).0), "142");
-        assert_eq!(amount_in(512 << 20, unit(2 << 30).0), "0.5");
     }
 }

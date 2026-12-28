@@ -668,7 +668,7 @@ fn invalid(error: ZipError) -> Failure {
 }
 
 fn too_big(limit: u64) -> Failure {
-    Failure::Local(anyhow!("Zip unpacks to more than {}", crate::download::format_bytes(limit)))
+    Failure::Local(anyhow!("Zip unpacks to more than {}", crate::download::size(limit)))
 }
 
 #[cfg(test)]

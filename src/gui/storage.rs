@@ -1,11 +1,11 @@
 //! The part of the settings that says what baxter stores, and clears it. Each is asked about
 //! first, and looked at in the background: a drive that sleeps must not hold up the window.
 
-use super::downloads::size;
 use super::settings::{Edit, card, line};
 use super::state::{Action, App, Message};
 use super::theme;
 use crate::config::AppConfig;
+use crate::download::size;
 use crate::storage::{Store, Usage};
 use iced::widget::{button, row, text};
 use iced::{Center, Element, Fill, Task};

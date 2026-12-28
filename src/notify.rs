@@ -116,6 +116,10 @@ fn osascript(notice: &Notice) -> Command {
     command
 }
 
+/// Whether there is a way to notify here. Not on Windows, where the setting is hidden, and
+/// where [`run`] would only find no program.
+pub const SUPPORTED: bool = !cfg!(windows);
+
 /// The command that shows `notice` on this system
 pub fn desktop(notice: &Notice) -> Command {
     if cfg!(target_os = "macos") { osascript(notice) } else { notify_send(notice) }

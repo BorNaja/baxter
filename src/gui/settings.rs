@@ -5,7 +5,7 @@ use super::state::{Action, App, Message};
 use super::storage::{self, Item};
 use super::{focus, theme};
 use crate::config::{self, AppConfig, NotifyMode, PageFormat, ThemeName, ViewMode};
-use crate::{history, rsync};
+use crate::{history, notify, rsync};
 use iced::widget::{button, column, container, pick_list, responsive, row, scrollable, space, text, text_input, toggler};
 use iced::{Center, Element, Fill, FillPortion, Task, system};
 use reqwest::Url;
@@ -407,6 +407,13 @@ fn general(form: &SettingsForm) -> Element<'_, Action> {
         .padding([6, 10])
         .text_size(14)
         .width(200);
+    let notifications = || {
+        choice(
+            "Notifications",
+            "Say when downloads are done",
+            NOTIFY.map(|(label, mode, pick)| (label, mode == draft.notifications.then_some(draft.notify_mode), pick)),
+        )
+    };
     card(
         "General & Browse",
         [
@@ -425,11 +432,10 @@ fn general(form: &SettingsForm) -> Element<'_, Action> {
             typed(form, Field::Year, "Filter: from year", "Only comics from this year on", "Any"),
             typed(form, Field::MinIssue, "Filter: lowest issue", "Only issues from this number on", "Any"),
             typed(form, Field::MaxIssue, "Filter: highest issue", "Only issues up to this number", "Any"),
-            choice(
-                "Notifications",
-                "Say when downloads are done",
-                NOTIFY.map(|(label, mode, pick)| (label, mode == draft.notifications.then_some(draft.notify_mode), pick)),
-            ),
+        ]
+        .into_iter()
+        .chain(notify::SUPPORTED.then(notifications))
+        .chain([
             switch(
                 "Confirm before closing",
                 "Ask before closing during active downloads or sync",
@@ -437,7 +443,7 @@ fn general(form: &SettingsForm) -> Element<'_, Action> {
                 |c| c.confirm_close_active ^= true,
             ),
             typed(form, Field::CoverCache, "Cover cache", "Most space for covers on disk, in MiB; 0 keeps none", ""),
-        ],
+        ]),
     )
 }
 
