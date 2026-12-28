@@ -475,6 +475,10 @@ fn notices_follow_the_settings() {
 
 /// Answer all that the viewer asks for, as its tasks would
 async fn settle(a: &mut App, path: &Path) {
+    if a.peek.as_ref().is_some_and(|v| v.files.is_empty()) {
+        let files = crate::peek::files(&a.downloads[0]).and_then(crate::peek::present);
+        let _ = a.update(Message::PeekFound { id: a.last_id, result: files });
+    }
     if let Some(Viewer { book: Book::Opening, .. }) = &a.peek {
         let _ = a.update(Message::PeekOpened { id: a.last_id, result: Peek::open(path.into()).await });
     }
@@ -505,6 +509,8 @@ async fn peek_keeps_only_the_pages_around() {
     let paths = vec![dir.join("a.cbz"), dir.join("b.cbz")];
     let files = Saved { size: 1, folder: dir.clone(), files: None, note: None, paths };
     let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Saved(files))) });
+    assert!(a.looking && a.peekable.is_empty());
+    let _ = a.update(Message::Peekable([id].into()));
     assert!(a.peekable.contains(&id));
 
     let there = |a: &App| {
@@ -1402,6 +1408,80 @@ fn a_retry_leaves_the_comic_that_was_kept() {
     assert!(a.history.entries.is_empty() && stage.join("kept-1-7/a.cbz").is_file());
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_late_look_at_the_files_does_not_bring_back_what_changed() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 3, ..AppConfig::default() });
+    // The start looked already, at nothing
+    assert!(a.looking);
+    let _ = a.update(Message::Peekable([].into()));
+    assert!(!a.looking);
+    show(&mut a, 1, 2, true);
+    open(&mut a, &["1", "2", "3"]);
+    act(&mut a, Action::TickAll);
+    act(&mut a, Action::Download);
+    let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
+    for id in &ids[..2] {
+        let _ = a.update(Message::Download { id: *id, event: saved(&dir) });
+    }
+    // Only one look at once, but it is known that there is more to look at
+    assert!(a.looking && a.files_changed);
+    act(&mut a, Action::Dismiss(ids[0]));
+    let _ = a.update(Message::Peekable(ids.iter().copied().collect()));
+    assert_eq!(a.peekable, [ids[1]].into(), "neither one that is gone nor one that is not finished");
+    assert!(a.looking && !a.files_changed, "looked at anew");
+    let _ = a.update(Message::Peekable([].into()));
+    assert!(a.peekable.is_empty() && !a.looking);
+
+    // The viewer ignores an answer for one that was closed
+    act(&mut a, Action::Peek(ids[1]));
+    let late = a.last_id;
+    act(&mut a, Action::ClosePeek);
+    act(&mut a, Action::Peek(ids[1]));
+    let _ = a.update(Message::PeekFound { id: late, result: Ok(vec![dir.join("a.cbz")]) });
+    assert!(a.peek.as_ref().is_some_and(|v| v.files.is_empty() && matches!(v.book, Book::Opening)));
+    let _ = a.update(Message::PeekFound { id: a.last_id, result: Err(anyhow::anyhow!("gone")) });
+    assert!(matches!(&a.peek.as_ref().unwrap().book, Book::Failed(why) if why == "gone"));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn komga_is_asked_once_after_the_last_sync_if_any_worked() {
+    let (good, bad) = (|| Ok(()), || Err("full".to_string()));
+    for (results, asked) in [
+        (vec![good(), bad()], [false, true]),
+        (vec![bad(), good()], [false, true]),
+        (vec![good(), good()], [false, true]),
+        (vec![bad(), bad()], [false, false]),
+    ] {
+        let dir = temp_dir();
+        let config = AppConfig {
+            rsync_destination: "/nowhere".into(),
+            komga_url: Some("http://127.0.0.1:1".into()),
+            komga_api_key: Some("key".into()),
+            ..AppConfig::default()
+        };
+        let mut a = app(&dir, config);
+        show(&mut a, 1, 2, true);
+        open(&mut a, &["1", "2"]);
+        act(&mut a, Action::TickAll);
+        act(&mut a, Action::Download);
+        let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
+        for id in &ids {
+            let _ = a.update(Message::Download { id: *id, event: saved(&dir) });
+        }
+        act(&mut a, Action::Sync);
+        for ((id, result), asked) in ids.iter().zip(results).zip(asked) {
+            let before = a.komga_request;
+            let _ = a.update(Message::Synced { id: *id, result });
+            assert_eq!(a.komga_request != before, asked);
+        }
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// Click "Clear" and confirm

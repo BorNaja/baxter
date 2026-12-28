@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::task::spawn_blocking;
 
-/// The `.cbz` files of a download in reading order, or why there is nothing to see
+/// The `.cbz` files of a download in reading order, or why there is nothing to see. Whether
+/// they are still there is up to [`present`].
 pub fn files(task: &DownloadTask) -> Result<Vec<PathBuf>> {
     let saved = task.saved.as_ref().filter(|_| task.status == DownloadStatus::Completed);
     let saved = saved.context("Page Peek needs a completed download")?;
@@ -18,11 +19,16 @@ pub fn files(task: &DownloadTask) -> Result<Vec<PathBuf>> {
     if files.is_empty() {
         bail!("Page Peek only reads .cbz files, and this download has none");
     }
+    files.sort_by(|a, b| cbz::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    Ok(files)
+}
+
+/// Those of `files` that are still there. Blocks, for long if they are on a drive that sleeps.
+pub fn present(mut files: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     files.retain(|f| f.is_file());
     if files.is_empty() {
         bail!("The files are no longer here (moved, or deleted after a sync)");
     }
-    files.sort_by(|a, b| cbz::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
     Ok(files)
 }
 
@@ -109,6 +115,7 @@ mod tests {
     #[test]
     fn lists_files_or_says_why_there_are_none() {
         let dir = temp_dir();
+        let files = |task: &DownloadTask| files(task).and_then(present);
         let why = |task: &DownloadTask| files(task).unwrap_err().to_string();
         assert!(why(&task(&dir, &[("a.cbr", b"Rar!")])).contains("only reads .cbz"));
         let mut both = task(&dir, &[("v10.cbz", b""), ("v2.cbz", b""), ("a.cb7", b"7z")]);

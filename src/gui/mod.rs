@@ -27,6 +27,8 @@ use iced::{Element, Fill, Size, Subscription, Task, event, keyboard, system, win
 use state::{Action, App, Message, Setup, View};
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::Once;
+use std::time::Duration;
 
 /// The title of the main window, also shown below the settings
 const NAME_AND_VERSION: &str = concat!("baxter v", env!("CARGO_PKG_VERSION"));
@@ -59,7 +61,7 @@ pub fn run() -> Result<()> {
         let (app, task) = App::new(setup.clone());
         (app, Task::batch([task, Task::future(told_to_stop()).map(|()| Message::Close)]))
     };
-    iced::application(boot, App::update, view)
+    iced::application(boot, update, view)
         .title(NAME_AND_VERSION)
         .theme(App::theme)
         .subscription(subscription)
@@ -68,6 +70,23 @@ pub fn run() -> Result<()> {
         .exit_on_close_request(false)
         .run()
         .context("Cannot open the window")
+}
+
+/// [`App::update`], and once it closes, a limit on how long that takes: iced waits for all that
+/// runs in the background, such as a look at files on a drive that never answers
+fn update(app: &mut App, message: Message) -> Task<Message> {
+    static LIMIT: Once = Once::new();
+    let task = app.update(message);
+    if app.closing {
+        LIMIT.call_once(|| {
+            std::thread::spawn(|| {
+                // The downloads get their time first
+                std::thread::sleep(downloads::SHUTDOWN_TIMEOUT + Duration::from_secs(1));
+                std::process::exit(0);
+            });
+        });
+    }
+    task
 }
 
 /// What marks a window as one of baxter

@@ -110,12 +110,10 @@ const COMPARE: [&str; 4] = ["--dry-run", "--checksum", "-ii", "--out-format=%i/%
 fn arguments(config: &AppConfig, files: &[PathBuf], compare: bool) -> Result<Vec<OsString>, String> {
     let destination = config.rsync_destination.trim();
     let extra = split_args(&config.rsync_extra_args)?;
-    let mut args: Vec<OsString> = vec!["-aR".into()];
-    if config.rsync_delete_local {
-        // What is there may be the only copy of another comic that had the same name
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        args.extend(["--backup".into(), format!("--suffix={}", backup_suffix(now)).into()]);
-    }
+    // What is there may be the only copy of another comic that had the same name
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let suffix = format!("--suffix={}", backup_suffix(now));
+    let mut args: Vec<OsString> = vec!["-aR".into(), "--backup".into(), suffix.into()];
     if kind(destination) != Kind::Local {
         args.push(IO_TIMEOUT.into());
     }
@@ -365,15 +363,18 @@ mod tests {
     #[test]
     fn builds_arguments() {
         let file = "./Void Rivals (2023)/issue 1.cbz";
-        assert_eq!(args(&config("s:/c", "", false)), ["-aR", IO_TIMEOUT, "-e", BATCH_SSH, "--", file, "s:/c"]);
-        let deleting = args(&config("/c", "", true));
-        assert_eq!(deleting[..2], ["-aR", "--backup"]);
-        assert!(deleting[2].starts_with("--suffix=.bak-"), "{deleting:?}");
-        assert_eq!(deleting[3..], ["--", file, super::config::absolute("/c").to_str().unwrap()]);
+        // A backup whether or not the local files are deleted
+        for delete in [false, true] {
+            let all = args(&config("s:/c", "", delete));
+            assert_eq!(all[..2], ["-aR", "--backup"], "{delete}");
+            assert!(all[2].starts_with("--suffix=.bak-"), "{all:?}");
+            assert_eq!(all[3..], [IO_TIMEOUT, "-e", BATCH_SSH, "--", file, "s:/c"], "{delete}");
+        }
+        assert_eq!(args(&config("/c", "", true))[3..], ["--", file, super::config::absolute("/c").to_str().unwrap()]);
         assert_eq!(backup_suffix(1_798_243_200 + 3 * 3600 + 4 * 60 + 5), ".bak-20261226-030405");
         assert_eq!(
-            args(&config("s:/c", r#"-e "ssh -p 2222" --bwlimit=100"#, false)),
-            ["-aR", IO_TIMEOUT, "-e", "ssh -p 2222", "--bwlimit=100", "--", file, "s:/c"]
+            args(&config("s:/c", r#"-e "ssh -p 2222" --bwlimit=100"#, false))[3..],
+            [IO_TIMEOUT, "-e", "ssh -p 2222", "--bwlimit=100", "--", file, "s:/c"]
         );
         for own in ["--rsh=ssh", "--rsh ssh", "-zessh", "-ze ssh"] {
             assert!(!args(&config("s:/c", own, false)).contains(&BATCH_SSH.to_string()), "{own}");
@@ -439,20 +440,26 @@ mod tests {
         if std::process::Command::new("rsync").arg("--version").output().is_err() {
             return;
         }
-        let (root, there) = (temp_dir(), temp_dir());
-        let config = config(there.to_str().unwrap(), "", true);
-        let file = root.join("Saga/Saga.cbz");
-        for content in ["one", "another"] {
-            std::fs::create_dir_all(root.join("Saga")).unwrap();
-            std::fs::write(&file, content).unwrap();
-            sync(&config, &root, std::slice::from_ref(&file)).await.unwrap();
-            assert!(!file.exists());
-        }
-        let found = crate::archive::tests::files_in(&there);
-        assert_eq!(found[0], ("Saga/Saga.cbz".to_string(), b"another".to_vec()));
-        assert!(found.len() == 2 && found[1].0.starts_with("Saga/Saga.cbz.bak-") && found[1].1 == b"one", "{found:?}");
-        for dir in [root, there] {
-            std::fs::remove_dir_all(dir).unwrap();
+        for delete in [false, true] {
+            let (root, there) = (temp_dir(), temp_dir());
+            let config = config(there.to_str().unwrap(), "", delete);
+            let file = root.join("Saga/Saga.cbz");
+            for content in ["one", "another"] {
+                std::fs::create_dir_all(root.join("Saga")).unwrap();
+                std::fs::write(&file, content).unwrap();
+                sync(&config, &root, std::slice::from_ref(&file)).await.unwrap();
+                assert_eq!(file.exists(), !delete);
+            }
+            if !delete {
+                // Sent again unchanged, it needs no other backup
+                sync(&config, &root, std::slice::from_ref(&file)).await.unwrap();
+            }
+            let found = crate::archive::tests::files_in(&there);
+            assert_eq!(found[0], ("Saga/Saga.cbz".to_string(), b"another".to_vec()));
+            assert!(found.len() == 2 && found[1].0.starts_with("Saga/Saga.cbz.bak-") && found[1].1 == b"one", "{found:?}");
+            for dir in [root, there] {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
         }
     }
 

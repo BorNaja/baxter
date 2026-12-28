@@ -124,6 +124,13 @@ pub enum Message {
         id: u64,
         result: Result<(), String>,
     },
+    /// The downloads that have pages to look at
+    Peekable(HashSet<u64>),
+    /// Which files of the download are there, for the viewer
+    PeekFound {
+        id: u64,
+        result: Result<Vec<PathBuf>>,
+    },
     PeekOpened {
         id: u64,
         result: Result<Peek>,
@@ -214,13 +221,19 @@ pub struct App {
     pub history: History,
     /// The listed downloads that have pages to look at
     pub peekable: HashSet<u64>,
+    /// `peekable` may be out of date
+    pub files_changed: bool,
+    /// It is being looked at
+    pub looking: bool,
     pub batch: notify::Batch,
     /// Still to be sent
     pub notices: Vec<Notice>,
 
     library: Library,
     /// Only the answer to the last request counts
-    komga_request: u64,
+    pub komga_request: u64,
+    /// Something was synced since it was last asked
+    komga_dirty: bool,
     ledger: Ledger,
     pub komga_note: Option<String>,
 
@@ -262,10 +275,13 @@ impl App {
             last_id: history.last_id(),
             history,
             peekable: HashSet::new(),
+            files_changed: false,
+            looking: false,
             batch: notify::Batch::default(),
             notices: Vec::new(),
             library: Library::default(),
             komga_request: 0,
+            komga_dirty: false,
             ledger: Ledger::default(),
             komga_note: None,
             quitting: None,
@@ -276,7 +292,7 @@ impl App {
         app.recover_downloads(has_settings);
         let feed = app.open_feed(FeedSource::Latest);
         let system = system::theme().map(Message::SystemTheme);
-        let mut tasks = vec![feed, app.list_komga(), system];
+        let mut tasks = vec![feed, app.list_komga(), system, app.find_peekable()];
         // What was queued must not run with the defaults
         if has_settings {
             tasks.extend([app.start_downloads(), app.start_sync()]);
@@ -293,10 +309,11 @@ impl App {
             // Nothing is left to ask about
             self.quitting = None;
         }
+        let look = self.find_peekable();
         let notices = self.take_notices().into_iter();
         // Nothing to do if there is no notifier
         let notices = notices.map(|notice| Task::future(async move { notify::run(notify::desktop(&notice)).await }).discard());
-        Task::batch(std::iter::once(task).chain(notices))
+        Task::batch([task, look].into_iter().chain(notices))
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
@@ -324,9 +341,18 @@ impl App {
             }
             Message::Download { id, event } => self.download_event(id, event),
             Message::Synced { id, result } => {
+                self.komga_dirty |= result.is_ok();
                 self.finish_sync(id, result);
-                Task::batch([self.start_sync(), self.list_komga()])
+                let next = self.start_sync();
+                // Once after the last one, as it lists all there is
+                let list = if self.komga_dirty && self.syncing.is_none() { self.list_komga() } else { Task::none() };
+                Task::batch([next, list])
             }
+            Message::Peekable(found) => {
+                self.found_peekable(found);
+                Task::none()
+            }
+            Message::PeekFound { id, result } => self.peek_found(id, result),
             Message::PeekOpened { id, result } => self.peek_opened(id, result),
             Message::PeekPage { id, index, page } => self.peek_page(id, index, page),
             Message::SystemTheme(mode) => {
@@ -360,7 +386,7 @@ impl App {
                     View::Browse => self.browse.scroll_back(),
                     View::Downloads => {
                         // Files may have been moved since
-                        self.find_peekable();
+                        self.files_changed = true;
                         Task::none()
                     }
                     View::Settings => self.measure_storage(),
@@ -437,10 +463,7 @@ impl App {
         }
         self.ledger = Ledger::new(&self.history.entries);
         self.mark_owned();
-        // Nothing shows them any more, and a drive that does not answer would keep the window open
-        if !self.closing {
-            self.find_peekable();
-        }
+        self.files_changed = true;
     }
 
     /// Komga says before the history
@@ -449,6 +472,7 @@ impl App {
     }
 
     fn list_komga(&mut self) -> Task<Message> {
+        self.komga_dirty = false;
         let Some((url, key)) = self.config.komga() else { return Task::none() };
         let id = self.next_id();
         self.komga_request = id;

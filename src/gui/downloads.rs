@@ -13,10 +13,12 @@ use iced::futures::channel::mpsc;
 use iced::widget::{button, center, column, container, progress_bar, row, scrollable, text};
 use iced::{Center, Element, Fill, Task};
 use reqwest::Client;
+use std::collections::HashSet;
 use std::future::ready;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
 
 /// How long closing waits for the downloads to stop
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -243,9 +245,26 @@ impl App {
         newest().filter(|t| t.is_unfinished()).chain(newest().filter(|t| !t.is_unfinished()).take(RECENT))
     }
 
-    /// Look which downloads have pages. Not for `view`, as it asks the file system.
-    pub fn find_peekable(&mut self) {
-        self.peekable = self.listed().filter(|t| peek::files(t).is_ok()).map(|t| t.id).collect();
+    /// Look which downloads have pages, if that may have changed. Off this thread, as the drive
+    /// may sleep, and one look at a time, so that they do not pile up if it never answers.
+    pub fn find_peekable(&mut self) -> Task<Message> {
+        if self.looking || !std::mem::take(&mut self.files_changed) {
+            return Task::none();
+        }
+        let files: Vec<_> = self.listed().filter_map(|t| Some((t.id, peek::files(t).ok()?))).collect();
+        self.looking = true;
+        Task::future(async move {
+            let look =
+                move || files.into_iter().filter(|(_, files)| files.iter().any(|f| f.is_file())).map(|(id, _)| id).collect();
+            Message::Peekable(spawn_blocking(look).await.unwrap_or_default())
+        })
+    }
+
+    /// The list may have changed during the look, so only what is still finished counts. What
+    /// else changed is then looked at anew.
+    pub fn found_peekable(&mut self, found: HashSet<u64>) {
+        self.looking = false;
+        self.peekable = self.downloads.iter().filter(|t| t.is_finished() && found.contains(&t.id)).map(|t| t.id).collect();
     }
 
     fn notify_download(&mut self, id: u64, ok: bool, synced: Option<bool>) {

@@ -14,6 +14,7 @@ use iced::{Center, ContentFit, Element, Fill, Size, Task, Theme};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use tokio::task::spawn_blocking;
 
 const PAGE: &str = "page";
 const ZOOM_STEP: f32 = 1.25;
@@ -69,7 +70,8 @@ impl Page {
 
 pub struct Viewer {
     title: String,
-    files: Vec<PathBuf>,
+    /// Empty until it is known which are there
+    pub files: Vec<PathBuf>,
     file: usize,
     /// Only answers to this request count
     id: u64,
@@ -168,15 +170,16 @@ pub fn on_key(key: &Key) -> Option<Action> {
 
 impl App {
     pub fn open_peek(&mut self, id: u64) -> Task<Message> {
+        let request = self.next_id();
         let Some(task) = self.downloads.iter().find(|t| t.id == id) else { return Task::none() };
         match peek::files(task) {
             Ok(files) => {
                 let title = task.title.clone();
                 self.peek = Some(Viewer {
                     title,
-                    files,
+                    files: Vec::new(),
                     file: 0,
-                    id: 0,
+                    id: request,
                     book: Book::Opening,
                     index: 0,
                     pages: BTreeMap::new(),
@@ -184,10 +187,27 @@ impl App {
                     fit: Fit::Window,
                     zoom: 1.0,
                 });
-                self.peek_file(0)
+                Task::future(async move {
+                    let result = spawn_blocking(move || peek::present(files)).await.unwrap_or_else(|e| Err(e.into()));
+                    Message::PeekFound { id: request, result }
+                })
             }
             Err(why) => {
                 self.error = Some(why.to_string());
+                Task::none()
+            }
+        }
+    }
+
+    pub fn peek_found(&mut self, id: u64, result: Result<Vec<PathBuf>>) -> Task<Message> {
+        let Some(viewer) = self.peek.as_mut().filter(|v| v.id == id) else { return Task::none() };
+        match result {
+            Ok(files) => {
+                viewer.files = files;
+                self.peek_file(0)
+            }
+            Err(why) => {
+                viewer.book = Book::Failed(why.to_string());
                 Task::none()
             }
         }
