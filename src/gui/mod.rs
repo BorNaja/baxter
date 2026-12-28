@@ -3,7 +3,9 @@
 mod browse;
 mod detail;
 mod downloads;
+mod focus;
 mod keys;
+mod notice;
 mod peek;
 mod quit;
 mod settings;
@@ -22,6 +24,8 @@ use anyhow::{Context, Result};
 use iced::widget::{button, column, container, mouse_area, opaque, row, space, stack, text};
 use iced::{Element, Fill, Size, Subscription, Task, event, keyboard, system, window};
 use state::{Action, App, Message, Setup, View};
+use std::io::ErrorKind;
+use std::path::Path;
 
 /// Open the window, and return once it is closed
 pub fn run() -> Result<()> {
@@ -30,7 +34,15 @@ pub fn run() -> Result<()> {
     if ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"].iter().all(|name| std::env::var_os(name).is_none_or(|v| v.is_empty())) {
         anyhow::bail!("There is no display to open the window on");
     }
-    let (config, warning) = settings();
+    // Two would take the same file names and overwrite each other's comics and settings
+    let _instance = match history::path().map(|path| history::lock_instance(&path)) {
+        Some(Ok(lock)) => Some(lock),
+        Some(Err(e)) if e.kind() == ErrorKind::WouldBlock => return notice::run(),
+        // It cannot be known here; the history says that it is not recorded, if it cannot be locked either
+        Some(Err(_)) | None => None,
+    };
+    let config_path = config::path();
+    let (config, warning) = settings(config_path.as_deref());
     let client = download::http_client()?;
     let mut covers = Covers::new(client.clone());
     if let Some(dir) = config::cache_dir("covers") {
@@ -38,7 +50,7 @@ pub fn run() -> Result<()> {
     }
     let mut vine = ComicVine::new(client.clone());
     vine.cache = comicvine::cache();
-    let setup = Setup { config, config_path: config::path(), client, vine, covers, history: history::path(), warning };
+    let setup = Setup { config, config_path, client, vine, covers, history: history::path(), warning };
     let boot = move || {
         let (app, task) = App::new(setup.clone());
         (app, Task::batch([task, Task::future(told_to_stop()).map(|()| Message::Close)]))
@@ -47,18 +59,21 @@ pub fn run() -> Result<()> {
         .title("baxter")
         .theme(App::theme)
         .subscription(subscription)
-        .window(window::Settings {
-            size: Size::new(1200.0, 820.0),
-            min_size: Some(Size::new(640.0, 480.0)),
-            icon: icon(),
-            #[cfg(target_os = "linux")]
-            platform_specific: window::settings::PlatformSpecific { application_id: "baxter".into(), ..Default::default() },
-            ..Default::default()
-        })
+        .window(window::Settings { size: Size::new(1200.0, 820.0), min_size: Some(Size::new(640.0, 480.0)), ..window_settings() })
         // `App::close` lets the downloads stop first
         .exit_on_close_request(false)
         .run()
         .context("Cannot open the window")
+}
+
+/// What marks a window as one of baxter
+fn window_settings() -> window::Settings {
+    window::Settings {
+        icon: icon(),
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific { application_id: "baxter".into(), ..Default::default() },
+        ..Default::default()
+    }
 }
 
 /// For the title bar on Windows and X11. Wayland and macOS take that of the installed app.
@@ -69,14 +84,15 @@ fn icon() -> Option<window::Icon> {
 }
 
 /// The saved settings, or the defaults and why the file cannot be used
-fn settings() -> (AppConfig, Option<String>) {
-    let Some(path) = config::path() else { return (AppConfig::default(), None) };
-    match config::load(&path) {
+fn settings(path: Option<&Path>) -> (AppConfig, Option<String>) {
+    let Some(path) = path else { return (AppConfig::default(), None) };
+    match config::load(path) {
         Ok(found) => (found.unwrap_or_default(), None),
         Err(e) => {
-            let why = format!("{e:#}");
-            let why = why.lines().next().unwrap_or_default();
-            (AppConfig::default(), Some(format!("Using the default settings, {} is broken: {why}", config::short(&path))))
+            let path = config::short(path);
+            let warning =
+                format!("Using the default settings, as {path} cannot be used: {e:#}. Saving replaces it; the old file is kept.");
+            (AppConfig::default(), Some(warning))
         }
     }
 }
@@ -114,13 +130,12 @@ fn view(app: &App) -> Element<'_, Message> {
         View::Downloads => downloads::view(app),
         View::Settings => settings::view(app),
     };
-    let mut content = column![header(app)];
-    if let Some(error) = &app.error {
+    let config_warning = app.config_warning.as_ref().map(|why| text(why).size(14).into());
+    let error = app.error.as_ref().map(|error| {
         let dismiss = button(text("Dismiss").size(13)).style(theme::secondary).on_press(Action::DismissError);
-        let line = row![text(error).size(14).width(Fill), dismiss].spacing(12).align_y(iced::Center);
-        content = content.push(container(line).padding([8, 20]).width(Fill).style(theme::error_bar));
-    }
-    let base = content.push(page);
+        row![text(error).size(14).width(Fill), dismiss].spacing(12).align_y(iced::Center).into()
+    });
+    let base = column![header(app), error_bar(config_warning), error_bar(error), page];
     let detail = app.detail.as_ref().map(|detail| {
         let panel = container(opaque(detail::view(app, detail))).center(Fill).padding(28).style(theme::scrim);
         opaque(mouse_area(panel).on_press(Action::CloseDetail))
@@ -132,6 +147,14 @@ fn view(app: &App) -> Element<'_, Message> {
     // A stack in any case: without the same root, `base` would lose its scroll position
     let view: Element<'_, Action> = stack(layers.into_iter().flatten()).into();
     view.map(Message::Action)
+}
+
+/// Always there, if empty: the page would lose its focus and scroll position if it moved up
+fn error_bar(line: Option<Element<'_, Action>>) -> Element<'_, Action> {
+    match line {
+        Some(line) => container(line).padding([8, 20]).width(Fill).style(theme::error_bar).into(),
+        None => container(space()).into(),
+    }
 }
 
 fn header(app: &App) -> Element<'_, Action> {

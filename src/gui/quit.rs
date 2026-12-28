@@ -37,7 +37,7 @@ impl App {
                 && let Ok(found) = config::load(path)
             {
                 let saved = found.unwrap_or_else(|| self.config.clone());
-                let _ = config::save(path, &AppConfig { confirm_close_active: false, ..saved });
+                let _ = config::save(path, &AppConfig { confirm_close_active: false, ..saved.clone() }, &saved);
             }
         }
         self.close()

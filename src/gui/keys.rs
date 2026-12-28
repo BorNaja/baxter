@@ -1,7 +1,7 @@
 //! The shortcuts that work everywhere in the window.
 
 use super::state::{Action, App, Message, View};
-use super::{browse, settings::Edit};
+use super::{browse, focus, settings::Edit};
 use iced::advanced::{Clipboard, Layout, Renderer, Shell, Widget, layout, mouse, renderer, widget::Tree};
 use iced::keyboard::{self, Key, Modifiers, key::Code, key::Named, key::Physical};
 use iced::widget::operation;
@@ -42,6 +42,8 @@ pub fn shortcut(key: &Key, physical: Physical, modifiers: Modifiers) -> Option<S
     match key {
         Key::Named(Named::F4) if modifiers.alt() => Some(Shortcut::Quit),
         Key::Named(Named::F5) => Some(Shortcut::Refresh),
+        // It switches windows
+        Key::Named(Named::Tab) if modifiers.alt() => None,
         Key::Named(Named::Tab) if modifiers.shift() => Some(Shortcut::PreviousInput),
         Key::Named(Named::Tab) => Some(Shortcut::NextInput),
         Key::Named(Named::Escape) => Some(Shortcut::Dismiss),
@@ -120,8 +122,8 @@ impl App {
             Shortcut::Dismiss if self.settings.asking => Action::Settings(Edit::KeepAll),
             // The rest is for the view, not for what is under an overlay
             _ if covered => return Task::none(),
-            Shortcut::NextInput => return operation::focus_next(),
-            Shortcut::PreviousInput => return operation::focus_previous(),
+            Shortcut::NextInput => return operation::focus_next().chain(focus::reveal()),
+            Shortcut::PreviousInput => return operation::focus_previous().chain(focus::reveal()),
             Shortcut::Refresh if self.view == View::Browse => Action::ApplyFilters,
             Shortcut::SaveSettings if self.view == View::Settings && self.settings.can_save() => Action::Settings(Edit::Save),
             Shortcut::Refresh | Shortcut::SaveSettings | Shortcut::Dismiss => return Task::none(),
