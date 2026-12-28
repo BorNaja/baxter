@@ -96,8 +96,8 @@ fn config(view: ViewMode) -> AppConfig {
 
 #[test]
 fn the_title_has_the_name_and_version() {
-    let version = super::NAME_AND_VERSION.strip_prefix("baxter v");
-    assert_eq!(version, Some(env!("CARGO_PKG_VERSION")));
+    let version = super::NAME_AND_VERSION.strip_prefix("baxter ");
+    assert_eq!(version, Some(env!("BAXTER_VERSION")));
 }
 
 #[test]

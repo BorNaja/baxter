@@ -6,7 +6,9 @@ main() {
     dir=$(cd "$(dirname "$0")" && pwd)
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    git clone --quiet --depth 1 https://github.com/BorNaja/baxter "$tmp/repo"
+    git clone --quiet --filter=blob:none https://github.com/BorNaja/baxter "$tmp/repo"
+    # The build cannot ask git: this folder has no history, or that of an older commit
+    version=$(git -C "$tmp/repo" describe --tags --always)
     # Copying it would replace this folder's own history, if it has one
     rm -rf "$tmp/repo/.git"
 
@@ -30,7 +32,7 @@ main() {
     cp -a "$tmp/repo/." "$dir/"
     echo "Updated. The folder as it was is in $backup"
     # Also puts the new menu entry and icon in place
-    "$dir/install.sh"
+    BAXTER_VERSION=$version "$dir/install.sh"
 }
 
 # One line after a function: the shell has read it all before this file is overwritten
