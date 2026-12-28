@@ -8,7 +8,6 @@ use crate::naming::{self, has_extension};
 use crate::process;
 use anyhow::{Context, anyhow};
 use std::collections::HashSet;
-use std::env::consts::EXE_EXTENSION;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -42,17 +41,14 @@ impl Extractor {
         }
     }
 
-    /// The first one on the `PATH`
+    /// The first one that is installed
     pub fn find() -> Option<Self> {
-        let path = std::env::var_os("PATH")?;
-        [Extractor::Unrar, Extractor::SevenZip, Extractor::Bsdtar]
-            .into_iter()
-            .find(|e| std::env::split_paths(&path).any(|dir| dir.join(e.name()).with_extension(EXE_EXTENSION).is_file()))
+        [Extractor::Unrar, Extractor::SevenZip, Extractor::Bsdtar].into_iter().find(|e| process::find(e.name()).is_some())
     }
 
     /// Extract `file` into `dir`. Both paths are absolute, so neither reads as a switch.
     fn command(self, file: &Path, dir: &Path) -> Command {
-        let mut command = Command::new(self.name());
+        let mut command = Command::new(process::program(self.name()));
         match self {
             // "-p-" and no input, so that an encrypted file fails instead of asking
             Extractor::Unrar => command.args(["x", "-idq", "-o+", "-p-", "-y", "--"]).arg(file).arg(dir.join("")),

@@ -93,6 +93,11 @@ fn config(view: ViewMode) -> AppConfig {
 }
 
 #[test]
+fn the_window_has_an_icon() {
+    assert!(super::icon().is_some());
+}
+
+#[test]
 fn pages_turn_and_late_answers_are_ignored() {
     let dir = temp_dir();
     let mut a = app(&dir, config(ViewMode::Grid));
