@@ -313,8 +313,16 @@ fn a_retry_uses_the_settings_as_they_are_now() {
     assert_eq!((task.options.book.as_deref(), task.meta.volume_id), (Some("Saga #1 (2012)"), Some(7)));
     assert!(task.options.resumable && task.options.resume.as_ref().is_some_and(|r| r.part == staged));
 
-    // Staged in a download directory that is no longer used
-    let elsewhere = new.join("baxter-1-1/a.part");
+    // Staged where the new settings do not, but still there
+    let old = dir.join("old/baxter-1-2/a.part");
+    fail(&mut a, &old);
+    act(&mut a, Action::Retry(id));
+    let task = &a.downloads[0];
+    assert_eq!((task.options.resume.as_ref().map(|r| &r.part), task.bytes_downloaded), (Some(&old), 3));
+    assert_eq!(task.options.config.staging_dir, dir.join("old").to_str().unwrap());
+
+    // Not in a directory that baxter would have made
+    let elsewhere = new.join("baxter-comics/a.part");
     fail(&mut a, &elsewhere);
     a.config.output_dir = dir.to_str().unwrap().into();
     act(&mut a, Action::Retry(id));
@@ -322,6 +330,42 @@ fn a_retry_uses_the_settings_as_they_are_now() {
     assert!(!elsewhere.exists());
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_partial_file_in_an_earlier_staging_directory_is_gone_on_with() {
+    // Where it is, whether it is gone at the next start, and whether that goes on with it
+    for (work, gone, found) in [("baxter-1-0", false, true), ("baxter-1-0", true, false), ("baxter-comics", false, false)] {
+        let dir = temp_dir();
+        let mut a = downloading(&dir, AppConfig::default());
+        let (id, old, current) = (a.downloads[0].id, dir.join("old"), a.config.staging_dir.clone());
+        let part = old.join(work).join("a.part");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, "123").unwrap();
+        let resume = Resume { part: part.clone(), url: "u".into(), total: 9 };
+        let _ = a.update(Message::Download { id, event: DownloadEvent::Started { resume, offset: 0 } });
+        drop(a);
+        if gone {
+            std::fs::remove_dir_all(&old).unwrap();
+        }
+
+        let mut a = app(&dir, AppConfig::default());
+        let task = &a.downloads[0];
+        assert_eq!(task.status, DownloadStatus::Downloading, "{work} {gone}");
+        assert_eq!(task.options.resume.as_ref().map(|r| &r.part), found.then_some(&part), "{work} {gone}");
+        assert_eq!(task.bytes_downloaded, if found { 3 } else { 0 });
+        let staging = if found { old.to_str().unwrap() } else { &current };
+        assert_eq!((task.options.config.staging_dir.as_str(), &a.config.staging_dir), (staging, &current));
+        if found {
+            assert!(task.options.resume.as_ref().unwrap().fits(&task.options.config));
+            // So it can also be removed
+            a.active.clear();
+            act(&mut a, Action::Cancel(id));
+            assert!(!part.exists());
+        }
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]

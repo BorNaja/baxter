@@ -416,7 +416,10 @@ impl App {
         }
         self.ledger = Ledger::new(&self.history.entries);
         self.mark_owned();
-        self.find_peekable();
+        // Nothing shows them any more, and a drive that does not answer would keep the window open
+        if !self.closing {
+            self.find_peekable();
+        }
     }
 
     /// Komga says before the history
@@ -515,7 +518,9 @@ impl App {
                 self.finish_sync(id, result);
                 Task::none()
             }
-            Message::ShutdownTimeout => iced::exit(),
+            // Not `iced::exit`, which waits for a copy to a drive that may never answer. What was
+            // downloaded is still in staging, and the history knows of it.
+            Message::ShutdownTimeout => std::process::exit(0),
             _ => Task::none(),
         }
     }

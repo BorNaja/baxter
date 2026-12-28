@@ -8,6 +8,7 @@ use crate::naming::{self, has_extension};
 use crate::process;
 use anyhow::{Context, anyhow};
 use std::collections::HashSet;
+use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -211,7 +212,7 @@ fn identify(file: &Path, verify: bool) -> Result<(PathBuf, Option<String>), Fail
     if has_extension(file, &[extension]) {
         return kept;
     }
-    let moved = move_unique(file, &file.with_extension(extension))?;
+    let moved = move_unique(file, &file.with_extension(extension), &|| false)?;
     let note = (extension != "cbz").then(|| format!("saved as .{extension}: it is a {}", found.name()));
     Ok((moved, note))
 }
@@ -294,7 +295,7 @@ fn run(
 
 /// Every plain file under `dir`, sorted. Symlinks are left out, so nothing
 /// outside `dir` is ever read.
-fn files_under(dir: &Path) -> io::Result<Vec<PathBuf>> {
+pub fn files_under(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -351,7 +352,7 @@ fn pack(dir: &Path, to: &Path, cancelled: &impl Fn() -> bool) -> Result<Option<S
 
 fn move_into(file: &Path, folder: &Path, name: &Path) -> Result<Placed, Failure> {
     fs::create_dir_all(folder)?;
-    let moved = move_unique(file, &folder.join(name))?;
+    let moved = move_unique(file, &folder.join(name), &|| false)?;
     let name = moved.file_name().unwrap_or_default();
     Ok(Placed {
         folder: folder.to_path_buf(),
@@ -420,7 +421,7 @@ fn unpack(
     fs::create_dir(&staging)?;
     let unpacked = extract(&mut archive, &entries, &staging, rules.clean, limit, cancelled)
         .and_then(|()| prepare_all(&staging, rules, limit, cancelled))
-        .and_then(|(note, damaged)| Ok((note, damaged, merge(&staging, folder)?)));
+        .and_then(|(note, damaged)| Ok((note, damaged, merge(&staging, folder, &|| false)?)));
     drop(archive);
     // Gone already when it was renamed to `folder`
     let _ = fs::remove_dir_all(&staging);
@@ -490,13 +491,7 @@ fn extract(
         if target == staging || !target.starts_with(staging) {
             return Err(Failure::Invalid("unsafe path in zip".into()));
         }
-        let mut entry = archive.by_index(*index).map_err(|e| match e {
-            // A good zip that this app cannot read is worth keeping
-            ZipError::UnsupportedArchive(_) | ZipError::CompressionMethodNotSupported(_) => {
-                Failure::Local(anyhow!("Cannot unpack: {e}"))
-            }
-            e => invalid(e),
-        })?;
+        let mut entry = archive.by_index(*index).map_err(invalid)?;
         fs::create_dir_all(target.parent().unwrap_or(staging))?;
         let mut out = File::create(&target)?;
         loop {
@@ -508,6 +503,7 @@ fn extract(
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if is_unsupported(&e) => return Err(Failure::Local(anyhow!("Cannot unpack: {e}"))),
                 Err(e) => return Err(Failure::Invalid(format!("corrupt zip: {e}"))),
             };
             left = left.checked_sub(n as u64).ok_or_else(|| too_big(limit))?;
@@ -523,16 +519,17 @@ fn extract(
 static NAMING: Mutex<()> = Mutex::new(());
 
 /// Move what is in `from` into `to`, never over a file there. The two may be on
-/// different file systems. Returns where each file is, relative to `to`.
-pub fn merge(from: &Path, to: &Path) -> io::Result<Vec<PathBuf>> {
+/// different file systems. Returns where each file is, relative to `to`. Fails with
+/// `Interrupted` once `stop` says so while a file is copied; those before it stay in `to`.
+pub fn merge(from: &Path, to: &Path, stop: &dyn Fn() -> bool) -> io::Result<Vec<PathBuf>> {
     let _turn = NAMING.lock().unwrap_or_else(PoisonError::into_inner);
     let mut files = Vec::new();
-    merge_in(from, to, Path::new(""), &mut files)?;
+    merge_in(from, to, Path::new(""), &mut files, stop)?;
     files.sort();
     Ok(files)
 }
 
-fn merge_in(from: &Path, to: &Path, relative: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+fn merge_in(from: &Path, to: &Path, relative: &Path, files: &mut Vec<PathBuf>, stop: &dyn Fn() -> bool) -> io::Result<()> {
     if !to.exists() && fs::rename(from, to).is_ok() {
         for file in files_under(to)? {
             files.extend(file.strip_prefix(to).ok().map(|f| relative.join(f)));
@@ -544,24 +541,24 @@ fn merge_in(from: &Path, to: &Path, relative: &Path, files: &mut Vec<PathBuf>) -
         let entry = entry?;
         let target = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
-            merge_in(&entry.path(), &target, &relative.join(entry.file_name()), files)?;
+            merge_in(&entry.path(), &target, &relative.join(entry.file_name()), files, stop)?;
         } else {
-            let moved = settle(&entry.path(), &target)?;
+            let moved = settle(&entry.path(), &target, stop)?;
             files.extend(moved.file_name().map(|name| relative.join(name)));
         }
     }
     Ok(())
 }
 
-/// Move a file to `to`, never over another. Returns where it is.
-pub fn move_unique(from: &Path, to: &Path) -> io::Result<PathBuf> {
+/// Move a file to `to`, never over another. Returns where it is. `stop` is as for [`merge`].
+pub fn move_unique(from: &Path, to: &Path, stop: &dyn Fn() -> bool) -> io::Result<PathBuf> {
     let _turn = NAMING.lock().unwrap_or_else(PoisonError::into_inner);
-    settle(from, to)
+    settle(from, to, stop)
 }
 
 /// `to`, or else "name (2).ext" and so on: the first that is free, or that
 /// holds these very bytes, in which case `from` is only removed
-fn settle(from: &Path, to: &Path) -> io::Result<PathBuf> {
+fn settle(from: &Path, to: &Path, stop: &dyn Fn() -> bool) -> io::Result<PathBuf> {
     let mut candidate = to.to_path_buf();
     for number in 2.. {
         // Also true of a link that leads nowhere
@@ -580,7 +577,7 @@ fn settle(from: &Path, to: &Path) -> io::Result<PathBuf> {
         }
         candidate = to.with_file_name(name);
     }
-    move_file(from, &candidate)?;
+    move_file(from, &candidate, stop)?;
     Ok(candidate)
 }
 
@@ -607,31 +604,66 @@ fn same_content(file: &Path, other: &Path) -> io::Result<bool> {
 }
 
 /// Rename, or copy where a rename cannot go
-fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+fn move_file(from: &Path, to: &Path, stop: &dyn Fn() -> bool) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::OTHER_DEVICE.with_borrow(|other| other.as_ref().is_some_and(|(root, _)| to.starts_with(root))) {
+        return copy_over(from, to, stop);
+    }
     match config::replace(from, to) {
-        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_over(from, to),
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_over(from, to, stop),
         other => other,
     }
 }
 
+/// How much is copied before it is asked whether to stop
+const COPY_STEP: u64 = 4 * 1024 * 1024;
+
 /// Copy under a temporary name first, so that a finished name means a finished file
-fn copy_over(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_over(from: &Path, to: &Path, stop: &dyn Fn() -> bool) -> io::Result<()> {
     // Its own, as two downloads may bring a file of the same name at once
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut name = std::ffi::OsString::from(".");
     name.push(to.file_name().unwrap_or_default());
     name.push(format!(".{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let part = to.with_file_name(name);
-    // `from` is removed next, and closing a copy hides that it could not be written
-    let copied = fs::copy(from, &part).and_then(|_| config::sync_path(&part));
-    if let Err(e) = copied.and_then(|()| config::replace(&part, to)) {
+    let copy = || {
+        let (input, mut output) = (File::open(from)?, File::create(&part)?);
+        loop {
+            if stop() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if io::copy(&mut (&input).take(COPY_STEP), &mut output)? == 0 {
+                break;
+            }
+            // `from` is removed next, and closing a copy hides that it could not be written. Not
+            // only at the end, as a network mount takes in a whole pack before it sends any of it.
+            config::sync(&output)?;
+            #[cfg(test)]
+            tests::OTHER_DEVICE.with_borrow(|other| other.iter().for_each(|(_, copied)| copied(&part)));
+        }
+        output.set_permissions(input.metadata()?.permissions())
+    };
+    if let Err(e) = copy().and_then(|()| config::replace(&part, to)) {
         let _ = fs::remove_file(&part);
         return Err(e);
     }
     fs::remove_file(from)
 }
 
+/// Whether it may be a good zip that this app cannot read, which is worth keeping
+pub fn is_unsupported(error: &(dyn Error + 'static)) -> bool {
+    if let Some(error) = error.downcast_ref() {
+        return matches!(error, ZipError::UnsupportedArchive(_) | ZipError::CompressionMethodNotSupported(_));
+    }
+    // An unknown compression shows only once the entry is read, and then in one of these
+    let inner = error.downcast_ref::<io::Error>().and_then(io::Error::get_ref);
+    inner.is_some_and(|inner| is_unsupported(inner))
+}
+
 fn invalid(error: ZipError) -> Failure {
+    if is_unsupported(&error) {
+        return Failure::Local(anyhow!("Cannot unpack: {error}"));
+    }
     Failure::Invalid(format!("corrupt zip: {error}"))
 }
 
@@ -645,6 +677,14 @@ pub mod tests {
     use std::cell::Cell;
     use std::io::Cursor;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    type Hook = Box<dyn Fn(&Path)>;
+
+    thread_local! {
+        /// A directory that this thread takes for another file system, and what it calls with
+        /// the unfinished copy after each step of copying there
+        pub static OTHER_DEVICE: std::cell::RefCell<Option<(PathBuf, Hook)>> = const { std::cell::RefCell::new(None) };
+    }
 
     /// A zip holding these files
     pub fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -732,7 +772,7 @@ pub mod tests {
         let from = download(&root, "a.cbz", b"1");
         // Nothing can be renamed over a directory
         fs::create_dir(dir.join("taken")).unwrap();
-        assert!(copy_over(&from, &dir.join("taken")).is_err());
+        assert!(copy_over(&from, &dir.join("taken"), &|| false).is_err());
         assert_eq!(fs::read(&from).unwrap(), b"1");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
@@ -947,7 +987,7 @@ pub mod tests {
     fn copy_over_moves_the_file() {
         let (root, dir) = folders();
         let file = download(&dir, "a", b"1");
-        copy_over(&file, &dir.join("b")).unwrap();
+        copy_over(&file, &dir.join("b"), &|| false).unwrap();
         assert_eq!(files_in(&dir), [("b".to_string(), b"1".to_vec())]);
         fs::remove_dir_all(root).unwrap();
     }

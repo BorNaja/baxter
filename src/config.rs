@@ -453,6 +453,15 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+/// [`replace`] what is at `to`, which is first moved to `spare`, if given
+pub fn replace_sparing(from: &Path, to: &Path, spare: Option<&Path>) -> io::Result<()> {
+    let Some(spare) = spare else { return replace(from, to) };
+    replace(to, spare)?;
+    replace(from, to).inspect_err(|_| {
+        let _ = replace(spare, to);
+    })
+}
+
 /// Wait until `file` is on disk. A network mount may only now say that it is full.
 pub fn sync(file: &File) -> io::Result<()> {
     match file.sync_all() {

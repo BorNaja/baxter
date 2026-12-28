@@ -86,7 +86,7 @@ impl App {
             let mut task = entry.task();
             let mut options = self.options_for(&task.url, entry.destination.clone(), entry.subfolder.clone());
             options.book.clone_from(&entry.book);
-            options.resume = entry.resume();
+            options.resume = entry.resume().and_then(|r| r.recover(&mut options.config));
             if task.status == DownloadStatus::Pending {
                 task.bytes_downloaded = options.resume.as_ref().and_then(|r| r.part.metadata().ok()).map_or(0, |m| m.len());
                 task.error = None;
@@ -187,7 +187,7 @@ impl App {
     }
 
     /// Queue a download that failed or was cancelled again, with the settings as they are
-    /// now. A partial file that is still there, where they would put it, is gone on with.
+    /// now, but for the staging directory if there is a partial file to go on with elsewhere.
     pub fn retry(&mut self, id: u64) -> Task<Message> {
         let Some(index) = self.downloads.iter().position(|t| t.id == id && t.can_retry() && self.has_stopped(t)) else {
             return Task::none();
@@ -195,7 +195,7 @@ impl App {
         let old = &self.downloads[index];
         let mut options = self.options_for(&old.url, self.config.output_dir.clone(), old.options.folder.clone());
         options.book.clone_from(&old.options.book);
-        options.resume = old.options.resume.clone().filter(|r| r.fits(&options.config));
+        options.resume = old.options.resume.clone().and_then(|r| r.recover(&mut options.config));
         let task = &mut self.downloads[index];
         if options.resume.is_none() {
             // It would be left where nothing looks for it

@@ -58,8 +58,9 @@ pub fn xml(meta: &MergedMetadata) -> String {
 }
 
 /// Add `xml` to the `.cbz` at `path`, unless it has a `ComicInfo.xml` already.
-/// Returns whether it was added. The file is replaced as a whole or left alone.
-pub fn inject(path: &Path, xml: &str) -> Result<bool> {
+/// Returns whether it was added. The file is replaced as a whole or left alone. Before it
+/// is replaced, the original is moved to `spare`, if given.
+pub fn inject(path: &Path, xml: &str, spare: Option<&Path>) -> Result<bool> {
     let mut archive = ZipArchive::new(File::open(path)?).context("Not a zip")?;
     for index in 0..archive.len() {
         let entry = archive.by_index_raw(index)?;
@@ -82,7 +83,7 @@ pub fn inject(path: &Path, xml: &str) -> Result<bool> {
     };
     let written = write();
     drop(archive);
-    let written = written.and_then(|()| Ok(config::replace(&temp, path)?));
+    let written = written.and_then(|()| Ok(config::replace_sparing(&temp, path, spare)?));
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -121,16 +122,16 @@ mod tests {
         let dir = temp_dir();
         let path = dir.join("a.cbz");
         fs::write(&path, zip_of(&[("1.jpg", b"page")])).unwrap();
-        assert!(inject(&path, "<ComicInfo/>").unwrap());
+        assert!(inject(&path, "<ComicInfo/>", None).unwrap());
         assert_eq!(read(&path, NAME).unwrap(), "<ComicInfo/>");
         assert_eq!(read(&path, "1.jpg").unwrap(), "page");
 
         let before = fs::read(&path).unwrap();
-        assert!(!inject(&path, "other").unwrap());
+        assert!(!inject(&path, "other", None).unwrap());
         assert_eq!(fs::read(&path).unwrap(), before);
 
         fs::write(&path, "not a zip").unwrap();
-        assert!(inject(&path, "x").is_err());
+        assert!(inject(&path, "x", None).is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -143,7 +144,7 @@ mod tests {
         fs::write(&path, &zip).unwrap();
         // In the way of the temporary file, which is made beside the archive
         fs::create_dir(dir.join("a.tagging")).unwrap();
-        assert!(inject(&path, "x").is_err());
+        assert!(inject(&path, "x", None).is_err());
         assert_eq!(fs::read(&path).unwrap(), zip);
         fs::remove_dir_all(dir).unwrap();
     }

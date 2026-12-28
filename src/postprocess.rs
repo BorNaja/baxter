@@ -1,7 +1,7 @@
 //! What is done to a `.cbz` before it is tagged and synced: junk stripped,
 //! pages optionally made smaller, and all of it verified.
 
-use crate::archive::Failure;
+use crate::archive::{self, Failure};
 use crate::cbz::{self, Cbz};
 use crate::config::{self, AppConfig, PageFormat};
 use anyhow::{Result, bail};
@@ -14,7 +14,8 @@ use std::path::Path;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 /// Treat the `.cbz` at `path` as `config` says. Returns why it was left as it
-/// was, or fails if it does not pass verification. Before it is replaced, the
+/// was, or fails if it does not pass verification: as `Local` if it may be good, but
+/// cannot be read here. Before it is replaced, the
 /// original is moved to `spare`, if given.
 pub fn process(
     path: &Path,
@@ -43,6 +44,7 @@ pub fn process(
     }
     match verified {
         Ok(()) => Ok(note),
+        Err(e) if e.chain().any(archive::is_unsupported) => Err(Failure::Local(e.context(format!("cannot check {name}")))),
         Err(e) => Err(Failure::Invalid(format!("corrupt archive {name}: {e:#}"))),
     }
 }
@@ -193,14 +195,7 @@ fn rewrite(
     };
     let written = write();
     drop(archive);
-    let replace = || {
-        let Some(spare) = spare else { return config::replace(&temp, path) };
-        config::replace(path, spare)?;
-        config::replace(&temp, path).inspect_err(|_| {
-            let _ = config::replace(spare, path);
-        })
-    };
-    let replaced = written.and_then(|changed| if changed { Ok(replace()?) } else { Ok(()) });
+    let replaced = written.and_then(|changed| if changed { Ok(config::replace_sparing(&temp, path, spare)?) } else { Ok(()) });
     // Gone already when it replaced the file
     let _ = fs::remove_file(&temp);
     replaced
@@ -303,6 +298,18 @@ mod tests {
         let config = AppConfig { optimize_images: true, ..AppConfig::default() };
         assert_eq!(process(&path, &config, None, &|| false).unwrap(), None);
         assert_eq!(fs::read(&path).unwrap(), zip);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_compression_that_is_not_supported_is_no_corruption() {
+        let dir = temp_dir();
+        let path = dir.join("a.cbz");
+        let bzip2 = include_bytes!("../tests/fixtures/bzip2.cbz");
+        fs::write(&path, bzip2).unwrap();
+        let failure = process(&path, &AppConfig::default(), None, &|| false).unwrap_err();
+        assert!(matches!(&failure, Failure::Local(e) if format!("{e:#}").contains("not supported")), "{failure:?}");
+        assert_eq!(fs::read(&path).unwrap(), bzip2);
         fs::remove_dir_all(dir).unwrap();
     }
 

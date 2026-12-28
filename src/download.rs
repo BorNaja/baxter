@@ -3,7 +3,7 @@ use crate::comicinfo;
 use crate::comicvine::{self, ComicVine, ComicVineMatch, Confidence, ParsedTitle};
 use crate::config::{self, AppConfig};
 use crate::container;
-use crate::history::{Entry, Metadata};
+use crate::history::{Entry, Metadata, State};
 use crate::naming::{self, has_extension, safe_filename};
 use crate::postprocess;
 use crate::rsync::SyncState;
@@ -146,6 +146,24 @@ impl Resume {
     /// Whether a download with these settings can go on with it
     pub fn fits(&self, config: &AppConfig) -> bool {
         self.staged(config).is_some() && self.part.is_file()
+    }
+
+    /// For a later session: if other directories are used by now, `config` gets the staging
+    /// directory that the partial file is in. None if there is no going on with it there.
+    pub fn recover(self, config: &mut AppConfig) -> Option<Self> {
+        if self.fits(config) {
+            return Some(self);
+        }
+        let dir = self.part.parent()?;
+        let staging_dir = dir.parent()?.to_str()?.to_string();
+        let moved = AppConfig { staging_dir, ..config.clone() };
+        // Stricter than `staged`, as nothing but the history says that this directory is ours
+        let own = is_work_dir(dir.file_name()?.to_str()?) && self.fits(&moved);
+        if !own || File::options().append(true).open(&self.part).is_err() {
+            return None;
+        }
+        *config = moved;
+        Some(self)
     }
 
     /// Remove the partial file, and its staging directory
@@ -649,8 +667,10 @@ async fn try_mirrors(
         mirrors.iter().filter(|m| m.source_type == SourceType::External).map(|m| (m.label.as_str(), m.url.clone())).collect();
 
     let mut direct: Vec<_> = mirrors.iter().enumerate().filter(|(_, m)| m.source_type == SourceType::Direct).collect();
-    // Whether every one of them could not be reached, or broke off
+    // Whether every one of them could not be reached, or broke off, and whether that is so
+    // of the one the partial file came from
     let mut offline = !direct.is_empty();
+    let mut source_offline = None;
     // The mirror the partial file came from goes first
     if let Some(resume) = &*resume {
         direct.sort_by_key(|(_, m)| m.url != resume.url);
@@ -669,6 +689,9 @@ async fn try_mirrors(
             Attempt::Cancelled => return Ok(Outcome::Cancelled),
             Attempt::Failed(Failure { reason, browser_url, offline: unreachable }) => {
                 offline &= unreachable;
+                if resume.as_ref().is_some_and(|r| r.url == mirror.url) {
+                    source_offline = Some(unreachable);
+                }
                 failures.push(format!("{}: {reason}", mirror.label));
                 update(MirrorState::Failed(reason));
                 if let Some(url) = browser_url.map(String::from)
@@ -682,7 +705,9 @@ async fn try_mirrors(
     if is_cancelled(&mut cancel) {
         return Ok(Outcome::Cancelled);
     }
-    if let Some(partial) = resume.take_if(|_| !(options.resumable && offline)) {
+    // Another one that is gone says nothing about it
+    let later = options.resumable && source_offline.unwrap_or(offline);
+    if let Some(partial) = resume.take_if(|_| !later) {
         partial.discard(&options.config);
     }
 
@@ -760,21 +785,22 @@ fn hold(dir: &Path) -> std::io::Result<File> {
     })
 }
 
+/// Whether [`Staging::create`] gives such names. The user may have a "baxter-comics".
+fn is_work_dir(name: &str) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix("baxter-").and_then(|n| n.split_once('-')).is_some_and(|(pid, n)| number(pid) && number(n))
+}
+
 /// Remove the staging directories that a killed baxter left. Those stay that a process
 /// works in, that hold a partial file one of `entries` goes on with, or that an earlier
 /// version said it kept a comic in; now such a one is renamed to `kept-`. `entries` must
 /// be all there are, with the history locked.
 pub fn sweep(config: &AppConfig, entries: &[Entry]) {
-    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    entries.iter().filter(|e| e.state != State::Cancelled).for_each(restore);
     for root in [config.staging_root(), config.output_path()] {
         for dir in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let name = dir.file_name();
-            // The output directory is the user's, who may have a "baxter-comics" there
-            let Some(text) = name.to_str().filter(|n| {
-                n.strip_prefix("baxter-").and_then(|n| n.split_once('-')).is_some_and(|(pid, n)| number(pid) && number(n))
-            }) else {
-                continue;
-            };
+            let Some(text) = name.to_str().filter(|n| is_work_dir(n)) else { continue };
             let used = entries.iter().any(|e| {
                 e.resume().is_some_and(|r| r.part.parent().and_then(Path::file_name) == Some(&name))
                     || e.error.as_ref().is_some_and(|why| why.contains(text))
@@ -786,6 +812,39 @@ pub fn sweep(config: &AppConfig, entries: &[Entry]) {
                 let _ = std::fs::remove_dir_all(dir.path());
             }
         }
+    }
+}
+
+/// Bring the staging directory of a download back to only its partial file, if baxter ended
+/// while it worked on the whole one. That may have another name by then.
+fn restore(entry: &Entry) {
+    let Some((part, dir)) = entry.part.as_deref().and_then(|part| Some((part, part.parent()?))) else { return };
+    let own = dir.file_name().and_then(|name| name.to_str()).is_some_and(is_work_dir);
+    if !own || part.extension().is_none_or(|e| e != "part") {
+        return;
+    }
+    let Ok(_held) = hold(dir) else { return };
+    if !part.is_file() && entry.total_bytes > 0 {
+        let files = archive::files_under(dir).unwrap_or_default();
+        let whole = files.iter().find(|f| f.metadata().is_ok_and(|m| m.len() == entry.total_bytes));
+        if let Some(whole) = whole {
+            let _ = config::replace(whole, part);
+        }
+    }
+    if part.is_file() {
+        clear_beside(dir, part);
+    }
+}
+
+/// Remove all in a staging directory but the partial file: the next run would take its own
+/// half-done files there for other comics
+fn clear_beside(dir: &Path, part: &Path) {
+    let kept = |e: &std::fs::DirEntry| e.path() == part || e.file_name() == LOCK;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| !kept(e)) {
+        let _ = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
+            _ => std::fs::remove_file(entry.path()),
+        };
     }
 }
 
@@ -827,14 +886,7 @@ impl Staging {
             self.keep_part();
         }
         if self.keep {
-            // Else the next run would find its own half-done files here
-            let kept = |e: &std::fs::DirEntry| e.path() == self.part || e.file_name() == LOCK;
-            for entry in std::fs::read_dir(&self.path).into_iter().flatten().flatten().filter(|e| !kept(e)) {
-                let _ = match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
-                    _ => std::fs::remove_file(entry.path()),
-                };
-            }
+            clear_beside(&self.path, &self.part);
         }
     }
 
@@ -949,6 +1001,8 @@ async fn try_mirror(
         stopped => stopped,
     };
     match &written {
+        // Only now is it known how long the whole is, which `restore` tells it by
+        Ok(Some(size)) if total == 0 => report(DownloadEvent::Started { resume: Resume { total: *size, ..from }, offset: *size }),
         Ok(Some(_)) => {}
         Ok(None) => staging.cancelled(&temp_path),
         // The connection broke, but what came through is good: the next mirror may go on
@@ -1075,7 +1129,7 @@ async fn place(
 /// Place `file` into the folder of that name in the output directory, or into
 /// the output directory itself if `folder` is empty, by way of `staging`. A
 /// download that cannot be placed is kept, and the error says where. The original
-/// stays whole until all is done, for when the app quits meanwhile.
+/// stays whole until all is done, the move out of staging too, for when the app quits meanwhile.
 fn put_away(
     file: &Path,
     config: &AppConfig,
@@ -1090,6 +1144,8 @@ fn put_away(
     // In staging always a folder of its own: the staging directory itself is private
     let inner = if folder.is_empty() { stem } else { folder };
     let part = staging.part.clone();
+    // Where the download is, should it have to be kept
+    let mut stuck = file.to_path_buf();
     // On disk before it can count as finished. The file is closed by the end of this.
     let stored = config::sync_path(file).map_err(archive::Failure::from);
     let mut placed = stored
@@ -1101,48 +1157,87 @@ fn put_away(
                 let book = placed.folder.join(name);
                 // That of a pack or a converted `.cbr` is at `part` already
                 let spare = Some(part.as_path()).filter(|part| placed.book.is_some() && !part.exists());
-                let processed = postprocess::process(&book, config, spare, &cancelled).inspect_err(|_| {
-                    if spare.is_some_and(|spare| !spare.exists()) {
-                        let _ = config::replace(&book, &part);
-                    }
-                });
-                match processed {
+                match postprocess::process(&book, config, spare, &cancelled) {
                     Ok(note) => placed.note = placed.note.take().or(note),
                     // The rest of a pack may be good
                     Err(archive::Failure::Invalid(why)) if placed.book.is_none() => placed.damaged.push((name.clone(), why)),
-                    Err(other) => return Err(other),
+                    Err(archive::Failure::Local(e)) if placed.book.is_none() => {
+                        placed.note = placed.note.take().or_else(|| Some(format!("{e:#}")));
+                    }
+                    Err(failure) => {
+                        if let archive::Failure::Local(_) = failure {
+                            stuck = book;
+                        } else if spare.is_some_and(|spare| !spare.exists()) {
+                            let _ = config::replace(&book, &part);
+                        }
+                        return Err(failure);
+                    }
                 }
             }
         }
         report_damaged(placed)
     });
-    if let Err(archive::Failure::Cancelled) = placed {
-        staging.cancelled(file);
-    } else {
-        // Broken, or no longer needed
-        let _ = std::fs::remove_file(&part);
+    match placed {
+        Ok(_) => {}
+        // Kept elsewhere, but not yet
+        Err(archive::Failure::Local(_)) => {}
+        Err(archive::Failure::Cancelled) => staging.cancelled(file),
+        Err(archive::Failure::Invalid(_)) => {
+            let _ = std::fs::remove_file(&part);
+        }
     }
     if let (Ok(placed), Some(xml)) = (&mut placed, xml) {
         let book = placed.book.as_ref().map(|name| placed.folder.join(name));
         if let Some(book) = book.filter(|b| has_extension(b, &["cbz"]))
-            && let Err(e) = comicinfo::inject(&book, xml)
+            && let Err(e) = comicinfo::inject(&book, xml, Some(part.as_path()).filter(|part| !part.exists()))
         {
             placed.note = Some(format!("no ComicInfo.xml: {e:#}"));
         }
     }
     let kept = |path: &Path| format!("Kept {}", path.display());
+    let quit = staging.keep_partial.clone();
+    let quitting = || quit.load(Ordering::Relaxed);
     match placed {
-        Ok(placed) => match archive::merge(&placed.folder, &target) {
-            Ok(files) => Ok(archive::Placed { folder: target, files, ..placed }),
-            Err(e) => {
-                let e = anyhow::Error::new(e).context(kept(&staging.keep_comic(&placed.folder)));
-                Err(archive::Failure::Local(e))
+        Ok(placed) => {
+            // A comic that nothing was changed in is itself the original. It may be at `part`
+            // already, if it could not be tagged and then not be moved back either.
+            let book = placed.book.as_ref().map(|name| placed.folder.join(name));
+            let original = book.filter(|book| match part.exists() {
+                true => !book.exists(),
+                false => config::replace(book, &part).is_ok(),
+            });
+            let merged = match &original {
+                Some(book) => std::fs::create_dir_all(&target)
+                    .and_then(|()| archive::move_unique(&part, &target.join(book.file_name().unwrap_or_default()), &quitting))
+                    .map(|at| at.file_name().map(PathBuf::from).into_iter().collect()),
+                None => archive::merge(&placed.folder, &target, &quitting),
+            };
+            match merged {
+                Ok(files) => {
+                    let _ = std::fs::remove_file(&part);
+                    Ok(archive::Placed { folder: target, files, ..placed })
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted && quitting() => {
+                    staging.cancelled(file);
+                    Err(archive::Failure::Cancelled)
+                }
+                Err(e) => {
+                    // Only the finished comic is kept
+                    let _ = match &original {
+                        Some(book) => config::replace(&part, book),
+                        None => std::fs::remove_file(&part),
+                    };
+                    let e = anyhow::Error::new(e).context(kept(&staging.keep_comic(&placed.folder)));
+                    Err(archive::Failure::Local(e))
+                }
             }
-        },
+        }
         Err(archive::Failure::Local(e)) => {
             // Out of staging, to where it can be found
-            let out = output.join(file.file_name().unwrap_or_default());
-            let at = archive::move_unique(file, &out).unwrap_or_else(|_| staging.keep_comic(file));
+            let out = output.join(stuck.file_name().unwrap_or_default());
+            let moved = archive::move_unique(&stuck, &out, &quitting);
+            let _ = std::fs::remove_file(&part);
+            let at = moved.unwrap_or_else(|_| staging.keep_comic(&stuck));
             Err(archive::Failure::Local(e.context(kept(&at))))
         }
         Err(other) => Err(other),
@@ -2051,6 +2146,174 @@ pub mod tests {
         }
     }
 
+    /// Ended before the original was back at its partial file, or with what was made of it beside that
+    #[test]
+    fn a_start_finds_the_download_that_was_worked_on() {
+        let root = temp_dir();
+        let config = staged_in(&root, true).config;
+        // The second is where an earlier setting staged
+        for (n, stage) in ["stage", "old"].into_iter().enumerate() {
+            for (m, (whole, state, kept)) in [
+                ("a.cbz", State::Downloading, true),
+                ("a/a.cbz", State::Downloading, true),
+                ("a.part", State::Downloading, true),
+                ("a.cbz", State::Cancelled, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let dir = root.join(stage).join(format!("baxter-{n}-{m}"));
+                std::fs::create_dir_all(dir.join("a")).unwrap();
+                std::fs::write(dir.join("a/half.cbz"), "made").unwrap();
+                std::fs::write(dir.join(whole), "original").unwrap();
+                let part = dir.join("a.part");
+                let entry = Entry { part: Some(part.clone()), total_bytes: 8, state, ..Entry::default() };
+                sweep(&config, std::slice::from_ref(&entry));
+                if kept {
+                    assert_eq!(files_in(&dir), [("a.part".to_string(), b"original".to_vec())], "{stage} {whole}");
+                    assert!(entry.resume().is_some());
+                    std::fs::remove_dir_all(&dir).unwrap();
+                } else {
+                    assert!(!part.exists());
+                }
+            }
+        }
+        // Never in a directory of the user's
+        let theirs = root.join("out/baxter-comics");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("a.part"), "x").unwrap();
+        std::fs::write(theirs.join("b.cbz"), "x").unwrap();
+        sweep(&config, &[Entry { part: Some(theirs.join("a.part")), total_bytes: 1, ..Entry::default() }]);
+        assert_eq!(files_in(&theirs).len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_size_is_known_once_all_is_there() {
+        let root = temp_dir();
+        let (url, _) = serve_routes(&[("/x.cbz", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nPK12345")], None).await;
+        let mirrors =
+            [DownloadMirror { label: "Main Server".into(), url: format!("{url}/x.cbz"), source_type: SourceType::Direct }];
+        let (_cancel, cancelled) = oneshot::channel();
+        let totals = Mutex::new(Vec::new());
+        let report = |event| {
+            if let DownloadEvent::Started { resume, .. } = event {
+                totals.lock().unwrap().push(resume.total);
+            }
+        };
+        let client = http_client().unwrap();
+        let result = download_from_mirrors(&client, &mirrors, "T", &staged_in(&root, true), cancelled, &report).await;
+        assert_eq!((saved_size(result), totals.into_inner().unwrap()), (7, vec![0, 7]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_original_stays_until_an_unreadable_comic_is_moved_out() {
+        let bzip2 = &include_bytes!("../tests/fixtures/bzip2.cbz")[..];
+        let mut zip = zip::ZipWriter::new_append(std::io::Cursor::new(bzip2.to_vec())).unwrap();
+        zip.start_file("Thumbs.db", zip::write::SimpleFileOptions::default()).unwrap();
+        let body = zip.finish().unwrap().into_inner();
+        let root = temp_dir();
+        let options = staged_in(&root, true);
+        let config = AppConfig { verify_archives: true, strip_junk_files: true, ..options.config };
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        let (dir, lock) = Staging::create(&config.staging_root()).unwrap();
+        let (file, part) = (dir.join("a.cbz"), dir.join("a.part"));
+        std::fs::write(&file, &body).unwrap();
+        let staging = Staging { path: dir.clone(), keep: false, part: part.clone(), keep_partial: Arc::default(), lock };
+        let rules = Rules { unzip: true, convert_cbr: true, extractor: None, clean: true, verify: true, spare: None };
+        let copies = Arc::new(AtomicU64::new(0));
+        let seen = copies.clone();
+        let copied = move |_: &Path| {
+            assert_eq!(std::fs::read(&part).unwrap(), body);
+            seen.fetch_add(1, Ordering::Relaxed);
+        };
+        archive::tests::OTHER_DEVICE.set(Some((root.join("out"), Box::new(copied))));
+        let result = put_away(&file, &config, ("a", "a"), rules, staging, None, || false);
+        archive::tests::OTHER_DEVICE.set(None);
+        assert!(matches!(result, Err(archive::Failure::Local(_))), "{result:?}");
+        assert_eq!(copies.load(Ordering::Relaxed), 1);
+        assert!(root.join("out/a.cbz").is_file() && !dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The comics folder is on another file system, and the app quits during the copy to it
+    #[tokio::test]
+    async fn quitting_while_copying_goes_on_without_another_download() {
+        for (name, body) in to_process() {
+            // Quits after this many steps, of one for each comic; 0 never does
+            for (steps, strip, xml) in [
+                (0, true, None),
+                (1, true, Some("<ComicInfo/>")),
+                (1, false, Some("<ComicInfo/>")),
+                (1, false, None),
+                (2, true, None),
+            ] {
+                let case = format!("{name} {steps} {strip} {xml:?}");
+                let root = temp_dir();
+                let mut options = staged_in(&root, true);
+                options.config.verify_archives = true;
+                options.config.strip_junk_files = strip;
+                let (dir, lock) = Staging::create(&options.config.staging_root()).unwrap();
+                let (file, part) = (dir.join(name), dir.join("a.part"));
+                std::fs::write(&file, &body).unwrap();
+                let quit = options.keep_partial.clone();
+                let staging = Staging { path: dir.clone(), keep: false, part: part.clone(), keep_partial: quit.clone(), lock };
+                let rules = Rules { unzip: true, convert_cbr: true, extractor: None, clean: true, verify: true, spare: None };
+                let left = std::cell::Cell::new(steps);
+                let (original, whole) = (part.clone(), body.clone());
+                let copied = move |copy: &Path| {
+                    // Even if the copy never ends, both are there for the next start
+                    assert!(copy.is_file());
+                    assert_eq!(std::fs::read(&original).unwrap(), whole);
+                    left.set(left.get() - 1);
+                    if left.get() == 0 {
+                        quit.store(true, Ordering::Relaxed);
+                    }
+                };
+                archive::tests::OTHER_DEVICE.set(Some((root.join("out"), Box::new(copied))));
+                let result = put_away(&file, &options.config, ("a", "a"), rules, staging, xml, || false);
+                archive::tests::OTHER_DEVICE.set(None);
+                let comics = if name == "a.zip" { 2 } else { 1 };
+                let out = || files_in(&root.join("out"));
+                if steps == 0 || steps > comics {
+                    assert!(result.is_ok(), "{case}: {result:?}");
+                    assert_eq!((out().len(), dir.exists()), (comics as usize, false), "{case}");
+                    std::fs::remove_dir_all(root).unwrap();
+                    continue;
+                }
+                assert!(matches!(result, Err(archive::Failure::Cancelled)), "{case}: {result:?}");
+                // Nothing half-written, and in staging only what was downloaded
+                assert_eq!(out().len(), steps as usize - 1, "{case}");
+                assert_eq!(files_in(&dir), [("a.part".to_string(), body.clone())], "{case}");
+
+                // The next start
+                options.keep_partial = Arc::default();
+                let total = body.len() as u64;
+                let entry = Entry { part: Some(part.clone()), total_bytes: total, ..Entry::default() };
+                sweep(&options.config, std::slice::from_ref(&entry));
+                let whole =
+                    format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n\r\n");
+                let link = format!("/{name}");
+                let (base, requests) = serve_routes(&[(&link, &whole)], None).await;
+                let url = format!("{base}{link}");
+                options.resume = Some(Resume { url: url.clone(), ..entry.resume().unwrap() });
+                let mirrors = [DownloadMirror { label: "Main Server".into(), url, source_type: SourceType::Direct }];
+                let (_cancel, cancelled) = oneshot::channel();
+                let client = http_client().unwrap();
+                let result = download_from_mirrors(&client, &mirrors, "T", &options, cancelled, &|_| ()).await;
+                assert_eq!(saved_size(result), total, "{case}");
+                let requests = requests.lock().unwrap();
+                assert!(requests.len() == 1 && requests[0].contains(&format!("range: bytes={total}-")), "{case}: {requests:?}");
+                // One that was copied before is not there twice
+                let names: Vec<String> = out().into_iter().map(|(name, _)| name).collect();
+                let expected = if comics == 2 { vec!["a/One.cbz", "a/Two.cbz"] } else { vec!["a/a.cbz"] };
+                assert_eq!((names, dir.exists()), (expected.into_iter().map(String::from).collect(), false), "{case}");
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_whole_partial_file_is_not_downloaded_again() {
         let whole = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */7\r\nContent-Length: 4\r\n\r\nnope";
@@ -2492,6 +2755,44 @@ pub mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_comic_that_cannot_be_read_here_is_kept() {
+        let jpg = crate::cbz::tests::page(64, 64, image::ImageFormat::Jpeg);
+        let (good, bzip2) = (zip_of(&[("1.jpg", &jpg)]), include_bytes!("../tests/fixtures/bzip2.cbz"));
+        for staged in [false, true] {
+            let root = temp_dir();
+            let mut options = staged_in(&root, staged);
+            options.config.verify_archives = true;
+            // As a `.cbr` too, which is renamed after its contents
+            for name in ["x.cbz", "y.cbr"] {
+                let mut task = DownloadTask::new(1, "X".into(), "u".into());
+                task.apply(DownloadEvent::Finished(download_with(name, bzip2, &options).await));
+                let kept = root.join("out").join(name).with_extension("cbz");
+                assert_eq!(std::fs::read(&kept).unwrap(), bzip2);
+                let error = task.error.unwrap();
+                assert!(error.starts_with(&format!("Kept {}: ", kept.display())), "{error}");
+                assert!(error.ends_with("1.png: compression method not supported: 12"), "{error}");
+                assert_eq!(task.status, DownloadStatus::Failed);
+            }
+            assert_eq!(leftovers(&root), 2);
+
+            // In a pack, it is only said
+            let pack = zip_of(&[("One.cbz", &good), ("Two.cbz", bzip2)]);
+            let saved = saved(download_with("P.zip", &pack, &options).await);
+            assert!(saved.note.unwrap().starts_with("cannot check Two.cbz: "));
+            assert_eq!(std::fs::read(root.join("out/P/Two.cbz")).unwrap(), bzip2);
+            assert_eq!(leftovers(&root), 3);
+
+            // Nor is a pack corrupt that is compressed so itself
+            let pack = include_bytes!("../tests/fixtures/bzip2.zip");
+            let error = download_with("Q.zip", pack, &options).await.unwrap_err();
+            assert!(format!("{error:#}").contains("Cannot unpack: compression method not supported"), "{error:#}");
+            assert_eq!(std::fs::read(root.join("out/Q.zip")).unwrap(), pack);
+            assert_eq!(leftovers(&root), 4);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     /// Download a comic called `name` with `first` on the first mirror and
     /// `second` on the other. Also returns how many requests were made.
     async fn from_two_mirrors(name: &str, first: &[u8], second: &[u8], options: &DownloadOptions) -> (Result<Outcome>, usize) {
@@ -2779,11 +3080,13 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn a_resumable_download_keeps_its_partial_file_only_without_a_network() {
+    async fn a_resumable_download_keeps_its_partial_file_if_the_network_failed() {
         const MISSING: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
         for staged in [false, true] {
             // An empty answer is a closed connection
-            for (last, resumable, kept) in [(DROPPED, true, 1), ("", true, 1), (MISSING, true, 0), ("", false, 0)] {
+            for (last, resumable, kept) in
+                [(DROPPED, true, 1), ("", true, 1), (MISSING, true, 1), (MISSING, false, 0), ("", false, 0)]
+            {
                 let root = temp_dir();
                 let options = DownloadOptions { resumable, ..staged_in(&root, staged) };
                 assert!(from_mirrors(&[DROPPED, last], &options).await.0.is_err());
@@ -2792,6 +3095,26 @@ pub mod tests {
                 assert!(parts.iter().all(|(name, content)| name.ends_with(".part") && content == b"PK-"));
                 std::fs::remove_dir_all(root).unwrap();
             }
+        }
+        // Only the mirror it came from decides, here in an earlier session
+        for (own, other, kept) in [("", MISSING, true), (MISSING, "", false), (MISSING, MISSING, false)] {
+            let root = temp_dir();
+            let mut options = DownloadOptions { resumable: true, ..staged_in(&root, true) };
+            let part = root.join("stage/baxter-1-0/T.part");
+            std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+            std::fs::write(&part, "PK-").unwrap();
+            let (base, _) = serve_routes(&[("/own", own), ("/other", other)], None).await;
+            options.resume = Some(Resume { part: part.clone(), url: format!("{base}/own"), total: 7 });
+            let mirrors = ["other", "own"].map(|name| DownloadMirror {
+                label: name.into(),
+                url: format!("{base}/{name}"),
+                source_type: SourceType::Direct,
+            });
+            let (_cancel, cancelled) = oneshot::channel();
+            let client = http_client().unwrap();
+            assert!(download_from_mirrors(&client, &mirrors, "T", &options, cancelled, &|_| ()).await.is_err());
+            assert_eq!(part.is_file(), kept, "{own} {other}");
+            std::fs::remove_dir_all(root).unwrap();
         }
         // Also if there are links for a browser, and then a retry goes on with it
         let root = temp_dir();
