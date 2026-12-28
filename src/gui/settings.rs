@@ -378,7 +378,10 @@ pub fn view(app: &App) -> Element<'_, Action> {
         let cards = container(cards).center_x(Fill).padding([4, 20]);
         scrollable(cards).id(focus::SETTINGS).width(Fill).height(Fill).into()
     });
-    column![bar(form), note.width(Fill), cards].into()
+    let version = text(super::NAME_AND_VERSION).size(12).style(theme::muted);
+    // Below the list and not in it, to be in view however far that is scrolled
+    let footer = container(version).center_x(Fill).padding([6, 20]);
+    column![bar(form), note.width(Fill), cards, footer].into()
 }
 
 fn general(form: &SettingsForm) -> Element<'_, Action> {

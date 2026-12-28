@@ -27,6 +27,9 @@ use state::{Action, App, Message, Setup, View};
 use std::io::ErrorKind;
 use std::path::Path;
 
+/// The title of the main window, also shown below the settings
+const NAME_AND_VERSION: &str = concat!("baxter v", env!("CARGO_PKG_VERSION"));
+
 /// Open the window, and return once it is closed
 pub fn run() -> Result<()> {
     // iced would panic
@@ -56,7 +59,7 @@ pub fn run() -> Result<()> {
         (app, Task::batch([task, Task::future(told_to_stop()).map(|()| Message::Close)]))
     };
     iced::application(boot, App::update, view)
-        .title("baxter")
+        .title(NAME_AND_VERSION)
         .theme(App::theme)
         .subscription(subscription)
         .window(window::Settings { size: Size::new(1200.0, 820.0), min_size: Some(Size::new(640.0, 480.0)), ..window_settings() })
