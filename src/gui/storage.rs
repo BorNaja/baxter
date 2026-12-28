@@ -4,10 +4,10 @@
 use super::settings::{Edit, card, line};
 use super::state::{Action, App, Message};
 use super::theme;
-use crate::config::AppConfig;
+use crate::config::{self, AppConfig};
 use crate::download::size;
 use crate::storage::{Store, Usage};
-use iced::widget::{button, row, text};
+use iced::widget::{button, column, row, text};
 use iced::{Center, Element, Fill, Task};
 use std::collections::HashSet;
 use tokio::task::spawn_blocking;
@@ -83,6 +83,20 @@ impl App {
             }
             Item::History | Item::Settings => None,
         }
+    }
+
+    /// Where it is on disk, as shown
+    fn place(&self, item: Item) -> Option<String> {
+        let path = match item {
+            Item::Covers => self.covers.disk().map(|cache| cache.dir),
+            Item::ComicVine => self.comicvine.cache.as_ref().map(|cache| cache.dir.clone()),
+            Item::History => self.history.path().map(Into::into),
+            Item::Leftovers => Some(self.config.staging_root()),
+            Item::Settings => self.config_path.clone(),
+            // Beside those two
+            Item::Backups => None,
+        };
+        path.as_deref().map(config::short)
     }
 
     /// Look at everything anew
@@ -183,9 +197,12 @@ pub fn view(app: &App) -> Element<'_, Action> {
     let act = |label, style: fn(&iced::Theme, button::Status) -> button::Style, edit: Option<Edit>| {
         button(text(label).size(13)).padding([6, 12]).style(style).on_press_maybe(edit.map(Action::Settings))
     };
+    let small = |line| text(line).size(13).wrapping(text::Wrapping::WordOrGlyph);
+    let comics = small(config::short(&app.config.output_path())).into();
+    let comics = line("Comics", "Where downloads go. Never cleared from here", theme::muted, comics);
     card(
         "Storage",
-        Item::ALL.map(|item| {
+        std::iter::once(comics).chain(Item::ALL.map(|item| {
             if app.storage.asking == Some(item) {
                 let answers = row![
                     act("Cancel", theme::secondary, Some(Edit::KeepAll)),
@@ -196,10 +213,10 @@ pub fn view(app: &App) -> Element<'_, Action> {
             let (any, stored) = app.stored(item);
             let label = if item == Item::Settings { "Reset" } else { "Clear" };
             let control = row![
-                text(stored).size(13).style(theme::muted).width(Fill),
+                column![].push(app.place(item).map(small)).push(small(stored).style(theme::muted)).spacing(3).width(Fill),
                 act(label, theme::secondary, any.then_some(Edit::AskClear(item))),
             ];
             line(item.label(), item.hint(), theme::muted, control.spacing(8).align_y(Center).into())
-        }),
+        })),
     )
 }

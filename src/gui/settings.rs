@@ -5,13 +5,12 @@ use super::state::{Action, App, Message};
 use super::storage::{self, Item};
 use super::{focus, theme};
 use crate::config::{self, AppConfig, NotifyMode, PageFormat, ThemeName, ViewMode};
-use crate::{history, notify, rsync};
+use crate::{notify, rsync};
 use iced::widget::{button, column, container, pick_list, responsive, row, scrollable, space, text, text_input, toggler};
 use iced::{Center, Element, Fill, FillPortion, Task, system};
 use reqwest::Url;
 use std::fmt::{self, Display};
 use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -390,7 +389,7 @@ pub fn view(app: &App) -> Element<'_, Action> {
             let right = column![archives(form), sync(form)].spacing(GAP);
             (column![row![left, right].spacing(GAP)], 1400)
         };
-        let cards = cards.push(storage::view(app)).push(paths(app)).spacing(GAP).max_width(most);
+        let cards = cards.push(storage::view(app)).spacing(GAP).max_width(most);
         let cards = container(cards).center_x(Fill).padding([4, 20]);
         scrollable(cards).id(focus::SETTINGS).width(Fill).height(Fill).into()
     });
@@ -539,24 +538,6 @@ fn sync(form: &SettingsForm) -> Element<'_, Action> {
                     .into(),
             ),
             typed(form, Field::ExtraArgs, "Extra arguments", "For rsync, quoted as for a shell", "--bwlimit=2000"),
-        ],
-    )
-}
-
-fn paths(app: &App) -> Element<'_, Action> {
-    let path = |label, path: Option<PathBuf>| {
-        let path = path.map_or_else(|| "None".to_string(), |p| config::short(&p));
-        line(label, "", theme::muted, text(path).size(13).wrapping(text::Wrapping::WordOrGlyph).into())
-    };
-    let folder = |path: Option<PathBuf>| path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-    card(
-        "Paths in use",
-        [
-            path("Settings", app.config_path.clone()),
-            path("Data", folder(history::path())),
-            path("Cache", folder(config::cache_dir("covers"))),
-            path("Staging", Some(app.config.staging_root())),
-            path("Downloads", Some(app.config.output_path())),
         ],
     )
 }
