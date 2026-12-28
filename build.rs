@@ -6,9 +6,9 @@ fn main() {
     #[cfg(windows)]
     winresource::WindowsResource::new()
         .set_icon("assets/baxter.ico")
-        .set("ProductName", "Baxter")
+        .set("ProductName", "baxter")
         // The name that the Task Manager shows
-        .set("FileDescription", "Baxter")
+        .set("FileDescription", "baxter")
         .set("LegalCopyright", "GPL-2.0")
         .compile()
         .expect("cannot add the icon and details to the .exe");

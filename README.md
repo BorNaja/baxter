@@ -10,13 +10,13 @@ From 0.2.0 on, the [releases](https://github.com/BorNaja/baxter/releases) have t
 
 | System | File | |
 |---|---|---|
-| Linux (x86_64, glibc 2.35 or newer) | `.AppImage` | Make it executable with `chmod +x`, then open it |
+| Linux (x86_64, glibc 2.35 or newer) | `.AppImage` | Open it with [Gear Lever](https://github.com/mijorus/gearlever), which adds it to the app menu, or make it executable with `chmod +x` and run it |
 | | `.tar.gz` | The binary, the menu entry and the icons |
-| macOS 11 or newer | `.dmg` | Open it and drag Baxter to Applications |
+| macOS 11 or newer | `.dmg` | Open it and drag baxter to Applications |
 | Windows (x86_64) | `-setup.exe` | Installs for you only, without administrator rights |
 | | `.zip` | The program alone, to run from any folder |
 
-The macOS and Windows packages are not signed with a paid certificate, so the system warns the first time. On macOS, try to open Baxter once, then choose **Open Anyway** in System Settings, Privacy & Security. On Windows, choose **More info**, then **Run anyway**.
+The macOS and Windows packages are not signed with a paid certificate, so the system warns the first time. On macOS, try to open baxter once, then choose **Open Anyway** in System Settings, Privacy & Security. On Windows, choose **More info**, then **Run anyway**.
 
 ### From source
 
@@ -38,7 +38,7 @@ To only build it, run `cargo build --release`. The binary is `target/release/bax
 
 ## Usage
 
-Start Baxter from the menu, or run `baxter`. It needs a display, and Vulkan or OpenGL. Comics are saved to `~/Downloads/Comics` unless set otherwise. Syncing needs `rsync` or a Komga server set up in the settings.
+Start baxter from the menu, or run `baxter`. It needs a display, and Vulkan or OpenGL. Comics are saved to `~/Downloads/Comics` unless set otherwise. Syncing needs `rsync` or a Komga server set up in the settings.
 
 ### Command line and scripts
 

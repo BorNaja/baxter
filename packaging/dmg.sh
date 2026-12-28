@@ -7,7 +7,7 @@ version=$(sh "$root/packaging/version.sh")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-app=$work/image/Baxter.app
+app=$work/image/baxter.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create "$1" "$2" -output "$app/Contents/MacOS/baxter"
 lipo "$app/Contents/MacOS/baxter" -verify_arch arm64 x86_64
@@ -24,16 +24,16 @@ codesign --verify --deep --strict --verbose=2 "$app"
 
 # What the user drags the app to
 ln -s /Applications "$work/image/Applications"
-hdiutil create -volname Baxter -srcfolder "$work/image" -fs HFS+ -format UDZO -ov "$out"
+hdiutil create -volname baxter -srcfolder "$work/image" -fs HFS+ -format UDZO -ov "$out"
 hdiutil verify "$out"
 
 mkdir "$work/mounted"
 hdiutil attach "$out" -readonly -nobrowse -mountpoint "$work/mounted"
 status=0
 {
-    codesign --verify --deep --strict "$work/mounted/Baxter.app" &&
+    codesign --verify --deep --strict "$work/mounted/baxter.app" &&
         [ "$(readlink "$work/mounted/Applications")" = /Applications ] &&
-        [ "$(plutil -extract CFBundleShortVersionString raw "$work/mounted/Baxter.app/Contents/Info.plist")" = "$version" ]
+        [ "$(plutil -extract CFBundleShortVersionString raw "$work/mounted/baxter.app/Contents/Info.plist")" = "$version" ]
 } || status=1
 hdiutil detach "$work/mounted" || hdiutil detach -force "$work/mounted"
 exit $status

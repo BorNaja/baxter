@@ -20,7 +20,7 @@ fetch runtime "$from/type2-runtime/releases/download/20251108/runtime-x86_64" \
     2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 chmod +x "$work/appimagetool"
 
-app=$work/Baxter.AppDir
+app=$work/baxter.AppDir
 install -Dm755 "$bin" "$app/usr/bin/baxter"
 install -Dm644 "$root/LICENSE" "$app/usr/share/licenses/baxter/LICENSE"
 for icon in "$root"/assets/icons/*.png; do

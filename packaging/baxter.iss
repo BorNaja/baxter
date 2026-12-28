@@ -11,19 +11,19 @@
 [Setup]
 ; Never change it: updates and the uninstaller find the app by it
 AppId={{288B5DE0-49C5-4659-B1B7-DA1EE61AB656}
-AppName=Baxter
+AppName=baxter
 AppVersion={#Version}
 AppPublisher=BorNaja
 AppPublisherURL=https://github.com/BorNaja/baxter
 VersionInfoVersion={#Version}
 PrivilegesRequired=lowest
-DefaultDirName={autopf}\Baxter
+DefaultDirName={autopf}\baxter
 DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=..\assets\baxter.ico
 UninstallDisplayIcon={app}\baxter.exe
-UninstallDisplayName=Baxter
+UninstallDisplayName=baxter
 WizardStyle=modern
 SolidCompression=yes
 
@@ -35,8 +35,8 @@ Source: "{#Binary}"; DestDir: "{app}"; DestName: "baxter.exe"; Flags: ignorevers
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Baxter"; Filename: "{app}\baxter.exe"
-Name: "{autodesktop}\Baxter"; Filename: "{app}\baxter.exe"; Tasks: desktopicon
+Name: "{autoprograms}\baxter"; Filename: "{app}\baxter.exe"
+Name: "{autodesktop}\baxter"; Filename: "{app}\baxter.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\baxter.exe"; Description: "{cm:LaunchProgram,Baxter}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\baxter.exe"; Description: "{cm:LaunchProgram,baxter}"; Flags: nowait postinstall skipifsilent
