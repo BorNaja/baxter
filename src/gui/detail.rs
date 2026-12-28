@@ -41,15 +41,6 @@ impl Detail {
             _ => None,
         })
     }
-
-    /// How many downloads the button starts
-    fn chosen(&self) -> usize {
-        match (&self.page, &self.picker) {
-            (_, Some(picker)) => picker.ticked.iter().filter(|t| **t).count(),
-            (Page::Ready(details), None) => details.groups.len(),
-            _ => 0,
-        }
-    }
 }
 
 impl App {
@@ -105,22 +96,60 @@ impl App {
         self.load_covers()
     }
 
+    /// The ticked books that are not on their way already
+    fn books(&self, url: &str, picker: &BookPicker) -> Vec<String> {
+        picker.chosen().into_iter().filter(|book| self.in_progress(url, Some(book)).is_none()).collect()
+    }
+
+    /// How many downloads the button starts
+    fn chosen(&self, detail: &Detail) -> usize {
+        let url = &detail.comic.page_url;
+        match (&detail.page, &detail.picker) {
+            (_, Some(picker)) => self.books(url, picker).len(),
+            // One that waits for a choice is taken over
+            (Page::Ready(_), None) if self.in_progress(url, None).is_some_and(|t| !t.is_choosing()) => 0,
+            (Page::Ready(details), None) => details.groups.len(),
+            _ => 0,
+        }
+    }
+
+    /// Queue the comic at `index` as a whole, unless it is on its way. If its page has several
+    /// books, the download asks for a choice.
+    pub fn queue(&mut self, index: usize) -> Task<Message> {
+        let Some(comic) = self.browse.comics.get(index).cloned() else { return Task::none() };
+        if self.in_progress(&comic.page_url, None).is_some() {
+            return Task::none();
+        }
+        let task = self.new_download(comic);
+        self.downloads.push(task);
+        self.record(&[]);
+        self.start_downloads()
+    }
+
+    fn new_download(&mut self, comic: ComicResult) -> DownloadTask {
+        let (id, ComicResult { title, page_url, .. }) = (self.next_id(), comic);
+        let options = self.options_for(&page_url, self.config.output_dir.clone(), None);
+        DownloadTask::queued(id, title, page_url, options)
+    }
+
     /// Queue the open comic, or its ticked books
     pub fn download(&mut self) -> Task<Message> {
-        let Some(detail) = self.detail.take_if(|d| d.chosen() > 0) else { return Task::none() };
-        // One that was cancelled or removed since is no longer waiting
+        if self.detail.as_ref().is_none_or(|d| self.chosen(d) == 0) {
+            return Task::none();
+        }
+        let Some(detail) = self.detail.take() else { return Task::none() };
+        let books = detail.picker.map(|picker| self.books(&detail.comic.page_url, &picker));
+        // One that was cancelled or removed since is no longer waiting. Opened from the results,
+        // this is also the choice that a download of the same page waits for.
+        let choosing = |t: &DownloadTask| t.is_choosing() && t.url == detail.comic.page_url;
         let waiting = self.downloads.iter().position(|t| Some(t.id) == detail.waiting && t.is_choosing());
-        let page = match waiting {
+        let page = match waiting.or_else(|| self.downloads.iter().position(choosing)) {
             Some(index) => self.downloads.remove(index),
-            None => {
-                let (id, ComicResult { title, page_url, .. }) = (self.next_id(), detail.comic);
-                let options = self.options_for(&page_url, self.config.output_dir.clone(), None);
-                DownloadTask::queued(id, title, page_url, options)
-            }
+            None => self.new_download(detail.comic),
         };
-        match detail.picker {
-            Some(picker) => {
-                let tasks = books::split(&page, picker.chosen(), &mut self.last_id);
+        match books {
+            Some(books) => {
+                let tasks = books::split(&page, books, &mut self.last_id);
                 self.downloads.extend(tasks);
             }
             // The page has a single book by now
@@ -153,7 +182,7 @@ pub fn view<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
     };
     facts = facts.push(comicvine(app, &detail.vine));
     if let Some(picker) = &detail.picker {
-        facts = facts.push(checklist(picker));
+        facts = facts.push(checklist(app, &detail.comic.page_url, picker));
     }
 
     let cover = container(browse::cover(app, detail.cover_url())).width(230).height(350);
@@ -161,12 +190,14 @@ pub fn view<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
     let facts = scrollable(container(facts).padding(iced::padding::right(16))).width(Fill).height(Fill);
     let body = row![cover, facts].spacing(20).height(Fill);
 
-    let label = match (detail.chosen(), &detail.picker) {
+    let chosen = app.chosen(detail);
+    let label = match (chosen, &detail.picker) {
+        (0, None) if app.in_progress(&detail.comic.page_url, None).is_some() => "Already queued".to_string(),
         (0, Some(_)) => "Tick a book to download".to_string(),
         (n, Some(_)) if n > 1 => format!("Download {n} books"),
         _ => "Download".to_string(),
     };
-    let start = (detail.chosen() > 0).then_some(Action::Download);
+    let start = (chosen > 0).then_some(Action::Download);
     let buttons = row![
         space().width(Fill),
         button(text("Close").size(15)).padding([8, 18]).style(theme::secondary).on_press(Action::CloseDetail),
@@ -254,7 +285,7 @@ fn comicvine<'a>(app: &App, state: &'a VineState) -> Element<'a, Action> {
     section.into()
 }
 
-fn checklist(picker: &BookPicker) -> Element<'_, Action> {
+fn checklist<'a>(app: &App, url: &str, picker: &'a BookPicker) -> Element<'a, Action> {
     let all = button(text("All / none").size(12)).padding([3, 10]).style(theme::secondary).on_press(Action::TickAll);
     let title = heading("Books on this page");
     let mut list = column![row![title, all].spacing(12).align_y(Center)].spacing(8);
@@ -264,7 +295,11 @@ fn checklist(picker: &BookPicker) -> Element<'_, Action> {
             under = &group.heading;
             list = list.push(muted(under));
         }
-        let tick = checkbox(*ticked).label(group.name()).text_size(14).on_toggle(move |_| Action::Tick(index));
+        let tick = match app.in_progress(url, Some(&group.title)) {
+            Some(task) => checkbox(false).label(format!("{} – {}", group.name(), browse::progress(task))),
+            None => checkbox(*ticked).label(group.name()).on_toggle(move |_| Action::Tick(index)),
+        };
+        let tick = tick.text_size(14);
         list = list.push(tick);
     }
     list.into()

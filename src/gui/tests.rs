@@ -1587,6 +1587,81 @@ fn only_the_last_look_at_what_is_stored_counts() {
 }
 
 #[test]
+fn a_comic_is_queued_from_its_card_only_once() {
+    use DownloadStatus::{Cancelled, Choosing, Completed, Downloading, Pending};
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    bring(&mut a, 0..2, 2, true);
+    for index in [0, 0, 1, 1, 9] {
+        act(&mut a, Action::Queue(index));
+    }
+    assert_eq!((statuses(&a), a.detail.is_none()), (vec![Downloading, Pending], true));
+    assert_eq!(a.downloads[1].url, comic(1).page_url);
+
+    // Nor from its own page
+    open(&mut a, &["Saga"]);
+    act(&mut a, Action::Download);
+    assert_eq!((a.downloads.len(), a.detail.is_some()), (2, true));
+    act(&mut a, Action::CloseDetail);
+
+    // Several books are asked about, and the choice may be made from the results too
+    let id = a.downloads[0].id;
+    let groups = vec![group("Book 1"), group("Book 2")];
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Choose(groups))) });
+    act(&mut a, Action::Queue(0));
+    assert_eq!(statuses(&a), [Choosing, Downloading]);
+    open(&mut a, &["Book 1", "Book 2"]);
+    act(&mut a, Action::Tick(1));
+    act(&mut a, Action::Download);
+    let books: Vec<_> = a.downloads.iter().map(|t| (t.id == id, t.options.book.as_deref())).collect();
+    assert_eq!(books, [(false, None), (true, Some("Book 2"))]);
+
+    // Once it is over, it can be downloaded again
+    let other = a.downloads[0].id;
+    let _ = a.update(Message::Download { id: other, event: saved(&dir) });
+    act(&mut a, Action::Cancel(id));
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
+    act(&mut a, Action::Queue(1));
+    assert_eq!(statuses(&a), [Completed, Cancelled, Downloading]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn other_books_of_a_page_can_be_queued_beside_the_first() {
+    use DownloadStatus::{Downloading, Failed, Pending};
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    show(&mut a, 1, 2, true);
+    open(&mut a, &["Book 1", "Book 2"]);
+    act(&mut a, Action::Tick(0));
+    act(&mut a, Action::Download);
+    // All are ticked, but the first is on its way
+    open(&mut a, &["Book 1", "Book 2"]);
+    act(&mut a, Action::TickAll);
+    act(&mut a, Action::Download);
+    let books = |a: &App| a.downloads.iter().map(|t| t.options.book.clone().unwrap()).collect::<Vec<_>>();
+    assert_eq!((books(&a), statuses(&a)), (vec!["Book 1".into(), "Book 2".into()], vec![Downloading, Pending]));
+    open(&mut a, &["Book 1", "Book 2"]);
+    act(&mut a, Action::TickAll);
+    act(&mut a, Action::Download);
+    assert_eq!((a.downloads.len(), a.detail.is_some()), (2, true));
+    act(&mut a, Action::CloseDetail);
+
+    // A retry is no way around it
+    let id = a.downloads[0].id;
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Err(anyhow::anyhow!("offline"))) });
+    open(&mut a, &["Book 1", "Book 2"]);
+    act(&mut a, Action::Tick(0));
+    act(&mut a, Action::Download);
+    act(&mut a, Action::Retry(id));
+    assert_eq!((books(&a).len(), statuses(&a)), (3, vec![Failed, Downloading, Pending]));
+    assert!(a.error.unwrap().contains("another download"));
+    drop(a.history);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn what_cannot_be_opened_is_said() {
     let dir = temp_dir();
     let mut a = app(&dir, AppConfig::default());

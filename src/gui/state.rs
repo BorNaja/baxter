@@ -65,6 +65,8 @@ pub enum Action {
     NextPage,
     /// Open the comic at this index
     Open(usize),
+    /// Download the comic at this index without opening it
+    Queue(usize),
     CloseDetail,
     RetryDetails,
     Tick(usize),
@@ -424,6 +426,7 @@ impl App {
             Action::PreviousPage => return self.previous_page(),
             Action::NextPage => return self.next_page(),
             Action::Open(index) => return self.open_comic(index),
+            Action::Queue(index) => return self.queue(index),
             Action::CloseDetail => self.detail = None,
             Action::RetryDetails => return self.fetch_details(),
             Action::Tick(index) => {

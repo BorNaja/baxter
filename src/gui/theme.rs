@@ -512,6 +512,10 @@ pub fn komga_badge(theme: &Theme) -> container::Style {
     badge(theme, colors(theme).komga)
 }
 
+pub fn progress_badge(theme: &Theme) -> container::Style {
+    badge(theme, colors(theme).accent)
+}
+
 pub fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     let p = colors(theme);
     let line = match status {

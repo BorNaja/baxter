@@ -5,13 +5,14 @@ use super::state::{Action, App, Cover, Message, View};
 use super::theme;
 use super::title::title;
 use crate::config::{AppConfig, ViewMode};
+use crate::download::{DownloadStatus, DownloadTask};
 use crate::filter;
 use crate::ownership::{Owned, Source};
 use crate::scraper::{self, Batch, ComicResult, FeedSource};
 use anyhow::Result;
 use iced::widget::{
-    Row, button, center, column, container, grid, image, operation, responsive, row, scrollable, sensor, space, text, text_input,
-    tooltip,
+    Row, button, center, column, container, grid, image, opaque, operation, responsive, row, scrollable, sensor, space, stack,
+    text, text_input, tooltip,
 };
 use iced::{Center, ContentFit, Element, Fill, FillPortion, Task, Theme, task};
 use std::collections::HashSet;
@@ -29,6 +30,8 @@ const NEAR_END: f32 = 500.0;
 const NARROW: f32 = 960.0;
 /// How high a line of a title is
 const TITLE_LINE: f32 = 18.2;
+/// How high the content of a line of the list is, which its button needs
+const LINE: f32 = 24.0;
 
 /// The earliest year, and the lowest and highest issue
 type Filters = [Option<u32>; 3];
@@ -443,7 +446,7 @@ fn results(app: &App) -> Element<'_, Action> {
     let comics = browse.comics.iter().zip(&browse.owned).enumerate().skip(shown.start).take(shown.len());
     let mut content = match browse.view {
         ViewMode::List => {
-            let lines = comics.map(|(index, (comic, owned))| line(index, comic, owned));
+            let lines = comics.map(|(index, (comic, owned))| line(app, index, comic, owned));
             column![column(lines.chain((0..waiting).map(|_| waiting_line()))).spacing(4)]
         }
         _ => {
@@ -486,20 +489,50 @@ fn facts(comic: &ComicResult) -> Element<'_, Action> {
 }
 
 fn card<'a>(app: &'a App, index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> Element<'a, Action> {
+    let task = app.in_progress(&comic.page_url, None);
+    // On the cover, as there is no room beside the facts in a narrow window
+    let start = container(download(index, task.is_none())).align_right(Fill).align_bottom(Fill).padding(6);
     let content = column![
-        cover(app, comic.thumbnail_url.as_deref()),
+        stack![cover(app, comic.thumbnail_url.as_deref()), start],
         container(title(&comic.title, 2)).height(38),
-        row![facts(comic), space().width(Fill)].push(owned.as_ref().map(badge)).height(20).align_y(Center),
+        row![facts(comic), space().width(Fill)].push(state(task, owned)).height(20).align_y(Center),
     ];
     button(content.spacing(6)).padding(8).width(Fill).height(Fill).style(theme::card).on_press(Action::Open(index)).into()
 }
 
 /// A comic in the list
-fn line<'a>(index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> Element<'a, Action> {
+fn line<'a>(app: &App, index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> Element<'a, Action> {
     let number = text(index + 1).size(12).style(theme::muted).width(32);
-    let content = row![number, title(&comic.title, 1)].push(owned.as_ref().map(badge)).push(facts(comic));
-    let content = content.spacing(12).align_y(Center);
-    button(content).padding([8, 12]).width(Fill).style(theme::card).on_press(Action::Open(index)).into()
+    let task = app.in_progress(&comic.page_url, None);
+    let start = download(index, task.is_none());
+    let content = row![number, title(&comic.title, 1)].push(state(task, owned)).push(facts(comic)).push(start);
+    let content = content.spacing(12).height(LINE).align_y(Center);
+    button(content).padding([6, 12]).width(Fill).style(theme::card).on_press(Action::Open(index)).into()
+}
+
+/// Queues the comic. It is within the button that opens it, and keeps the clicks from that, also
+/// the second one of a double click, when it is not `possible` any more.
+fn download<'a>(index: usize, possible: bool) -> Element<'a, Action> {
+    let start = button(text("Download").size(12)).padding([4, 8]).style(theme::secondary);
+    opaque(start.on_press_maybe(possible.then_some(Action::Queue(index))))
+}
+
+/// How far a download that is not over yet is, in a word or two
+pub fn progress(task: &DownloadTask) -> &'static str {
+    match task.status {
+        DownloadStatus::Pending => "Queued",
+        DownloadStatus::Choosing => "Choose books",
+        DownloadStatus::Extracting => "Processing",
+        _ => "Downloading",
+    }
+}
+
+/// The badge of a comic: that it is on its way, or else that it is owned
+fn state<'a>(task: Option<&DownloadTask>, owned: &'a Option<Owned>) -> Option<Element<'a, Action>> {
+    match task {
+        Some(task) => Some(container(text(progress(task)).size(11)).padding([1, 6]).style(theme::progress_badge).into()),
+        None => owned.as_ref().map(badge),
+    }
 }
 
 /// Stands for a [`card`] on its way, in the same places
@@ -516,7 +549,7 @@ fn waiting_card<'a>() -> Element<'a, Action> {
 fn waiting_line<'a>() -> Element<'a, Action> {
     let content =
         row![waiting_text(6, TITLE_LINE).width(32), waiting_text(5, TITLE_LINE), waiting_text(9, TITLE_LINE).width(110)];
-    container(content.spacing(12)).padding([8, 12]).width(Fill).style(theme::panel).into()
+    container(content.spacing(12).height(LINE).align_y(Center)).padding([6, 12]).width(Fill).style(theme::panel).into()
 }
 
 /// A bar in place of a line of text that is `height` high, over so many tenths of the width

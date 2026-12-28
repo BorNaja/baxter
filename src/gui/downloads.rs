@@ -128,6 +128,13 @@ impl App {
         self.downloads.iter().filter(|t| t.is_unfinished()).count()
     }
 
+    /// The download that is not over yet of the page at `url`, or of only this `book` of it. One
+    /// that runs goes before one that waits.
+    pub fn in_progress(&self, url: &str, book: Option<&str>) -> Option<&DownloadTask> {
+        let same = |t: &&DownloadTask| t.is_unfinished() && t.url == url && (book.is_none() || t.options.book.as_deref() == book);
+        self.downloads.iter().filter(same).max_by_key(|t| t.status != DownloadStatus::Pending)
+    }
+
     pub fn open_page(&self, id: u64) -> Task<Message> {
         let Some(task) = self.downloads.iter().find(|t| t.id == id) else { return Task::none() };
         let url = task.url.clone();
@@ -214,6 +221,10 @@ impl App {
             return Task::none();
         };
         let old = &self.downloads[index];
+        if self.in_progress(&old.url, old.options.book.as_deref()).is_some() {
+            self.error = Some(format!("Not tried again, as another download of it goes on: {}", old.title));
+            return Task::none();
+        }
         if let Some(Err(e)) = old.error.as_deref().map(download::keep_named) {
             self.error = Some(format!("Not tried again, as the comic of the last time cannot be kept: {e}"));
             return Task::none();
