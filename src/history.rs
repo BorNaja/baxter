@@ -193,7 +193,7 @@ fn now() -> u64 {
 /// A locked file, unlocked when dropped. Closing it is not enough: a program being
 /// started, such as rsync, has a copy of it for a moment, which would keep the lock.
 #[derive(Debug)]
-struct Lock(File);
+pub struct Lock(File);
 
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -201,6 +201,20 @@ impl Drop for Lock {
     }
 }
 
+/// To be held for as long as the app runs, so that there is one for each data directory: that
+/// of the `history`. The error is `WouldBlock` if there is another.
+pub fn lock_instance(history: &Path) -> io::Result<Lock> {
+    let held = lock(&history.with_file_name("instance.lock"));
+    let blocked = |e: &io::Error| e.kind() == io::ErrorKind::WouldBlock;
+    if held.as_ref().is_err_and(blocked) {
+        return held;
+    }
+    // baxter 0.1.0 locks only its history. Not looked at before the above, as that would keep
+    // it from another that is just starting.
+    lock(history).err().filter(blocked).map_or(held, Err)
+}
+
+/// Lock the file that guards `path`. The error is `WouldBlock` if another has it.
 fn lock(path: &Path) -> io::Result<Lock> {
     let file = config::lock_file(path)?;
     file.try_lock().map_err(io::Error::from)?;
@@ -365,6 +379,29 @@ mod tests {
         drop(history);
         assert_eq!(History::load(path).1, None);
         drop(copy);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_instance_for_each_data_directory() {
+        let dir = temp_dir();
+        let path = |data: &str| dir.join(data).join("history.json");
+        let refused = |data| lock_instance(&path(data)).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock);
+        let first = lock_instance(&path("a")).unwrap();
+        assert!(refused("a") && !refused("b"));
+        // Its own history is free
+        let (history, warning) = History::load(path("a"));
+        assert_eq!(warning, None);
+        drop(first);
+        // As with baxter 0.1.0, also if the other file cannot be locked
+        assert!(refused("a"));
+        // Nor does the one refused keep the other lock while it says so
+        drop(lock(&dir.join("a/instance.lock")).unwrap());
+        fs::remove_file(dir.join("a/instance.lock")).unwrap();
+        fs::create_dir(dir.join("a/instance.lock")).unwrap();
+        assert!(refused("a"));
+        drop(history);
+        assert!(lock_instance(&path("a")).is_err() && !refused("a"));
         fs::remove_dir_all(dir).unwrap();
     }
 

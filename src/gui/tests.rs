@@ -590,7 +590,7 @@ fn nothing_queued_runs_without_the_settings() {
 
     let states = |a: &App| (statuses(a), a.downloads[0].sync.clone(), a.active.len(), a.syncing.is_some());
     let a = app_warned(&dir, AppConfig::default(), Some("broken".into()));
-    assert_eq!(a.error.as_deref(), Some("broken"));
+    assert_eq!((a.config_warning.as_deref(), &a.error), (Some("broken"), &None));
     assert_eq!(states(&a), (vec![DownloadStatus::Completed, DownloadStatus::Pending], SyncState::Queued, 0, false));
     drop(a);
     // Once the file is mended, all of it goes on
@@ -761,6 +761,48 @@ fn edits_wait_for_save_and_can_be_taken_back() {
     edit(&mut a, Edit::Reset);
     edit(&mut a, Edit::Save);
     assert_eq!((config::load(&dir.join("config.toml")).unwrap(), &a.config), (Some(AppConfig::default()), &AppConfig::default()));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_broken_config_is_said_until_it_is_replaced() {
+    let dir = temp_dir();
+    let path = dir.join("config.toml");
+    let files = |kind: &str| {
+        let names = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().into_string().unwrap());
+        names.filter(|name| name.contains(kind)).count()
+    };
+    std::fs::write(&path, "komga_api_key = \"SEKRET\"\nauto_unzip = \"SEKRET\"\n").unwrap();
+    std::fs::write(dir.join("history.json"), "{ cut off").unwrap();
+    let (config, warning) = super::settings(Some(&path));
+    let said = warning.clone().unwrap();
+    assert!(said.contains("line 2") && said.contains("is kept") && !said.contains("SEKRET"), "{said}");
+    let mut a = app_warned(&dir, config, warning);
+    // Neither hides the other
+    assert!(a.error.as_ref().unwrap().contains("history") && a.config_warning.is_some());
+    let _ = a.update(Message::Feed { id: a.last_id, result: Err(anyhow::anyhow!("offline")) });
+    act(&mut a, Action::DismissError);
+    assert_eq!((a.config_warning.as_ref(), &a.error), (Some(&said), &None));
+
+    // Mended by hand meanwhile
+    let mended = "komga_api_key = \"SEKRET\"\n";
+    std::fs::write(&path, mended).unwrap();
+    type_in(&mut a, Field::Quality, "71");
+    edit(&mut a, Edit::Save);
+    assert!(a.config_warning.is_none());
+    let note = a.settings.note.clone().unwrap().1.unwrap();
+    assert!(note.contains("changed outside baxter") && note.contains("config.backup-"), "{note}");
+    assert_eq!((files("backup"), files("config.corrupt")), (1, 0));
+    // What baxter wrote itself needs no copy
+    type_in(&mut a, Field::Quality, "72");
+    edit(&mut a, Edit::Save);
+    assert_eq!(files("backup"), 1);
+    // Broken since
+    std::fs::write(&path, "[").unwrap();
+    type_in(&mut a, Field::Quality, "73");
+    edit(&mut a, Edit::Save);
+    assert_eq!((files("backup"), files("config.corrupt")), (1, 1));
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1154,6 +1196,9 @@ fn keys_are_read_as_shortcuts() {
     assert_eq!(named(Modifiers::empty(), key::Named::F5, false), Some(Shortcut::Refresh));
     assert_eq!(named(Modifiers::empty(), key::Named::Tab, true), Some(Shortcut::NextInput));
     assert_eq!(named(Modifiers::SHIFT, key::Named::Tab, false), Some(Shortcut::PreviousInput));
+    for modifiers in [Modifiers::ALT, Modifiers::ALT | Modifiers::SHIFT] {
+        assert_eq!(named(modifiers, key::Named::Tab, false), None);
+    }
     // It leaves the text input first
     assert_eq!(read(Modifiers::empty(), ESCAPE, Captured, false), None);
 }
@@ -1256,7 +1301,10 @@ async fn not_asking_again_spares_a_broken_config() {
                 assert_eq!(written.output_dir == "/mnt/comics", before.is_some());
             }
         }
-        let kept = std::fs::read_dir(&dir).unwrap().flatten().any(|f| f.file_name().to_string_lossy().contains("corrupt"));
+        let kept = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|f| f.file_name().to_string_lossy().starts_with("config.") && f.path() != path);
         assert!(!kept, "nothing was replaced");
         drop(a);
         std::fs::remove_dir_all(dir).unwrap();

@@ -2,7 +2,7 @@
 //! is typed, and applied once it is saved.
 
 use super::state::{Action, App, Message};
-use super::theme;
+use super::{focus, theme};
 use crate::config::{self, AppConfig, NotifyMode, PageFormat, ThemeName, ViewMode};
 use crate::{history, rsync};
 use iced::widget::{button, column, container, pick_list, responsive, row, scrollable, space, text, text_input, toggler};
@@ -319,7 +319,7 @@ impl App {
         }
         let id = self.next_id();
         let saved = match &self.config_path {
-            Some(path) => config::save(path, &self.settings.whole).map_err(|e| format!("{e:#}")),
+            Some(path) => config::save(path, &self.settings.whole, &self.config).map_err(|e| format!("{e:#}")),
             None => Err("there is no home directory".into()),
         };
         let kept = match saved {
@@ -329,13 +329,19 @@ impl App {
                 return Task::none();
             }
         };
+        self.config_warning = None;
         let config = self.settings.whole.clone();
         self.settings = SettingsForm::new(&config);
         let applied = self.reload(config);
         let over = match kept {
             // Longer to read, so it stays until the next change
             Some(kept) => {
-                let note = format!("Settings saved. The old file was broken, and is kept as {}", config::short(&kept));
+                let was = if kept.broken {
+                    "The old file was broken, and"
+                } else {
+                    "The file was changed outside baxter; that version"
+                };
+                let note = format!("Settings saved. {was} is kept as {}", config::short(&kept.path));
                 self.settings.note = Some((id, Ok(note)));
                 Task::none()
             }
@@ -370,7 +376,7 @@ pub fn view(app: &App) -> Element<'_, Action> {
         };
         let cards = cards.push(paths(app)).spacing(GAP).max_width(most);
         let cards = container(cards).center_x(Fill).padding([4, 20]);
-        scrollable(cards).width(Fill).height(Fill).into()
+        scrollable(cards).id(focus::SETTINGS).width(Fill).height(Fill).into()
     });
     column![bar(form), note.width(Fill), cards].into()
 }

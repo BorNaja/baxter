@@ -1,9 +1,9 @@
 //! The settings, and the file that keeps them between sessions.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -334,13 +334,30 @@ pub fn load(path: &Path) -> Result<Option<AppConfig>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).context("Cannot read the file"),
     };
-    Ok(Some(toml::from_str(&text)?))
+    // Only where it is wrong: the rest of the error may quote an API key
+    let config = toml::from_str(&text).map_err(|e: toml::de::Error| match e.span() {
+        Some(span) => {
+            let before = text.bytes().take(span.start);
+            anyhow!("there is a mistake on line {}", before.filter(|b| *b == b'\n').count() + 1)
+        }
+        None => anyhow!("it is not valid TOML"),
+    })?;
+    Ok(Some(config))
+}
+
+/// A copy of the file that [`save`] replaced
+#[derive(Debug)]
+pub struct Kept {
+    pub path: PathBuf,
+    /// [`load`] could not use it. Else it was changed by someone else.
+    pub broken: bool,
 }
 
 /// Replace the file as a whole, so that it is never left half written. Keys that are not
-/// ours, such as those of rustcomic, stay; comments do not. A file that [`load`] cannot use
-/// is kept under another name, which is returned.
-pub fn save(path: &Path, config: &AppConfig) -> Result<Option<PathBuf>> {
+/// ours, such as those of rustcomic, stay; comments do not. A file that [`load`] cannot use,
+/// or that has other settings than the `known` ones, last loaded or saved, is kept under
+/// another name.
+pub fn save(path: &Path, config: &AppConfig, known: &AppConfig) -> Result<Option<Kept>> {
     let mut text = toml::to_string_pretty(config)?;
     let old = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -348,9 +365,14 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<Option<PathBuf>> {
         Err(e) => return Err(e).context("Cannot read the old file"),
     };
     let mut kept = None;
-    match std::str::from_utf8(&old).ok().filter(|old| toml::from_str::<AppConfig>(old).is_ok()) {
-        Some(old) => {
-            let mut others: toml::Table = toml::from_str(old)?;
+    let readable = std::str::from_utf8(&old).ok().and_then(|old| Some((old, toml::from_str::<AppConfig>(old).ok()?)));
+    match readable {
+        Some((text_of_old, found)) => {
+            if !old.is_empty() && found != *known {
+                let path = back_up(path, "backup", &old).context("Cannot keep the changed file")?;
+                kept = Some(Kept { path, broken: false });
+            }
+            let mut others: toml::Table = toml::from_str(text_of_old)?;
             // As JSON, since TOML leaves out the options that are not set
             let ours = serde_json::to_value(config)?;
             others.retain(|key, _| ours.get(key).is_none());
@@ -358,14 +380,45 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<Option<PathBuf>> {
             text += &toml::to_string_pretty(&others)?;
         }
         None => {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-            let backup = path.with_extension(format!("corrupt-{now}.toml"));
-            write_atomic(&backup, &old).context("Cannot keep the broken file")?;
-            kept = Some(backup);
+            let path = back_up(path, "corrupt", &old).context("Cannot keep the broken file")?;
+            kept = Some(Kept { path, broken: true });
         }
     }
     write_atomic(path, text.as_bytes())?;
     Ok(kept)
+}
+
+/// Write `bytes` to a new file beside `path`, never over an earlier one
+fn back_up(path: &Path, kind: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let mut name = format!("{kind}-{now}");
+    let mut number = 1;
+    let (backup, mut file) = loop {
+        let backup = path.with_extension(format!("{name}.toml"));
+        match private().create_new(true).open(&backup) {
+            Ok(file) => break (backup, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                number += 1;
+                name = format!("{kind}-{now}-{number}");
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| sync(&file));
+    drop(file);
+    written.inspect_err(|_| {
+        let _ = fs::remove_file(&backup);
+    })?;
+    Ok(backup)
+}
+
+/// To write a file that only its owner may read, as it may hold an API key
+fn private() -> OpenOptions {
+    let mut options = File::options();
+    options.write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
 }
 
 /// Write to a file beside `path`, then rename it over `path`
@@ -378,15 +431,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temp = target.clone().into_os_string();
     temp.push(".tmp");
     let temp = PathBuf::from(temp);
-    // The file may hold an API key, so only its owner may read it
-    let mut options = File::options();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     // A leftover of a killed run would keep its own permissions
     let _ = fs::remove_file(&temp);
     let write = || {
-        let mut file = options.open(&temp)?;
+        let mut file = private().create(true).truncate(true).open(&temp)?;
         file.write_all(bytes)?;
         // On disk before the rename, so that a crash leaves the old or the new
         file.sync_all()
@@ -511,8 +559,10 @@ pub mod tests {
         let dir = temp_dir();
         let path = dir.join("new/config.toml");
         assert_eq!(load(&path).unwrap(), None);
+        let mut known = AppConfig::default();
         for config in [changed(), AppConfig::default()] {
-            save(&path, &config).unwrap();
+            assert!(save(&path, &config, &known).unwrap().is_none());
+            known = config.clone();
             assert_eq!(load(&path).unwrap(), Some(config));
         }
         // Missing keys keep their defaults
@@ -543,7 +593,8 @@ pub mod tests {
         fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
         // Set in the file, but no longer in the settings
         let config = AppConfig { komga_url: None, max: None, ..changed() };
-        assert_eq!(save(&path, &config).unwrap(), None);
+        let known = load(&path).unwrap().unwrap();
+        assert!(save(&path, &config, &known).unwrap().is_none());
         assert_eq!((load(&path).unwrap(), mode(&path)), (Some(config), 0o600));
         let table: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!((table["notify_terminal"].as_bool(), table["extra"]["a"].as_integer()), (Some(true), Some(1)));
@@ -552,9 +603,73 @@ pub mod tests {
         // What cannot be read may still hold a key that the user wants back
         let broken = "komga_api_key = \"k\"\nauto_unzip = 3\n";
         fs::write(&path, broken).unwrap();
-        let kept = save(&path, &AppConfig::default()).unwrap().unwrap();
-        assert_eq!((fs::read_to_string(&kept).unwrap().as_str(), mode(&kept)), (broken, 0o600));
+        let kept = save(&path, &AppConfig::default(), &AppConfig::default()).unwrap().unwrap();
+        assert!(kept.broken && kept.path.to_str().unwrap().contains("config.corrupt-"));
+        assert_eq!((fs::read_to_string(&kept.path).unwrap().as_str(), mode(&kept.path)), (broken, 0o600));
         assert_eq!(load(&path).unwrap(), Some(AppConfig::default()));
+
+        // Mended or changed by hand while the app ran
+        let mended = "komga_api_key = \"k\"\nauto_unzip = false\n";
+        fs::write(&path, mended).unwrap();
+        let kept = save(&path, &changed(), &AppConfig::default()).unwrap().unwrap();
+        assert!(!kept.broken && kept.path.to_str().unwrap().contains("config.backup-"));
+        assert_eq!((fs::read_to_string(&kept.path).unwrap().as_str(), mode(&kept.path)), (mended, 0o600));
+        assert_eq!(load(&path).unwrap(), Some(changed()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backups_never_replace_each_other() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        // Several within a second
+        let kept: Vec<_> = (0..5).map(|n| (n, back_up(&path, "corrupt", &[n]).unwrap())).collect();
+        for (n, backup) in &kept {
+            assert_eq!(fs::read(backup).unwrap(), [*n]);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn without_a_backup_nothing_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        for old in ["auto_unzip = 3\n", "auto_unzip = false\n"] {
+            fs::write(&path, old).unwrap();
+            fs::set_permissions(&dir, PermissionsExt::from_mode(0o500)).unwrap();
+            // Root may write anywhere
+            let writable = File::create(dir.join("probe")).is_ok();
+            let saved = save(&path, &changed(), &AppConfig::default());
+            fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
+            if !writable {
+                assert!(format!("{:#}", saved.unwrap_err()).starts_with("Cannot keep the"));
+                assert_eq!(fs::read_to_string(&path).unwrap(), old);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_error_says_where_but_quotes_nothing() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        for (text, line) in [
+            ("\nkomga_api_key = SEKRET", "line 2"),
+            ("\nkomga_api_key = \"SEKRET", "line 2"),
+            ("a = 1\n\nauto_unzip = \"SEKRET\"\n", "line 3"),
+            ("optimize_format = \"SEKRET\"", "line 1"),
+            ("komga_api_key = [\"SEKRET\"]", "line 1"),
+            ("komga_api_key = \"SEKRET\"\nkomga_api_key = \"SEKRET\"", "line 2"),
+        ] {
+            fs::write(&path, text).unwrap();
+            let why = format!("{:?}", load(&path).unwrap_err());
+            assert!(why.contains(line) && !why.contains("SEKRET"), "{text}: {why}");
+        }
+        fs::write(&path, b"komga_api_key = \"SEKRET\xff\"").unwrap();
+        assert!(!format!("{:?}", load(&path).unwrap_err()).contains("SEKRET"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -657,7 +772,8 @@ pub mod tests {
             "newsprint",
         ];
         for (theme, name) in ThemeName::ALL.into_iter().zip(names) {
-            save(&path, &AppConfig { theme, ..AppConfig::default() }).unwrap();
+            let config = AppConfig { theme, ..AppConfig::default() };
+            save(&path, &config, &config).unwrap();
             assert!(fs::read_to_string(&path).unwrap().contains(&format!("theme = \"{name}\"\n")), "{name}");
             assert_eq!(load(&path).unwrap().unwrap().theme, theme);
         }

@@ -163,7 +163,7 @@ pub struct Setup {
     pub covers: Covers,
     /// The file to record the downloads in; None records nothing
     pub history: Option<PathBuf>,
-    /// Why the settings could not be read, shown at first. `config` is then the defaults.
+    /// Why the settings could not be read, shown until some are saved. `config` is then the defaults.
     pub warning: Option<String>,
 }
 
@@ -186,6 +186,8 @@ pub struct App {
     pub detail: Option<Detail>,
     pub peek: Option<Viewer>,
     pub error: Option<String>,
+    /// Why the settings are the defaults, until some are saved
+    pub config_warning: Option<String>,
 
     covers: Covers,
     /// Decoded, by URL
@@ -235,7 +237,8 @@ impl App {
             browse: Browse::new(&config),
             detail: None,
             peek: None,
-            error: warning.or(unread),
+            error: unread,
+            config_warning: warning,
             covers,
             images: HashMap::new(),
             downloads: Vec::new(),
