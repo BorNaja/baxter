@@ -30,6 +30,12 @@ pub struct Active {
     pub(super) cancel: Option<oneshot::Sender<()>>,
 }
 
+impl Active {
+    pub(super) fn is(&self, id: u64) -> bool {
+        self.id == id
+    }
+}
+
 impl DownloadTask {
     pub(super) fn is_choosing(&self) -> bool {
         self.status == DownloadStatus::Choosing
@@ -193,6 +199,10 @@ impl App {
             return Task::none();
         };
         let old = &self.downloads[index];
+        if let Some(Err(e)) = old.error.as_deref().map(download::keep_named) {
+            self.error = Some(format!("Not tried again, as the comic of the last time cannot be kept: {e}"));
+            return Task::none();
+        }
         let mut options = self.options_for(&old.url, self.config.output_dir.clone(), old.options.folder.clone());
         options.book.clone_from(&old.options.book);
         options.resume = old.options.resume.clone().and_then(|r| r.recover(&mut options.config));
@@ -376,7 +386,7 @@ fn amount_in(bytes: u64, unit: u64) -> String {
     format!("{amount:.digits$}")
 }
 
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     let (unit, name) = unit(bytes);
     format!("{} {name}", amount_in(bytes, unit))
 }

@@ -6,6 +6,7 @@ use super::downloads::{Active, SHUTDOWN_TIMEOUT};
 use super::keys::Shortcut;
 use super::peek::{self, Fit, Turn, Viewer, Zoom};
 use super::settings::{Edit, SettingsForm};
+use super::storage::{Item, Storage};
 use super::theme;
 use crate::archive::Extractor;
 use crate::comicvine::ComicVine;
@@ -19,6 +20,7 @@ use crate::notify::{self, Notice};
 use crate::ownership::{Ledger, Library, Owned};
 use crate::peek::Peek;
 use crate::scraper::{Batch, ComicDetails, FeedSource};
+use crate::storage::Usage;
 use anyhow::Result;
 use iced::theme::Mode;
 use iced::widget::image;
@@ -135,6 +137,17 @@ pub enum Message {
     SystemTheme(Mode),
     /// The note with this id was up long enough
     SettingsNoteOver(u64),
+    /// How much there is of something stored
+    Measured {
+        item: Item,
+        id: u64,
+        usage: Usage,
+    },
+    /// What was deleted of it
+    Cleared {
+        item: Item,
+        result: Result<Usage, String>,
+    },
     /// The window is to be closed, which the user may have to confirm
     RequestQuit,
     /// Close without asking
@@ -173,11 +186,12 @@ pub struct App {
     pub config_path: Option<PathBuf>,
     /// The settings as they are being edited
     pub settings: SettingsForm,
+    pub storage: Storage,
     /// What the desktop prefers, as far as it is known
     pub system: Mode,
     pub client: Client,
     /// What `vine` is made from
-    comicvine: ComicVine,
+    pub comicvine: ComicVine,
     /// Set if ComicVine is enabled and has a key
     pub vine: Option<ComicVine>,
     pub extractor: Option<Extractor>,
@@ -189,7 +203,7 @@ pub struct App {
     /// Why the settings are the defaults, until some are saved
     pub config_warning: Option<String>,
 
-    covers: Covers,
+    pub covers: Covers,
     /// Decoded, by URL
     images: HashMap<String, Cover>,
 
@@ -230,6 +244,7 @@ impl App {
             vine: vine.enabled(&config),
             comicvine: vine,
             settings: SettingsForm::new(&config),
+            storage: Storage::default(),
             config_path,
             system: Mode::None,
             extractor: Extractor::find(),
@@ -322,6 +337,11 @@ impl App {
                 self.settings.end_note(id);
                 Task::none()
             }
+            Message::Measured { item, id, usage } => {
+                self.measured(item, id, usage);
+                Task::none()
+            }
+            Message::Cleared { item, result } => self.cleared(item, result),
             Message::RequestQuit => self.request_quit(),
             Message::Close => self.close(),
             Message::ShutdownTimeout => Task::none(),
@@ -332,6 +352,7 @@ impl App {
         match action {
             Action::Show(view) => {
                 self.settings.leave();
+                self.storage.asking = None;
                 // By a shortcut, they may still cover the view
                 (self.detail, self.peek) = (None, None);
                 self.view = view;
@@ -342,7 +363,7 @@ impl App {
                         self.find_peekable();
                         Task::none()
                     }
-                    View::Settings => Task::none(),
+                    View::Settings => self.measure_storage(),
                 };
             }
             Action::DismissError => self.error = None,

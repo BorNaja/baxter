@@ -10,6 +10,7 @@ mod peek;
 mod quit;
 mod settings;
 mod state;
+mod storage;
 #[cfg(test)]
 mod tests;
 mod theme;

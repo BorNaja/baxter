@@ -32,7 +32,7 @@ cd baxter
 
 `./update.sh` clones the newest code from GitHub, copies it over the folder and installs it again. It lists what differs, asks first and saves the old folder as `baxter-backup-<time>.tar.gz` beside it.
 
-`./uninstall.sh` removes the binary, the menu entry and the icon. It keeps your comics, settings, history and cache.
+`./uninstall.sh` removes the binary, the menu entry and the icon. It keeps your comics, settings, history and cache. With `--purge` it also removes the settings, history, cache and unfinished downloads, but never your comics; `--dry-run` only says what would go. In a terminal it asks.
 
 To only build it, run `cargo build --release`. The binary is `target/release/baxter`.
 
@@ -73,6 +73,8 @@ output_dir = "~/Comics"
 convert_cbr = true
 rsync_destination = "nas:/comics"
 ```
+
+Storage, at the end of the Settings tab, shows what baxter stores and clears it: the caches, the history of ended downloads, leftover staging folders, old copies of the settings, and the settings themselves. It never touches your comics.
 
 `theme` sets the colors of the GUI: `system` (follows the desktop), `dark` (the default), `light`, or one of RustComic's: `catppuccin`, `gruvbox`, `tokyo-night`, `nord`, `rose-pine`, `dracula`, `silver-age`, `halftone`, `newsprint`. Anything else, such as RustComic's `terminal`, is `dark`.
 

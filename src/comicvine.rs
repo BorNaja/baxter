@@ -227,6 +227,11 @@ impl ComicVine {
         Self { key, ..self.clone() }
     }
 
+    /// Drop the answers of this session
+    pub fn forget(&self) {
+        self.answers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     fn redact(&self, message: &str) -> String {
         if self.key.is_empty() { message.to_string() } else { message.replace(&self.key, "••••") }
     }

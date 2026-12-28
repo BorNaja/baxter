@@ -7,6 +7,7 @@ use crate::download::{self, DownloadStatus, DownloadTask, Resume, Saved};
 use crate::naming;
 use crate::rsync::SyncState;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -161,6 +162,18 @@ impl Entry {
         task
     }
 
+    /// Whether it has ended and nothing is left to do or to remember for it: no partial file
+    /// to go on with, no sync, and no comic that could not be moved out of staging
+    pub fn is_over(&self) -> bool {
+        matches!(self.state, State::Finished | State::Failed | State::Cancelled)
+            && self.part.is_none()
+            && !matches!(self.sync, SyncState::Queued | SyncState::Syncing)
+            && !self.error.as_deref().is_some_and(|error| {
+                // Only this says where the comic is. Dismissed, the user has seen it.
+                download::names_work_dir(error) || (!self.cleared_from_ui && download::names_kept_dir(error))
+            })
+    }
+
     /// The partial file to go on with, if it is still there
     pub fn resume(&self) -> Option<Resume> {
         let part = self.part.clone().filter(|p| p.is_file())?;
@@ -243,6 +256,25 @@ impl History {
     /// Whether `record` has a file to write to
     pub fn is_recorded(&self) -> bool {
         self.path.is_some()
+    }
+
+    /// The file, if it is written to
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// All entries, unless some could be missing
+    pub fn whole(&self) -> Option<&[Entry]> {
+        self.whole.then_some(&self.entries)
+    }
+
+    /// Remove the entries with these ids for good, or none if the file cannot be written
+    pub fn forget(&mut self, ids: &HashSet<u64>) -> io::Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let left: Vec<Entry> = self.entries.iter().filter(|e| !ids.contains(&e.id)).cloned().collect();
+        config::write_items(path, &left)?;
+        (self.entries, self.unwritten) = (left, false);
+        Ok(())
     }
 
     /// Remove what killed downloads left in the staging directories. At startup only, and not

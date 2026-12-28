@@ -314,7 +314,7 @@ pub fn files_under(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn size_of(dir: &Path) -> u64 {
+pub fn size_of(dir: &Path) -> u64 {
     // Files come and go while the extractor runs
     let files = files_under(dir).unwrap_or_default();
     files.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()

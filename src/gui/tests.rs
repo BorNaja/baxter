@@ -6,6 +6,7 @@ use super::keys::{self, Shortcut};
 use super::peek::{Book, Page, Turn, Viewer};
 use super::settings::{Edit, Field, NOTIFY};
 use super::state::{Action, App, Message, Setup, View};
+use super::storage::Item;
 use super::theme;
 use crate::archive::tests::zip_of;
 use crate::cbz::tests::page;
@@ -19,6 +20,7 @@ use crate::notify::Notice;
 use crate::peek::Peek;
 use crate::rsync::SyncState;
 use crate::scraper::{Batch, ComicDetails, ComicResult, DownloadGroup, FeedSource};
+use crate::storage::Usage;
 use futures_util::StreamExt;
 use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::theme::Mode;
@@ -1359,4 +1361,147 @@ async fn not_asking_again_spares_a_broken_config() {
         drop(a);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn a_retry_leaves_the_comic_that_was_kept() {
+    let dir = temp_dir();
+    let mut a = downloading(&dir, AppConfig::default());
+    let id = a.downloads[0].id;
+    // By an earlier version, and with the name taken that it gets now
+    let stage = dir.join("stage");
+    for name in ["baxter-1-7", "kept-1-7"] {
+        std::fs::create_dir_all(stage.join(name)).unwrap();
+        std::fs::write(stage.join(name).join("a.cbz"), name).unwrap();
+    }
+    let why = anyhow::anyhow!("Kept {}: full", stage.join("baxter-1-7/a.cbz").display());
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Err(why)) });
+    act(&mut a, Action::Retry(id));
+    assert_eq!(statuses(&a), [DownloadStatus::Downloading]);
+    assert_eq!(std::fs::read(stage.join("kept-1-7-2/a.cbz")).unwrap(), b"baxter-1-7");
+    assert!(!stage.join("baxter-1-7").exists() && stage.join("kept-1-7/a.cbz").is_file());
+
+    // Not while the drive is away that it is on, but if only the comic is gone
+    for (gone, status) in
+        [("away/baxter-1-8/a.cbz", DownloadStatus::Failed), ("stage/baxter-1-8/a.cbz", DownloadStatus::Downloading)]
+    {
+        let why = anyhow::anyhow!("Kept {}: full", dir.join(gone).display());
+        let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Err(why)) });
+        act(&mut a, Action::Retry(id));
+        assert_eq!((statuses(&a), a.error.is_some()), (vec![status.clone()], status == DownloadStatus::Failed));
+        a.error = None;
+    }
+
+    // One that only the history tells of is not forgotten before it was dismissed
+    let why = anyhow::anyhow!("Kept {}: full", stage.join("kept-1-7/a.cbz").display());
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Err(why)) });
+    clear_item(&mut a, Item::History);
+    assert_eq!(a.history.entries.len(), 1);
+    act(&mut a, Action::Dismiss(id));
+    clear_item(&mut a, Item::History);
+    assert!(a.history.entries.is_empty() && stage.join("kept-1-7/a.cbz").is_file());
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Click "Clear" and confirm
+fn clear_item(a: &mut App, item: Item) {
+    edit(a, Edit::AskClear(item));
+    assert_eq!(a.storage.asking, Some(item));
+    edit(a, Edit::Clear(item));
+    assert_eq!(a.storage.asking, None);
+}
+
+#[test]
+fn clearing_the_history_spares_what_goes_on() {
+    let dir = temp_dir();
+    let comic = dir.join("a.cbz");
+    std::fs::write(&comic, "comic").unwrap();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 2, ..AppConfig::default() });
+    show(&mut a, 1, 2, true);
+    let books = ["done", "failed", "partial", "syncs", "stuck", "cancelled", "runs", "waits"];
+    open(&mut a, &books);
+    act(&mut a, Action::TickAll);
+    act(&mut a, Action::Download);
+    let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
+    let end = |a: &mut App, n: usize, event| drop(a.update(Message::Download { id: ids[n], event }));
+    let fail = |why: &str| DownloadEvent::Finished(Err(anyhow::anyhow!("{why}")));
+    end(&mut a, 0, saved(&dir));
+    end(&mut a, 1, fail("gone"));
+    let part = dir.join("stage/baxter-1-0/a.part");
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, "123").unwrap();
+    end(&mut a, 2, DownloadEvent::Started { resume: Resume { part: part.clone(), url: "u".into(), total: 9 }, offset: 3 });
+    end(&mut a, 2, fail("offline"));
+    end(&mut a, 3, saved(&dir));
+    a.downloads[3].sync = SyncState::Queued;
+    end(&mut a, 4, fail("Kept /stage/baxter-1-7/Saga: full"));
+    // Its task has not stopped yet
+    act(&mut a, Action::Cancel(ids[5]));
+
+    // Nothing goes without the question, or for another answer
+    let left = |a: &App| a.downloads.iter().map(|t| t.title.clone()).collect::<Vec<_>>();
+    edit(&mut a, Edit::Clear(Item::History));
+    edit(&mut a, Edit::AskClear(Item::Covers));
+    edit(&mut a, Edit::Clear(Item::History));
+    edit(&mut a, Edit::AskClear(Item::History));
+    press(&mut a, Modifiers::empty(), Key::Named(key::Named::Escape));
+    assert_eq!((left(&a).len(), a.storage.asking), (books.len(), None));
+    edit(&mut a, Edit::AskClear(Item::History));
+    act(&mut a, Action::Show(View::Settings));
+    assert_eq!(a.storage.asking, None);
+
+    clear_item(&mut a, Item::History);
+    let stay = ["partial", "syncs", "stuck", "cancelled", "runs", "waits"];
+    assert_eq!(left(&a), stay);
+    assert!(a.settings.note.as_ref().is_some_and(|(_, note)| note.is_ok()));
+    assert!(a.active.len() == 2 && part.is_file() && comic.is_file());
+    drop(a);
+    let (history, _) = History::load(dir.join("history.json"));
+    assert_eq!(history.entries.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), stay);
+    drop(history);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_reset_of_the_settings_is_written_at_once() {
+    let dir = temp_dir();
+    let path = dir.join("config.toml");
+    let mut a = app(&dir, config::tests::changed());
+    type_in(&mut a, Field::Quality, "7");
+    edit(&mut a, Edit::AskClear(Item::Settings));
+    assert!(!path.exists() && a.settings.is_dirty());
+    edit(&mut a, Edit::Clear(Item::Settings));
+    assert_eq!(config::load(&path).unwrap(), Some(AppConfig::default()));
+    assert!(a.config == AppConfig::default() && !a.settings.is_dirty() && a.settings.errors.is_empty());
+    assert!(a.vine.is_none() && a.config.komga().is_none());
+    assert_eq!(a.settings.note.as_ref().unwrap().1.as_deref(), Ok("Settings reset"));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_the_last_look_at_what_is_stored_counts() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    act(&mut a, Action::Show(View::Settings));
+    let (id, usage) = (a.last_id, |count| Usage { count, bytes: 1 });
+    act(&mut a, Action::Show(View::Settings));
+    let item = Item::Backups;
+    let _ = a.update(Message::Measured { item, id: id - 1, usage: usage(1) });
+    assert_eq!(a.stored(item), (false, "Looking...".into()));
+    let _ = a.update(Message::Measured { item, id: a.last_id, usage: usage(2) });
+    assert_eq!(a.stored(item), (true, "2 files, 1 B".into()));
+    // Looked at anew, and until then not to be cleared again
+    clear_item(&mut a, item);
+    assert_eq!(a.stored(item), (false, "Looking...".into()));
+    let _ = a.update(Message::Cleared { item, result: Err("cannot delete x".into()) });
+    assert!(a.settings.note.as_ref().is_some_and(|(_, note)| note.is_err()));
+    let _ = a.update(Message::Measured { item, id: a.last_id, usage: Usage::default() });
+    // The note took an id too, before the look
+    assert_eq!(a.stored(item), (false, "Empty".into()));
+    // Without a cache on disk there is nothing to look at
+    assert_eq!(a.stored(Item::Covers), (false, "Empty".into()));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
 }

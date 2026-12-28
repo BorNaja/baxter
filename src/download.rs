@@ -763,7 +763,7 @@ const LOCK: &str = ".lock";
 
 /// Lock a staging directory, for as long as the result is open
 #[cfg(unix)]
-fn hold(dir: &Path) -> std::io::Result<File> {
+pub(crate) fn hold(dir: &Path) -> std::io::Result<File> {
     let file = File::open(dir)?;
     file.try_lock()?;
     Ok(file)
@@ -772,7 +772,7 @@ fn hold(dir: &Path) -> std::io::Result<File> {
 /// Windows locks no directory, so this opens a file in it that nobody else may open to write then.
 /// As it may still be deleted, whoever holds the directory can remove it.
 #[cfg(windows)]
-fn hold(dir: &Path) -> std::io::Result<File> {
+pub(crate) fn hold(dir: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ: u32 = 1;
     const FILE_SHARE_DELETE: u32 = 4;
@@ -791,12 +791,58 @@ fn is_work_dir(name: &str) -> bool {
     name.strip_prefix("baxter-").and_then(|n| n.split_once('-')).is_some_and(|(pid, n)| number(pid) && number(n))
 }
 
-/// Remove the staging directories that a killed baxter left. Those stay that a process
-/// works in, that hold a partial file one of `entries` goes on with, or that an earlier
-/// version said it kept a comic in; now such a one is renamed to `kept-`. `entries` must
-/// be all there are, with the history locked.
+/// Whether an error names a staging directory, which then may hold a comic
+pub fn names_work_dir(error: &str) -> bool {
+    error.split(['/', '\\']).any(is_work_dir)
+}
+
+/// Whether an error names a directory that [`Staging::keep_comic`] made
+pub fn names_kept_dir(error: &str) -> bool {
+    error.split(['/', '\\']).any(|n| n.strip_prefix("kept-").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())))
+}
+
+/// Give the staging directory that an error says holds a comic a name that nothing removes,
+/// before the error is forgotten
+pub fn keep_named(error: &str) -> std::io::Result<()> {
+    let own = |path: &&Path| path.file_name().and_then(|n| n.to_str()).is_some_and(is_work_dir);
+    let dir = error.strip_prefix("Kept ").and_then(|rest| Path::new(rest).ancestors().find(own));
+    let Some(dir) = dir.filter(|dir| dir.is_absolute()) else { return Ok(()) };
+    match std::fs::rename(dir, kept_name(dir)) {
+        // The user took it away, unless its drive is away
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.parent().is_some_and(Path::is_dir) => Ok(()),
+        renamed => renamed,
+    }
+}
+
+/// A free name for a staging directory whose comic is left to the user
+fn kept_name(dir: &Path) -> PathBuf {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.strip_prefix("baxter-").unwrap_or(&name);
+    let mut to = dir.with_file_name(format!("kept-{name}"));
+    for n in 2.. {
+        if to.symlink_metadata().is_err() {
+            break;
+        }
+        to = dir.with_file_name(format!("kept-{name}-{n}"));
+    }
+    to
+}
+
+/// Remove the staging directories that a killed baxter left. `entries` must be all there
+/// are, with the history locked. At startup only.
 pub fn sweep(config: &AppConfig, entries: &[Entry]) {
     entries.iter().filter(|e| e.state != State::Cancelled).for_each(restore);
+    for (dir, _held) in leftovers(config, entries) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The staging directories that nobody needs, each locked. Those are not among them that a
+/// process works in, that hold a partial file one of `entries` goes on with, or that an earlier
+/// version said it kept a comic in; now such a one is renamed to `kept-`. `entries` must
+/// be all there are.
+pub fn leftovers(config: &AppConfig, entries: &[Entry]) -> Vec<(PathBuf, File)> {
+    let mut found = Vec::new();
     for root in [config.staging_root(), config.output_path()] {
         for dir in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let name = dir.file_name();
@@ -808,11 +854,12 @@ pub fn sweep(config: &AppConfig, entries: &[Entry]) {
             if used || !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
-            if let Ok(_held) = hold(&dir.path()) {
-                let _ = std::fs::remove_dir_all(dir.path());
+            if let Ok(held) = hold(&dir.path()) {
+                found.push((dir.path(), held));
             }
         }
     }
+    found
 }
 
 /// Bring the staging directory of a download back to only its partial file, if baxter ended
@@ -894,15 +941,8 @@ impl Staging {
     /// that nothing removes. Returns where the comic is then.
     fn keep_comic(&mut self, path: &Path) -> PathBuf {
         self.keep = true;
-        let name = self.path.file_name().and_then(|n| n.to_str()?.strip_prefix("baxter-"));
-        let (Some(name), Ok(inner)) = (name, path.strip_prefix(&self.path)) else { return path.to_path_buf() };
-        let mut to = self.path.with_file_name(format!("kept-{name}"));
-        for n in 2.. {
-            if to.symlink_metadata().is_err() {
-                break;
-            }
-            to = self.path.with_file_name(format!("kept-{name}-{n}"));
-        }
+        let Ok(inner) = path.strip_prefix(&self.path) else { return path.to_path_buf() };
+        let to = kept_name(&self.path);
         let renamed = std::fs::rename(&self.path, &to).or_else(|_| {
             // Some file systems do not move what is open
             self.lock = None;

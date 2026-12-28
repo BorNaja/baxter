@@ -48,6 +48,11 @@ impl Covers {
         std::thread::spawn(move || old.evict(max));
     }
 
+    /// The cache on disk, if there is one
+    pub fn disk(&self) -> Option<DiskCache> {
+        self.disk.as_ref().map(|(disk, _)| disk.clone())
+    }
+
     /// Change the size cap of the cache on disk, if there is one
     pub fn limit_disk(&mut self, max: u64) {
         if let Some((disk, _)) = self.disk.take() {

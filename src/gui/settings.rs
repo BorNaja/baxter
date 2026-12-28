@@ -2,6 +2,7 @@
 //! is typed, and applied once it is saved.
 
 use super::state::{Action, App, Message};
+use super::storage::{self, Item};
 use super::{focus, theme};
 use crate::config::{self, AppConfig, NotifyMode, PageFormat, ThemeName, ViewMode};
 use crate::{history, rsync};
@@ -186,8 +187,12 @@ pub enum Edit {
     Save,
     Discard,
     AskReset,
+    /// The answer to that, or to the next one
     KeepAll,
     Reset,
+    /// Ask whether to clear something stored
+    AskClear(Item),
+    Clear(Item),
 }
 
 /// Leaves out what was typed, as it may be a key
@@ -281,8 +286,10 @@ impl App {
     pub fn edit_settings(&mut self, edit: Edit) -> Task<Message> {
         let form = &mut self.settings;
         let before = form.theme();
+        let mut asked = None;
         if !matches!(edit, Edit::Reveal(_)) {
             (form.asking, form.note) = (false, None);
+            asked = self.storage.asking.take();
         }
         match edit {
             Edit::Type(field, value) => form.typed[field as usize] = value,
@@ -300,6 +307,9 @@ impl App {
             Edit::Discard => *form = SettingsForm::new(&self.config),
             Edit::AskReset => form.asking = true,
             Edit::KeepAll => {}
+            Edit::AskClear(item) => self.storage.asking = Some(item),
+            Edit::Clear(item) if asked == Some(item) => return self.clear_stored(item),
+            Edit::Clear(_) => {}
             // The file and the running app change only on the next save
             Edit::Reset => *form = SettingsForm::new(&AppConfig::default()),
         }
@@ -317,22 +327,21 @@ impl App {
         if !self.settings.can_save() {
             return Task::none();
         }
-        let id = self.next_id();
+        self.use_settings(self.settings.whole.clone(), "Settings saved")
+    }
+
+    /// Write `config` to the file and go on with it, or change nothing. `done` says that it worked.
+    pub fn use_settings(&mut self, config: AppConfig, done: &str) -> Task<Message> {
         let saved = match &self.config_path {
-            Some(path) => config::save(path, &self.settings.whole, &self.config).map_err(|e| format!("{e:#}")),
+            Some(path) => config::save(path, &config, &self.config).map_err(|e| format!("{e:#}")),
             None => Err("there is no home directory".into()),
         };
         let kept = match saved {
             Ok(kept) => kept,
-            Err(why) => {
-                self.settings.note = Some((id, Err(format!("Settings not saved: {why}"))));
-                return Task::none();
-            }
+            Err(why) => return self.tell(Err(format!("Settings not saved: {why}"))),
         };
         self.config_warning = None;
-        let config = self.settings.whole.clone();
         self.settings = SettingsForm::new(&config);
-        let applied = self.reload(config);
         let over = match kept {
             // Longer to read, so it stays until the next change
             Some(kept) => {
@@ -341,19 +350,26 @@ impl App {
                 } else {
                     "The file was changed outside baxter; that version"
                 };
-                let note = format!("Settings saved. {was} is kept as {}", config::short(&kept.path));
-                self.settings.note = Some((id, Ok(note)));
+                let note = format!("{done}. {was} is kept as {}", config::short(&kept.path));
+                self.settings.note = Some((self.next_id(), Ok(note)));
                 Task::none()
             }
-            None => {
-                self.settings.note = Some((id, Ok("Settings saved".into())));
-                Task::future(async move {
-                    tokio::time::sleep(NOTE_TIME).await;
-                    Message::SettingsNoteOver(id)
-                })
-            }
+            None => self.tell(Ok(done.into())),
         };
-        Task::batch([applied, over])
+        Task::batch([self.reload(config), over])
+    }
+
+    /// Show how something went: for a while, or if it failed until the next change
+    pub fn tell(&mut self, note: Result<String, String>) -> Task<Message> {
+        let (id, ok) = (self.next_id(), note.is_ok());
+        self.settings.note = Some((id, note));
+        if !ok {
+            return Task::none();
+        }
+        Task::future(async move {
+            tokio::time::sleep(NOTE_TIME).await;
+            Message::SettingsNoteOver(id)
+        })
     }
 }
 
@@ -374,7 +390,7 @@ pub fn view(app: &App) -> Element<'_, Action> {
             let right = column![archives(form), sync(form)].spacing(GAP);
             (column![row![left, right].spacing(GAP)], 1400)
         };
-        let cards = cards.push(paths(app)).spacing(GAP).max_width(most);
+        let cards = cards.push(storage::view(app)).push(paths(app)).spacing(GAP).max_width(most);
         let cards = container(cards).center_x(Fill).padding([4, 20]);
         scrollable(cards).id(focus::SETTINGS).width(Fill).height(Fill).into()
     });
@@ -568,7 +584,7 @@ fn bar(form: &SettingsForm) -> Element<'_, Action> {
     container(bar.spacing(12).align_y(Center)).padding([12, 20]).into()
 }
 
-fn card<'a>(title: &'a str, lines: impl IntoIterator<Item = Element<'a, Action>>) -> Element<'a, Action> {
+pub(super) fn card<'a>(title: &'a str, lines: impl IntoIterator<Item = Element<'a, Action>>) -> Element<'a, Action> {
     let lines = column(lines).spacing(16);
     container(column![text(title).size(16).style(theme::accent), lines].spacing(16))
         .padding(18)
@@ -578,7 +594,7 @@ fn card<'a>(title: &'a str, lines: impl IntoIterator<Item = Element<'a, Action>>
 }
 
 /// What a setting is, and what changes it
-fn line<'a>(label: &'a str, hint: &'a str, ink: theme::Ink, control: Element<'a, Action>) -> Element<'a, Action> {
+pub(super) fn line<'a>(label: &'a str, hint: &'a str, ink: theme::Ink, control: Element<'a, Action>) -> Element<'a, Action> {
     let hint = (!hint.is_empty()).then(|| text(hint).size(12).style(ink));
     let about = column![text(label).size(14)].push(hint).spacing(3).width(FillPortion(1));
     row![about, container(control).width(FillPortion(1))].spacing(20).align_y(Center).into()

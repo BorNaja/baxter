@@ -25,3 +25,4 @@ pub mod process;
 pub mod rsync;
 pub mod scraper;
 pub mod signals;
+pub mod storage;

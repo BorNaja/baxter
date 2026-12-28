@@ -54,17 +54,18 @@ impl DiskCache {
         let _ = fs::remove_file(self.path(key));
     }
 
+    /// The files of the cache: when each was last used, its size, and where it is
+    pub fn files(&self) -> impl Iterator<Item = (SystemTime, u64, PathBuf)> {
+        let entries = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        entries.filter(|e| e.path().extension().is_some_and(|x| x == self.extension || x == "tmp")).filter_map(|e| {
+            let meta = e.metadata().ok().filter(fs::Metadata::is_file)?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+    }
+
     /// Delete the files used longest ago until at most `max` bytes are left
     pub fn evict(&self, max: u64) {
-        let Ok(entries) = fs::read_dir(&self.dir) else { return };
-        let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == self.extension || x == "tmp"))
-            .filter_map(|e| {
-                let meta = e.metadata().ok()?;
-                Some((meta.modified().ok()?, meta.len(), e.path()))
-            })
-            .collect();
+        let mut files: Vec<_> = self.files().collect();
         files.sort_by_key(|f| std::cmp::Reverse(f.0));
         let mut kept = 0;
         for (_, size, path) in files {
