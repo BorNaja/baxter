@@ -647,7 +647,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_daemon_for_the_same_folder_is_told_whatever_it_hides() {
-        if std::process::Command::new("rsync").arg("--version").output().is_err() {
+        // The openrsync of macOS cannot be the daemon
+        let version = std::process::Command::new("rsync").arg("--version").output();
+        if !version.is_ok_and(|v| v.stdout.starts_with(b"rsync  version")) {
+            assert!(!cfg!(target_os = "linux") || std::env::var_os("CI").is_none(), "CI has to run this on Linux");
             return;
         }
         for (hides, extra) in [

@@ -487,13 +487,8 @@ fn extract(
                 relative = cleaned;
             }
         }
-        if cfg!(windows) {
-            // What follows a ":" would go into a hidden stream of the file
-            relative.set_file_name(naming::safe_filename(&relative.file_name().unwrap_or_default().to_string_lossy()));
-        }
         let target = staging.join(relative);
-        // No name is left of one that ends in ".."
-        if target == staging || !target.starts_with(staging) || target.file_name().is_none() {
+        if target == staging || !target.starts_with(staging) {
             return Err(Failure::Invalid("unsafe path in zip".into()));
         }
         let mut entry = archive.by_index(*index).map_err(invalid)?;
@@ -942,13 +937,14 @@ pub mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// What follows the ":" would go into a hidden stream of a file "Saga"
     #[cfg(windows)]
     #[test]
     fn a_colon_in_a_name_hides_no_comic() {
         let (root, dir) = folders();
         let file = download(&dir, "Pack.zip", &zip_of(&[("Saga: 1.cbz", b"1"), ("Saga: 2.cbz", b"2")]));
-        put(&file, "Pack", Rules { clean: false, ..RULES }, || false).unwrap();
-        assert_eq!(names(&dir), ["Pack/Saga 1.cbz", "Pack/Saga 2.cbz"]);
+        assert!(matches!(put(&file, "Pack", RULES, || false), Err(Failure::Invalid(_))));
+        assert_eq!(names(&dir), [""; 0]);
         fs::remove_dir_all(root).unwrap();
     }
 
