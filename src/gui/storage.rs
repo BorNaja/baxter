@@ -7,8 +7,10 @@ use super::theme;
 use crate::config::{self, AppConfig};
 use crate::download::size;
 use crate::storage::{Store, Usage};
+use iced::advanced::widget::{Operation, Tree};
+use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer};
 use iced::widget::{button, column, row, text};
-use iced::{Alignment, Center, Element, Fill, Task};
+use iced::{Alignment, Center, Element, Event, Fill, Length, Pixels, Rectangle, Renderer, Size, Task, Theme, Vector};
 use std::collections::HashSet;
 use std::time::Instant;
 use tokio::task::spawn_blocking;
@@ -278,6 +280,9 @@ impl App {
     }
 }
 
+/// How high the line of the title and of the buttons is. With whole pixels they have the same center.
+const LABEL: Pixels = Pixels(16.0);
+
 /// Before everything is cleared
 const QUESTION: &str = "Clear both caches, ended downloads, leftover staging folders and old settings and history files? \
     Ended downloads can then no longer be synced from here. \
@@ -285,7 +290,8 @@ const QUESTION: &str = "Clear both caches, ended downloads, leftover staging fol
 
 pub fn view(app: &App) -> Element<'_, Action> {
     let act = |label, style: fn(&iced::Theme, button::Status) -> button::Style, edit: Option<Edit>| {
-        button(text(label).size(13)).padding([6, 12]).style(style).on_press_maybe(edit.map(Action::Settings))
+        let label = text(label).size(13).line_height(LABEL);
+        button(label).padding([6, 12]).style(style).on_press_maybe(edit.map(Action::Settings))
     };
     // Where the button was that asks, so that the pointer is there already
     let answers = |target, confirm| {
@@ -300,9 +306,10 @@ pub fn view(app: &App) -> Element<'_, Action> {
     } else {
         row![act("Clear all", theme::destructive, app.any_stored().then_some(Edit::AskClear(Target::All)))]
     };
-    let title = text("Storage").size(16).style(theme::accent).width(Fill);
+    let title = text("Storage").size(16).line_height(LABEL).style(theme::accent).width(Fill);
     let question = asked.then(|| text(QUESTION).size(12).style(theme::warning));
-    let header = column![row![title, button].spacing(8).align_y(Center)].push(question).spacing(8);
+    let header = Snapped(row![title, button].spacing(8).align_y(Center).into());
+    let header = column![Element::new(header)].push(question).spacing(8);
 
     let comics = small(config::short(&app.config.output_path())).into();
     let comics = line("Comics", "Where downloads go. Never cleared from here", theme::muted, comics);
@@ -323,4 +330,71 @@ pub fn view(app: &App) -> Element<'_, Action> {
         line(item.label(), hint, ink, control.into())
     });
     card_with(header.into(), std::iter::once(comics).chain(items))
+}
+
+/// Draws its content at whole pixels. Between two of them, iced moves a button to the nearest one
+/// but text to the one above, which would then not be centered on each other.
+struct Snapped<'a>(Element<'a, Action>);
+
+impl Widget<Action, Theme, Renderer> for Snapped<'_> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.0)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.0));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.0.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        self.0.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.0.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Action>,
+        viewport: &Rectangle,
+    ) {
+        self.0.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.0.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let y = layout.bounds().y;
+        renderer.with_translation(Vector::new(0.0, y.round() - y), |renderer| {
+            self.0.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        });
+    }
 }

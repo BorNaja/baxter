@@ -510,7 +510,7 @@ fn general(form: &SettingsForm) -> Element<'_, Action> {
         [
             line("Theme", "Shown at once, kept once saved. System follows the desktop", theme::muted, themes.into()),
             typed(form, Field::OutputDir, "Download directory", "Blank is ~/Downloads/Comics", ""),
-            typed(form, Field::Concurrent, "Downloads at once", "From 1 to 5; the others wait", ""),
+            typed(form, Field::Concurrent, "Parallel downloads", "From 1 to 5; the others wait", ""),
             choice(
                 "Default view",
                 "How results are shown at first",
