@@ -23,6 +23,7 @@ use crate::process;
 use crate::scraper::{Batch, ComicDetails, FeedSource};
 use crate::storage::Usage;
 use anyhow::Result;
+use iced::keyboard::Modifiers;
 use iced::theme::Mode;
 use iced::widget::image;
 use iced::{Task, Theme, system, task};
@@ -66,12 +67,12 @@ pub enum Action {
     NextPage,
     /// Open the comic at this index
     Open(usize),
-    /// Download the comic at this index without opening it
-    Queue(usize),
-    /// Cancel all downloads of the page at this address, but for paused ones
-    CancelPage(String),
-    /// Resume the paused downloads of the page at this address
-    ResumePage(String),
+    /// Select the comic at this index, as the modifiers say, or open it with a second click
+    Click(usize),
+    SelectAll,
+    ClearSelection,
+    /// Download the selected comics without opening them
+    QueueSelected,
     CloseDetail,
     RetryDetails,
     Tick(usize),
@@ -112,6 +113,8 @@ pub enum Action {
 pub enum Message {
     Action(Action),
     Shortcut(Shortcut),
+    /// Those that are held now
+    Modifiers(Modifiers),
     Feed {
         id: u64,
         result: Result<Batch>,
@@ -225,6 +228,8 @@ pub struct App {
     /// Whether it was installed at the start
     pub has_rsync: bool,
     pub view: View,
+    /// The keys that are held, as clicks do not tell
+    pub modifiers: Modifiers,
     pub browse: Browse,
     pub detail: Option<Detail>,
     pub peek: Option<Viewer>,
@@ -285,6 +290,7 @@ impl App {
             extractor: Extractor::find(),
             has_rsync: process::find("rsync").is_some(),
             view: View::Browse,
+            modifiers: Modifiers::empty(),
             browse: Browse::new(&config),
             detail: None,
             peek: None,
@@ -343,6 +349,10 @@ impl App {
         match message {
             Message::Action(action) => self.act(action),
             Message::Shortcut(shortcut) => self.shortcut(shortcut),
+            Message::Modifiers(modifiers) => {
+                self.modifiers = modifiers;
+                Task::none()
+            }
             Message::Feed { id, result } => self.show_feed(id, result),
             Message::Cover { url, result } => {
                 self.images.insert(url, result.map_or(Cover::Failed, Cover::Ready));
@@ -441,7 +451,10 @@ impl App {
             Action::PreviousPage => return self.previous_page(),
             Action::NextPage => return self.next_page(),
             Action::Open(index) => return self.open_comic(index),
-            Action::Queue(index) => return self.queue(index),
+            Action::Click(index) => return self.click_comic(index),
+            Action::SelectAll => self.browse.select_all(),
+            Action::ClearSelection => self.browse.selection.clear(),
+            Action::QueueSelected => return self.queue_selected(),
             Action::CloseDetail => self.detail = None,
             Action::RetryDetails => return self.fetch_details(),
             Action::Tick(index) => {
@@ -461,8 +474,6 @@ impl App {
             Action::PauseAll => self.pause(|_| true),
             Action::Resume(id) => return self.resume(|t| t.id == id),
             Action::ResumeAll => return self.resume(|_| true),
-            Action::CancelPage(url) => self.cancel_page(&url),
-            Action::ResumePage(url) => return self.resume_page(&url),
             Action::Retry(id) => return self.retry(id),
             Action::Dismiss(id) => self.clear(|t| t.id == id),
             Action::ClearFinished => self.clear(DownloadTask::is_finished),

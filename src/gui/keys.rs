@@ -16,7 +16,10 @@ pub enum Shortcut {
     SaveSettings,
     NextInput,
     PreviousInput,
-    /// Close what is on top
+    SelectAll,
+    /// Open the selected comic
+    OpenSelected,
+    /// Close what is on top, or else select nothing
     Dismiss,
 }
 
@@ -51,15 +54,29 @@ pub fn shortcut(key: &Key, physical: Physical, modifiers: Modifiers) -> Option<S
     }
 }
 
+/// Those that a text input with the focus takes for itself, so the [`Shield`] must not know them
+fn when_not_typing(key: &Key, physical: Physical, modifiers: Modifiers) -> Option<Shortcut> {
+    match key {
+        Key::Named(Named::Enter) if modifiers.is_empty() => Some(Shortcut::OpenSelected),
+        _ if modifiers == Modifiers::COMMAND && key.to_latin(physical)?.eq_ignore_ascii_case(&'a') => Some(Shortcut::SelectAll),
+        _ => None,
+    }
+}
+
 /// For `event::listen_with`
 pub fn on_event(event: Event, status: event::Status, _: window::Id) -> Option<Message> {
+    if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
+        return Some(Message::Modifiers(modifiers));
+    }
     let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, repeat, .. }) = event else { return None };
     // The shield captures those with Ctrl. Escape in a text input only leaves the input.
     if status == event::Status::Captured && !modifiers.command() {
         return None;
     }
     // Holding Tab moves on, but holding Ctrl+R must not fetch again and again
-    let shortcut = shortcut(&key, physical_key, modifiers)?;
+    let typed = status == event::Status::Captured;
+    let shortcut = shortcut(&key, physical_key, modifiers)
+        .or_else(|| if typed { None } else { when_not_typing(&key, physical_key, modifiers) })?;
     let moves = matches!(shortcut, Shortcut::NextInput | Shortcut::PreviousInput);
     (!repeat || moves).then_some(Message::Shortcut(shortcut))
 }
@@ -125,8 +142,16 @@ impl App {
             Shortcut::NextInput => return operation::focus_next().chain(focus::reveal()),
             Shortcut::PreviousInput => return operation::focus_previous().chain(focus::reveal()),
             Shortcut::Refresh if self.view == View::Browse => Action::ApplyFilters,
+            Shortcut::SelectAll if self.view == View::Browse => Action::SelectAll,
+            Shortcut::OpenSelected if self.view == View::Browse => match self.browse.only_selected() {
+                Some(index) => Action::Open(index),
+                None => return Task::none(),
+            },
+            Shortcut::Dismiss if self.view == View::Browse => Action::ClearSelection,
             Shortcut::SaveSettings if self.view == View::Settings && self.settings.can_save() => Action::Settings(Edit::Save),
-            Shortcut::Refresh | Shortcut::SaveSettings | Shortcut::Dismiss => return Task::none(),
+            Shortcut::Refresh | Shortcut::SaveSettings | Shortcut::SelectAll | Shortcut::OpenSelected | Shortcut::Dismiss => {
+                return Task::none();
+            }
         };
         self.act(action)
     }

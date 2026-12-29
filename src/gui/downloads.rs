@@ -44,7 +44,7 @@ impl DownloadTask {
         self.status == DownloadStatus::Choosing
     }
 
-    fn is_unfinished(&self) -> bool {
+    pub(super) fn is_unfinished(&self) -> bool {
         use DownloadStatus::{Choosing, Downloading, Extracting, Paused, Pending};
         matches!(self.status, Pending | Paused | Choosing | Downloading | Extracting)
     }
@@ -269,26 +269,6 @@ impl App {
         }
         self.record(&[]);
         self.start_downloads()
-    }
-
-    /// Cancel all that is not over yet of the page at `url`, from its button in the results. Not
-    /// what is paused: only its own button in Downloads deletes that partial file.
-    pub fn cancel_page(&mut self, url: &str) {
-        if self.browse.is_just_uncovered() || self.browse.is_double_click(url) {
-            return;
-        }
-        let ids: Vec<u64> = self.unfinished_of(url).filter(|t| !t.is_paused()).map(|t| t.id).collect();
-        for id in ids {
-            self.cancel(id);
-        }
-    }
-
-    /// Resume all that is paused of the page at `url`, from its button in the results
-    pub fn resume_page(&mut self, url: &str) -> Task<Message> {
-        if self.browse.is_just_uncovered() || self.browse.is_double_click(url) {
-            return Task::none();
-        }
-        self.resume(|t| t.url == url)
     }
 
     /// Whether it has ended for good: one that was cancelled may still save its file, or

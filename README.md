@@ -88,9 +88,13 @@ Storage, at the end of the Settings tab, shows what baxter stores and clears it:
 | `Ctrl+L` | Search |
 | `Ctrl+R`, `F5` | Refresh the results |
 | `Ctrl+S` | Save the settings |
+| `Ctrl+A` | Select all results, or those of the page in Grid and List |
+| `Enter` | Open the selected comic |
 | `Tab`, `Shift+Tab` | Next or previous text input |
-| `Esc` | Close what is on top |
+| `Esc` | Close what is on top, or clear the selection |
 | `Ctrl+Q`, `Alt+F4` | Quit |
+
+In Browse, a click selects a comic, and a double click opens it. `Ctrl`+click adds a comic to the selection or takes it out, and `Shift`+click selects all from the last one clicked. The bar at the bottom downloads what is selected.
 
 On macOS it is `Cmd` instead of `Ctrl`. Quitting during a download or sync asks first, unless that is turned off in the settings.
 

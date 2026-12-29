@@ -2,11 +2,10 @@
 //! style functions here look them up from the theme that is drawn with.
 
 use crate::config::ThemeName;
-use iced::gradient::Linear;
 use iced::theme::palette::{Extended, Pair};
 use iced::theme::{self, Base, Mode};
 use iced::widget::{button, container, pick_list, progress_bar, text, text_input};
-use iced::{Border, Color, Degrees, Theme, border, color};
+use iced::{Border, Color, Theme, border, color};
 use std::sync::LazyLock;
 
 struct Palette {
@@ -447,49 +446,27 @@ pub fn destructive(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// The button of something that runs, filled from the left up to `part`. Without that, a fainter
-/// fill says that it runs. The fill of one that is paused has no color.
-pub fn filled_to(part: Option<f32>, paused: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// How much of the accent is in the ground of what is selected, so that text is legible on it
+const TINT: f32 = 0.12;
+
+/// A comic of the results, all of which can be pressed. The accent is for those that are selected.
+pub fn card(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
         let p = colors(theme);
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let mut style = filled(p.disabled, p.text, if hovered { p.text_muted } else { p.border });
-        style.background = Some(match part {
-            None => tint(p, FILL / 2.0).into(),
-            Some(part) => {
-                // Two stops right next to each other make a sharp edge
-                let edge = part.clamp(0.0, 1.0) * (1.0 - EDGE);
-                Linear::new(Degrees(90.0))
-                    .add_stop(edge, if paused { paused_fill(p) } else { tint(p, FILL) })
-                    .add_stop(edge + EDGE, p.disabled)
-                    .into()
-            }
-        });
-        style
+        if selected {
+            let line = if hovered { p.accent_hover } else { p.accent };
+            let mut style = filled(mix(p.accent, p.card, TINT), p.text, line);
+            style.border.width = 2.0;
+            return style;
+        }
+        if hovered { filled(p.raised, p.text, p.text_muted) } else { filled(p.card, p.text, p.border) }
     }
 }
 
-/// How much of the accent is in the filled part of a button, so that its text is legible on it
-const FILL: f32 = 0.3;
-/// How wide the edge of that part is, of the whole button
-const EDGE: f32 = 0.002;
-
-fn paused_fill(p: &Palette) -> Color {
-    mix(p.text_muted, p.disabled, FILL)
-}
-
-/// The accent over the ground of such a button, which hides the cover behind it
-fn tint(p: &Palette, part: f32) -> Color {
-    mix(p.accent, p.disabled, part)
-}
-
-/// A comic of the grid, all of which can be pressed
-pub fn card(theme: &Theme, status: button::Status) -> button::Style {
-    let p = colors(theme);
-    match status {
-        button::Status::Hovered | button::Status::Pressed => filled(p.raised, p.text, p.accent),
-        _ => filled(p.card, p.text, p.border),
-    }
+/// The lesser texts on such a comic. Muted ones would be too faint on the tint of a selected one.
+pub fn on_card(selected: bool) -> Ink {
+    if selected { text::default } else { muted }
 }
 
 pub fn panel(theme: &Theme) -> container::Style {
@@ -557,6 +534,14 @@ pub fn local_badge(theme: &Theme) -> container::Style {
 
 pub fn komga_badge(theme: &Theme) -> container::Style {
     badge(theme, colors(theme).komga)
+}
+
+/// How far a download is, also over a cover. It looks like no button, as it is none.
+pub fn status_badge(paused: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let p = colors(theme);
+        badge(theme, if paused { p.text_muted } else { p.accent }).color(p.text)
+    }
 }
 
 pub fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
@@ -654,6 +639,31 @@ mod tests {
     }
 
     #[test]
+    fn selected_comics_stand_out_and_are_legible_in_every_theme() {
+        use button::Status::{Active, Hovered, Pressed};
+        for name in ThemeName::ALL {
+            let (theme, p) = (theme(name), palette(name));
+            for status in [Active, Hovered, Pressed] {
+                let style = card(true)(&theme, status);
+                let Some(iced::Background::Color(fill)) = style.background else { panic!("{name}: no fill") };
+                // The facts too, as muted text would be too faint on the tint
+                assert_eq!(on_card(true)(&theme).color, None);
+                let contrast = style.text_color.relative_contrast(fill);
+                assert!(contrast >= 4.5, "{name}: {status:?} has {contrast}");
+                let (line, tint) = (style.border.color.relative_contrast(fill), fill.relative_contrast(p.card));
+                assert!(line >= 3.0 && tint >= 1.05, "{name}: {status:?} has {line}, {tint}");
+                assert_ne!(style.border.color, card(false)(&theme, status).border.color, "{name}: {status:?}");
+            }
+            for paused in [false, true] {
+                let style = status_badge(paused)(&theme);
+                let Some(iced::Background::Color(fill)) = style.background else { panic!("{name}: no fill") };
+                let contrast = style.text_color.unwrap().relative_contrast(fill);
+                assert!(contrast >= 4.5, "{name}: the status has {contrast}");
+            }
+        }
+    }
+
+    #[test]
     fn texts_are_legible_in_every_theme() {
         for name in ThemeName::ALL {
             let p = palette(name);
@@ -673,10 +683,6 @@ mod tests {
             check("text on raised", p.text, p.raised, 7.0);
             check("muted on raised", p.text_muted, p.raised, 3.3);
             check("a disabled button", p.on_disabled, p.disabled, 3.5);
-            check("a filled button", p.text, tint(p, FILL), 4.5);
-            check("the fill of a button", tint(p, FILL), p.disabled, 1.2);
-            check("a paused button", p.text, paused_fill(p), 4.5);
-            check("the fill of a paused button", paused_fill(p), p.disabled, 1.2);
             check("an accent button", p.on_accent, p.accent, 4.4);
             check("a hovered accent button", p.on_accent, p.accent_hover, 4.4);
             check("the error bar", p.on_error_bar, p.error_bar, 4.5);

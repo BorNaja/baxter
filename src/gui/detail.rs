@@ -13,6 +13,7 @@ use crate::scraper::{self, ComicDetails, ComicResult};
 use anyhow::Result;
 use iced::widget::{button, checkbox, column, container, row, scrollable, space, text};
 use iced::{Center, Element, Fill, Task};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub enum Page {
@@ -114,15 +115,24 @@ impl App {
         }
     }
 
-    /// Queue the comic at `index` as a whole, unless it is on its way. If its page has several
-    /// books, the download asks for a choice.
-    pub fn queue(&mut self, index: usize) -> Task<Message> {
-        let Some(comic) = self.browse.comics.get(index).cloned() else { return Task::none() };
-        if self.browse.is_double_click(&comic.page_url) || self.in_progress(&comic.page_url, None).is_some() {
+    /// The selected comics that are not on their way, as they are listed
+    pub fn queueable(&self) -> impl Iterator<Item = &ComicResult> {
+        let busy: HashSet<&str> = self.downloads.iter().filter(|t| t.is_unfinished()).map(|t| t.url.as_str()).collect();
+        self.browse.comics.iter().filter(move |c| self.browse.selection.has(c) && !busy.contains(c.page_url.as_str()))
+    }
+
+    /// Queue the selected comics as a whole, but for those that are on their way. If the page of
+    /// one has several books, its download asks for a choice.
+    pub fn queue_selected(&mut self) -> Task<Message> {
+        let comics: Vec<_> = self.queueable().cloned().collect();
+        if comics.is_empty() || self.browse.is_just_uncovered() {
             return Task::none();
         }
-        let task = self.new_download(comic);
-        self.downloads.push(task);
+        for comic in comics {
+            let task = self.new_download(comic);
+            self.downloads.push(task);
+        }
+        self.browse.selection.clear();
         self.record(&[]);
         self.start_downloads()
     }

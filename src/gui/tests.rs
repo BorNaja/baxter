@@ -1,7 +1,6 @@
 //! The app without its window: messages go in, and the state is looked at. What the
 //! tasks would do is fed in by hand, or by running the events of a download.
 
-use super::browse::on_click;
 use super::downloads::events;
 use super::keys::{self, Shortcut};
 use super::peek::{Book, Page, Turn, Viewer};
@@ -76,6 +75,26 @@ fn open(app: &mut App, groups: &[&str]) {
     act(app, Action::Open(0));
     let details = ComicDetails { title: "Saga".into(), groups: groups.iter().map(|g| group(g)).collect(), ..Default::default() };
     let _ = app.update(Message::Details { id: app.last_id, result: Ok(details) });
+}
+
+fn click(app: &mut App, index: usize, modifiers: Modifiers) {
+    let _ = app.update(Message::Modifiers(modifiers));
+    act(app, Action::Click(index));
+    let _ = app.update(Message::Modifiers(Modifiers::empty()));
+}
+
+/// Which comics are selected
+fn selected(app: &App) -> Vec<usize> {
+    (0..app.browse.comics.len()).filter(|i| app.browse.selection.has(&app.browse.comics[*i])).collect()
+}
+
+/// Select only these comics, in this order, and download them
+fn queue(app: &mut App, indices: &[usize]) {
+    act(app, Action::ClearSelection);
+    indices.iter().for_each(|index| click(app, *index, Modifiers::COMMAND));
+    // Not a double click that closed a dialog
+    app.browse.uncovered = None;
+    act(app, Action::QueueSelected);
 }
 
 fn statuses(app: &App) -> Vec<DownloadStatus> {
@@ -1141,6 +1160,7 @@ fn letter(c: &str) -> Key {
 }
 
 const ESCAPE: Key = Key::Named(key::Named::Escape);
+const ENTER: Key = Key::Named(key::Named::Enter);
 
 #[tokio::test]
 async fn quitting_asks_only_while_something_runs() {
@@ -1259,6 +1279,17 @@ fn keys_are_read_as_shortcuts() {
     assert_eq!(named(Modifiers::SHIFT, key::Named::Tab, false), Some(Shortcut::PreviousInput));
     for modifiers in [Modifiers::ALT, Modifiers::ALT | Modifiers::SHIFT] {
         assert_eq!(named(modifiers, key::Named::Tab, false), None);
+    }
+    // Those of a text input too, if it has the focus
+    for status in [Captured, Ignored] {
+        let free = status == Ignored;
+        let enter = read(Modifiers::empty(), ENTER, status, false);
+        assert_eq!(enter, free.then_some(Shortcut::OpenSelected));
+        let all = read(Modifiers::COMMAND, letter("a"), status, false);
+        assert_eq!(all, free.then_some(Shortcut::SelectAll));
+    }
+    for modifiers in [Modifiers::empty(), Modifiers::COMMAND | Modifiers::ALT, Modifiers::COMMAND | Modifiers::SHIFT] {
+        assert_eq!(read(modifiers, letter("a"), Ignored, false), None);
     }
     // It leaves the text input first
     assert_eq!(read(Modifiers::empty(), ESCAPE, Captured, false), None);
@@ -1731,7 +1762,7 @@ fn a_comic_is_queued_from_its_card_only_once() {
     let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
     bring(&mut a, 0..2, 2, true);
     for index in [0, 0, 1, 1, 9] {
-        act(&mut a, Action::Queue(index));
+        queue(&mut a, &[index]);
     }
     assert_eq!((statuses(&a), a.detail.is_none()), (vec![Downloading, Pending], true));
     assert_eq!(a.downloads[1].url, comic(1).page_url);
@@ -1746,7 +1777,7 @@ fn a_comic_is_queued_from_its_card_only_once() {
     let id = a.downloads[0].id;
     let groups = vec![group("Book 1"), group("Book 2")];
     let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Choose(groups))) });
-    act(&mut a, Action::Queue(0));
+    queue(&mut a, &[0]);
     assert_eq!(statuses(&a), [Choosing, Downloading]);
     open(&mut a, &["Book 1", "Book 2"]);
     act(&mut a, Action::Tick(1));
@@ -1759,44 +1790,8 @@ fn a_comic_is_queued_from_its_card_only_once() {
     let _ = a.update(Message::Download { id: other, event: saved(&dir) });
     act(&mut a, Action::Cancel(id));
     let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
-    act(&mut a, Action::Queue(1));
+    queue(&mut a, &[1]);
     assert_eq!(statuses(&a), [Completed, Cancelled, Downloading]);
-    drop(a);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn a_second_click_on_the_button_of_a_comic_cancels_but_not_a_double_click() {
-    use DownloadStatus::{Cancelled, Downloading, Pending};
-    let dir = temp_dir();
-    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
-    bring(&mut a, 0..2, 2, true);
-    let cancel = |n: u32| Action::CancelPage(comic(n).page_url);
-    let later = |a: &mut App| a.browse.clicked.as_mut().unwrap().1 -= Duration::from_secs(1);
-    act(&mut a, Action::Queue(0));
-    act(&mut a, cancel(0));
-    assert_eq!(statuses(&a), [Downloading]);
-    later(&mut a);
-    act(&mut a, cancel(0));
-    // Nor does a double click queue it again
-    act(&mut a, Action::Queue(0));
-    assert_eq!(statuses(&a), [Cancelled]);
-    let id = a.downloads[0].id;
-    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
-
-    // All books of the page, whether they run or wait, and nothing else
-    open(&mut a, &["Book 1", "Book 2"]);
-    act(&mut a, Action::TickAll);
-    act(&mut a, Action::Download);
-    act(&mut a, Action::Queue(1));
-    // The second click on a button of the dialog may land on one of the results
-    act(&mut a, cancel(0));
-    act(&mut a, Action::CloseDetail);
-    act(&mut a, cancel(0));
-    assert_eq!(statuses(&a), [Cancelled, Downloading, Pending, Pending]);
-    a.browse.uncovered = None;
-    act(&mut a, cancel(0));
-    assert_eq!(statuses(&a), [Cancelled, Cancelled, Cancelled, Pending]);
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1876,7 +1871,7 @@ async fn pausing(dir: &Path, stage: &str) -> (App, u64, Pin<Box<dyn Stream<Item 
     a.config.staging_dir = dir.join(stage).to_str().unwrap().into();
     show(&mut a, 1, 2, true);
     a.browse.comics[0].page_url = url;
-    act(&mut a, Action::Queue(0));
+    queue(&mut a, &[0]);
     let id = a.downloads[0].id;
     let mut stream = run_active(&mut a);
     while a.downloads[0].bytes_downloaded < 4 {
@@ -1986,7 +1981,7 @@ fn paused_downloads_are_passed_over_until_resumed() {
     let dir = temp_dir();
     let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
     bring(&mut a, 0..4, 2, true);
-    (0..4).for_each(|index| act(&mut a, Action::Queue(index)));
+    (0..4).for_each(|index| queue(&mut a, &[index]));
     let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
     let stopped = |a: &mut App, n: usize| {
         let _ = a.update(Message::Download { id: ids[n], event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
@@ -2139,17 +2134,15 @@ fn a_paused_comic_is_not_queued_again() {
     bring(&mut a, 0..1, 2, true);
     let end = |a: &mut App, id, event| drop(a.update(Message::Download { id, event }));
     // An earlier try that failed
-    act(&mut a, Action::Queue(0));
+    queue(&mut a, &[0]);
     let failed = a.downloads[0].id;
     end(&mut a, failed, DownloadEvent::Finished(Err(anyhow::anyhow!("offline"))));
-    a.browse.clicked = None;
-    act(&mut a, Action::Queue(0));
+    queue(&mut a, &[0]);
     let id = a.downloads[1].id;
     act(&mut a, Action::Pause(id));
     end(&mut a, id, DownloadEvent::Finished(Ok(Outcome::Cancelled)));
 
-    a.browse.clicked = None;
-    act(&mut a, Action::Queue(0));
+    queue(&mut a, &[0]);
     open(&mut a, &["Saga"]);
     act(&mut a, Action::Download);
     act(&mut a, Action::CloseDetail);
@@ -2216,7 +2209,7 @@ fn a_choice_that_crosses_a_pause_leaves_no_trace_of_it() {
     let dir = temp_dir();
     let mut a = app(&dir, AppConfig::default());
     show(&mut a, 1, 2, true);
-    act(&mut a, Action::Queue(0));
+    queue(&mut a, &[0]);
     let id = a.downloads[0].id;
     act(&mut a, Action::Pause(id));
     let groups = vec![group("Book 1"), group("Book 2")];
@@ -2232,40 +2225,175 @@ fn a_choice_that_crosses_a_pause_leaves_no_trace_of_it() {
 }
 
 #[test]
-fn a_click_on_a_paused_comic_resumes_it_and_never_deletes_it() {
-    use DownloadStatus::{Cancelled, Downloading, Paused, Pending};
-    let dir = temp_dir();
-    let part = paused(&dir);
-    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
-    let later = |a: &mut App| a.browse.clicked.as_mut().unwrap().1 -= Duration::from_secs(1);
-    let click = |a: &mut App| {
-        let (hint, action) = on_click(&a.downloads[0]);
-        act(a, action);
-        hint
+fn held_keys_reach_the_clicks() {
+    let held = |modifiers| {
+        let event = iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers));
+        // Also while a text input has the focus
+        keys::on_event(event, event::Status::Captured, window::Id::unique())
     };
-    assert_eq!(click(&mut a), "Click to resume");
-    assert_eq!((statuses(&a), a.downloads[0].bytes_downloaded), (vec![Downloading], 3));
-    assert!(part.is_file());
-    // Nor do more quick clicks cancel what the first one resumed, however many there are
-    for _ in 0..3 {
-        a.browse.clicked.as_mut().unwrap().1 -= Duration::from_millis(300);
-        assert_eq!(click(&mut a), "Click to cancel");
-        assert_eq!(statuses(&a), [Downloading]);
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..5, 2, true);
+    act(&mut a, Action::Click(3));
+    for (modifiers, index, now) in [(Modifiers::SHIFT, 1, vec![1, 2, 3]), (Modifiers::empty(), 4, vec![4])] {
+        let _ = a.update(held(modifiers).unwrap());
+        act(&mut a, Action::Click(index));
+        assert_eq!(selected(&a), now);
     }
-    assert!(part.is_file());
+    // The second click opens it
+    act(&mut a, Action::Click(4));
+    assert_eq!(a.detail.as_ref().map(|d| d.comic.page_url.clone()), Some(comic(4).page_url));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
-    // Beside a book that is not paused, the button cancels only that
-    let id = a.downloads[0].id;
-    act(&mut a, Action::Pause(id));
-    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
-    let mut other = a.downloads[0].clone();
-    (other.id, other.status, other.options.resume) = (99, Pending, None);
-    a.downloads.push(other);
-    let url = a.downloads[0].url.clone();
-    later(&mut a);
-    act(&mut a, Action::CancelPage(url));
-    assert_eq!(statuses(&a), [Paused, Cancelled]);
-    assert!(part.is_file());
+#[test]
+fn keys_select_and_open_only_in_browse() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..5, 2, true);
+    let all = |a: &mut App| press(a, Modifiers::COMMAND, letter("a"));
+    let enter = |a: &mut App| press(a, Modifiers::empty(), ENTER);
+    enter(&mut a);
+    assert!(a.detail.is_none(), "nothing is selected");
+    all(&mut a);
+    assert_eq!(selected(&a), [0, 1, 2, 3, 4]);
+    enter(&mut a);
+    assert!(a.detail.is_none(), "several are selected");
+    press(&mut a, Modifiers::empty(), ESCAPE);
+    assert!(selected(&a).is_empty());
+
+    click(&mut a, 2, Modifiers::empty());
+    enter(&mut a);
+    assert_eq!(a.detail.as_ref().map(|d| d.comic.page_url.clone()), Some(comic(2).page_url));
+    all(&mut a);
+    // It closes the comic first
+    press(&mut a, Modifiers::empty(), ESCAPE);
+    assert_eq!((selected(&a), a.detail.is_none()), (vec![2], true));
+
+    act(&mut a, Action::Show(View::Downloads));
+    for key in [ESCAPE, ENTER] {
+        press(&mut a, Modifiers::empty(), key);
+    }
+    all(&mut a);
+    act(&mut a, Action::Show(View::Browse));
+    assert_eq!((selected(&a), a.detail.is_none()), (vec![2], true));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn all_is_the_page_or_what_was_loaded_if_it_scrolls() {
+    let dir = temp_dir();
+    let mut a = app(&dir, config(ViewMode::Scroll));
+    bring(&mut a, 0..50, 5, false);
+    let all = |a: &mut App| {
+        press(a, Modifiers::COMMAND, letter("a"));
+        selected(a)
+    };
+    assert_eq!(all(&mut a), (0..50).collect::<Vec<_>>());
+    act(&mut a, Action::ViewAs(ViewMode::Grid));
+    assert_eq!(all(&mut a), (0..12).collect::<Vec<_>>());
+    act(&mut a, Action::NextPage);
+    assert_eq!(selected(&a), (0..12).collect::<Vec<_>>(), "turning the page keeps it");
+    assert_eq!(all(&mut a), (12..24).collect::<Vec<_>>());
+    act(&mut a, Action::ViewAs(ViewMode::List));
+    assert_eq!(all(&mut a), (0..24).collect::<Vec<_>>());
+    // The last page is short, and still on its way
+    act(&mut a, Action::NextPage);
+    act(&mut a, Action::NextPage);
+    assert!(a.browse.loading.is_some());
+    assert_eq!(all(&mut a), [48, 49]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // Of a page of which nothing is there yet, there is nothing to select
+    let dir = temp_dir();
+    let mut a = app(&dir, config(ViewMode::Grid));
+    bring(&mut a, 0..12, 2, false);
+    click(&mut a, 3, Modifiers::empty());
+    act(&mut a, Action::NextPage);
+    assert_eq!((a.browse.drawn().0, all(&mut a)), (0..0, vec![3]));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_selection_lasts_as_long_as_its_results() {
+    let dir = temp_dir();
+    let mut a = app(&dir, config(ViewMode::Scroll));
+    bring(&mut a, 0..12, 2, false);
+    click(&mut a, 1, Modifiers::empty());
+    click(&mut a, 3, Modifiers::COMMAND);
+    // Other views of the same comics, and more of them
+    for view in [ViewMode::List, ViewMode::Grid, ViewMode::Scroll] {
+        act(&mut a, Action::ViewAs(view));
+        assert_eq!(selected(&a), [1, 3], "{view:?}");
+    }
+    act(&mut a, Action::NextPage);
+    bring(&mut a, 12..24, 3, false);
+    assert_eq!((selected(&a), a.browse.comics.len()), (vec![1, 3], 24));
+    // Also from where the last click was
+    click(&mut a, 13, Modifiers::SHIFT);
+    assert_eq!(selected(&a), (3..14).collect::<Vec<_>>());
+
+    act(&mut a, Action::Query("saga".into()));
+    for action in [Action::Feed(FeedSource::Marvel), Action::Search, Action::ApplyFilters] {
+        act(&mut a, Action::SelectAll);
+        assert_eq!(selected(&a).len(), a.browse.comics.len());
+        act(&mut a, action);
+        // The old comics are there until the new ones are, but not on screen
+        act(&mut a, Action::SelectAll);
+        assert!(selected(&a).is_empty());
+        bring(&mut a, 0..12, 2, false);
+        assert!(selected(&a).is_empty());
+        // Nor does a range start from an old one
+        click(&mut a, 5, Modifiers::SHIFT);
+        assert_eq!(selected(&a), [5]);
+    }
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn selected_comics_are_queued_as_listed_but_for_those_on_their_way() {
+    use DownloadStatus::{Cancelled, Completed, Downloading, Paused, Pending};
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    bring(&mut a, 0..6, 2, true);
+    queue(&mut a, &[4, 1]);
+    assert_eq!((statuses(&a), selected(&a)), (vec![Downloading, Pending], vec![]));
+    let pages = |a: &App| a.downloads.iter().map(|t| t.url.clone()).collect::<Vec<_>>();
+    assert_eq!(pages(&a), [1, 4].map(|n| comic(n).page_url));
+    let paused = a.downloads[1].id;
+    act(&mut a, Action::Pause(paused));
+
+    // Nothing is left to queue of these, and they stay selected
+    queue(&mut a, &[4, 1]);
+    assert_eq!((statuses(&a), selected(&a)), (vec![Downloading, Paused], vec![1, 4]));
+    act(&mut a, Action::SelectAll);
+    assert_eq!(a.queueable().count(), 4);
+    // The second click on a button of the dialog may land on that of the bar
+    act(&mut a, Action::Open(0));
+    act(&mut a, Action::CloseDetail);
+    act(&mut a, Action::QueueSelected);
+    assert_eq!(a.downloads.len(), 2);
+    a.browse.uncovered = None;
+    act(&mut a, Action::QueueSelected);
+    assert_eq!(pages(&a), [1, 4, 0, 2, 3, 5].map(|n| comic(n).page_url));
+    assert!(selected(&a).is_empty());
+    // Nor does its own second click queue anything
+    act(&mut a, Action::QueueSelected);
+    assert_eq!(a.downloads.len(), 6);
+
+    // What is over can be downloaded again
+    let (done, cancelled) = (a.downloads[0].id, a.downloads[2].id);
+    let _ = a.update(Message::Download { id: done, event: saved(&dir) });
+    act(&mut a, Action::Cancel(cancelled));
+    let _ = a.update(Message::Download { id: cancelled, event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
+    queue(&mut a, &[0, 1, 2]);
+    assert_eq!(statuses(&a), [Completed, Paused, Cancelled, Downloading, Pending, Pending, Pending, Pending]);
+    assert_eq!(pages(&a)[6..], [0, 1].map(|n| comic(n).page_url));
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
