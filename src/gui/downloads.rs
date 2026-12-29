@@ -1,10 +1,12 @@
 //! The Downloads view, and the queue behind it: which downloads and syncs run,
 //! and what of them outlives the session.
 
-use super::state::{Action, App, Message};
+use super::state::{Action, App, Message, View};
+use super::storage::Item;
 use super::theme;
-use crate::config::{self, NotifyMode};
-use crate::download::{self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, Outcome};
+use crate::config::{self, AppConfig, NotifyMode};
+use crate::download::{self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, Outcome, Resume};
+use crate::history::Entry;
 use crate::notify::{self, Notice};
 use crate::peek;
 use crate::process;
@@ -36,6 +38,43 @@ pub struct Active {
 impl Active {
     pub(super) fn is(&self, id: u64) -> bool {
         self.id == id
+    }
+}
+
+/// The downloads of earlier sessions, while [`App::look_at_earlier`] runs
+pub struct Recovery {
+    /// None of them starts, and no file of theirs is touched
+    held: HashSet<u64>,
+    /// Those of them that the user resumed meanwhile
+    resumed: HashSet<u64>,
+    /// Those that the user cancelled
+    cancelled: HashSet<u64>,
+    /// Whether the user's settings could be read
+    has_settings: bool,
+}
+
+/// What there is of a download of an earlier session
+pub struct Found {
+    id: u64,
+    /// The partial file, and the staging directory to go on with it in
+    resume: Option<Resume>,
+    staging_dir: String,
+    bytes: u64,
+    /// Set if a sync was to come: whether there are files to send
+    to_sync: Option<bool>,
+}
+
+impl Found {
+    fn of(entry: &Entry, config: &AppConfig) -> Self {
+        let mut config = AppConfig { output_dir: entry.destination.clone(), ..config.clone() };
+        let resume = entry.resume().and_then(|r| r.recover(&mut config));
+        Self {
+            id: entry.id,
+            bytes: resume.as_ref().and_then(|r| r.part.metadata().ok()).map_or(0, |m| m.len()),
+            resume,
+            staging_dir: config.staging_dir,
+            to_sync: matches!(entry.sync, SyncState::Queued | SyncState::Syncing).then(|| entry.files.iter().any(|f| f.exists())),
+        }
     }
 }
 
@@ -100,37 +139,84 @@ pub(super) fn events(
 }
 
 impl App {
-    /// Bring back the downloads of earlier sessions. Without the user's settings, queued
-    /// syncs just wait for a session that has them.
+    /// List the downloads of earlier sessions as they were recorded. They are held until
+    /// [`App::recovered`]: nothing here asks a drive, which may sleep or be away.
     pub fn recover_downloads(&mut self, has_settings: bool) {
-        let mut tasks = Vec::new();
         for entry in self.history.entries.iter().filter(|e| !e.cleared_from_ui) {
             let mut task = entry.task();
-            let mut options = self.options_for(&task.url, entry.destination.clone(), entry.subfolder.clone());
-            options.book.clone_from(&entry.book);
-            options.resume = entry.resume().and_then(|r| r.recover(&mut options.config));
-            if options.resume.is_none() && task.is_paused() {
-                // Not forgotten: its drive may be back by the time it goes on
-                options.resume = entry.partial();
-            }
+            task.options = self.options_for(&task.url, entry.destination.clone(), entry.subfolder.clone());
+            task.options.book.clone_from(&entry.book);
+            task.options.resume = entry.partial();
             if matches!(task.status, DownloadStatus::Pending | DownloadStatus::Paused) {
-                task.bytes_downloaded = options.resume.as_ref().and_then(|r| r.part.metadata().ok()).map_or(0, |m| m.len());
                 task.error = None;
             }
-            task.options = options;
+            if task.sync == SyncState::Syncing {
+                task.sync = SyncState::Queued;
+            }
+            self.downloads.push(task);
+        }
+        let held = self.downloads.iter().map(|t| t.id).collect();
+        self.recovery = Some(Recovery { held, resumed: HashSet::new(), cancelled: HashSet::new(), has_settings });
+        self.files_changed = true;
+    }
+
+    /// Clean up the staging directories, and then look what is there of the downloads that are held.
+    /// May block for long. Downloads that are queued meanwhile are safe from it: it spares the
+    /// directories of this process, and those that are locked.
+    pub fn look_at_earlier(&self) -> impl FnOnce() -> Vec<Found> + Send + 'static {
+        let sweep = self.history.sweep_staging(&self.config);
+        let (config, entries) = (self.config.clone(), self.history.entries.clone());
+        move || {
+            sweep();
+            entries.iter().filter(|e| !e.cleared_from_ui).map(|entry| Found::of(entry, &config)).collect()
+        }
+    }
+
+    /// Go on with the downloads of earlier sessions, now that the staging directories are clean
+    pub fn recovered(&mut self, found: Vec<Found>) -> Task<Message> {
+        let Some(recovery) = self.recovery.take() else { return Task::none() };
+        let syncs = self.syncs_itself() || !recovery.has_settings;
+        for found in found {
+            // It may have been cleared meanwhile
+            let Some(task) = self.downloads.iter_mut().find(|t| t.id == found.id) else { continue };
+            task.options.config.staging_dir = found.staging_dir;
+            // Not forgotten if it is paused: its drive may be back by the time it goes on
+            if found.resume.is_some() || !task.is_paused() {
+                task.options.resume = found.resume;
+            }
+            if matches!(task.status, DownloadStatus::Pending | DownloadStatus::Paused) {
+                task.bytes_downloaded = found.bytes;
+            }
+            if recovery.cancelled.contains(&found.id) {
+                task.discard_partial();
+            }
             // What a sync was doing when the app quit is not known
-            if matches!(task.sync, SyncState::Queued | SyncState::Syncing) {
-                let there = entry.files.iter().any(|f| f.exists());
-                task.sync = match (there, self.syncs_itself() || !has_settings) {
+            if let Some(there) = found.to_sync {
+                task.sync = match (there, syncs) {
                     (false, _) => SyncState::Failed("The local files are gone".into()),
                     (true, true) => SyncState::Queued,
                     (true, false) => SyncState::Failed("Interrupted".into()),
                 };
             }
-            tasks.push(task);
         }
-        self.downloads = tasks;
+        for index in 0..self.downloads.len() {
+            let task = &self.downloads[index];
+            if task.status == DownloadStatus::Pending && recovery.resumed.contains(&task.id) {
+                self.requeue(index, task.options.config.output_dir.clone());
+            }
+        }
         self.record(&[]);
+        let look = if self.view == View::Settings { self.measure(Item::Leftovers) } else { Task::none() };
+        // What was queued must not run with the defaults
+        if !recovery.has_settings && recovery.resumed.is_empty() {
+            return look;
+        }
+        Task::batch([look, self.start_downloads(), self.start_sync()])
+    }
+
+    /// Whether it is of an earlier session, and its files may still be cleaned up
+    fn is_held(&self, id: u64) -> bool {
+        self.recovery.as_ref().is_some_and(|r| r.held.contains(&id))
     }
 
     pub(super) fn can_rsync(&self) -> bool {
@@ -177,7 +263,9 @@ impl App {
     pub fn start_downloads(&mut self) -> Task<Message> {
         let mut started = Vec::new();
         while self.active.len() < self.config.concurrent_downloads() {
-            let Some(task) = self.downloads.iter_mut().find(|t| t.status == DownloadStatus::Pending) else { break };
+            let held = |id| self.recovery.as_ref().is_some_and(|r| r.held.contains(&id));
+            let waiting = |t: &&mut DownloadTask| t.status == DownloadStatus::Pending && !held(t.id);
+            let Some(task) = self.downloads.iter_mut().find(waiting) else { break };
             task.status = DownloadStatus::Downloading;
             let id = task.id;
             let (cancel, cancelled) = oneshot::channel();
@@ -219,6 +307,13 @@ impl App {
     pub fn cancel(&mut self, id: u64) {
         let Some(task) = self.downloads.iter_mut().find(|t| t.id == id && t.is_unfinished()) else { return };
         task.status = DownloadStatus::Cancelled;
+        if let Some(recovery) = self.recovery.as_mut().filter(|r| r.held.contains(&id)) {
+            // Its partial file is removed once nothing else is at it
+            task.error = None;
+            recovery.cancelled.insert(id);
+            self.record(&[]);
+            return;
+        }
         match self.active.iter_mut().find(|a| a.id == id) {
             // It removes its partial file itself, also if it was just paused and still stops
             Some(active) => {
@@ -263,8 +358,16 @@ impl App {
     pub fn resume(&mut self, which: impl Fn(&DownloadTask) -> bool) -> Task<Message> {
         for index in 0..self.downloads.len() {
             let task = &self.downloads[index];
-            if self.can_resume(task) && which(task) {
-                self.requeue(index, task.options.config.output_dir.clone());
+            if !self.can_resume(task) || !which(task) {
+                continue;
+            }
+            let id = task.id;
+            match self.recovery.as_mut().filter(|r| r.held.contains(&id)) {
+                Some(recovery) => {
+                    recovery.resumed.insert(id);
+                    self.downloads[index].status = DownloadStatus::Pending;
+                }
+                None => self.requeue(index, task.options.config.output_dir.clone()),
             }
         }
         self.record(&[]);
@@ -274,7 +377,7 @@ impl App {
     /// Whether it has ended for good: one that was cancelled may still save its file, or
     /// leave a partial one to remove
     fn has_stopped(&self, task: &DownloadTask) -> bool {
-        !task.is_unfinished() && !self.active.iter().any(|a| a.id == task.id)
+        !task.is_unfinished() && !self.active.iter().any(|a| a.id == task.id) && !self.is_held(task.id)
     }
 
     fn can_clear(&self, task: &DownloadTask) -> bool {
@@ -407,7 +510,9 @@ impl App {
         if self.syncing.is_some() {
             return Task::none();
         }
-        let Some(task) = self.downloads.iter_mut().find(|t| t.sync == SyncState::Queued) else { return Task::none() };
+        let held = |id| self.recovery.as_ref().is_some_and(|r| r.held.contains(&id));
+        let waiting = |t: &&mut DownloadTask| t.sync == SyncState::Queued && !held(t.id);
+        let Some(task) = self.downloads.iter_mut().find(waiting) else { return Task::none() };
         task.sync = SyncState::Syncing;
         let (id, own) = (task.id, task.options.config.output_path());
         let files = task.saved.as_ref().map(|s| s.paths.clone()).unwrap_or_default();
@@ -488,7 +593,10 @@ pub fn view(app: &App) -> Element<'_, Action> {
     }
     // On a line of its own, as the buttons fill a narrow window
     let unrecorded = (!app.history.is_recorded()).then(|| text("Not recorded in the history").size(13).style(theme::danger));
-    let bar = container(column![bar].push(unrecorded).spacing(6)).padding([12, 20]);
+    // The drive they are on may take a while to answer
+    let looking = app.recovery.as_ref().filter(|r| !r.held.is_empty());
+    let looking = looking.map(|_| text("Looking at what earlier downloads left...").size(13).style(theme::muted));
+    let bar = container(column![bar].push(unrecorded).push(looking).spacing(6)).padding([12, 20]);
     if app.downloads.is_empty() {
         return column![bar, center(text("No downloads yet").style(theme::muted))].into();
     }

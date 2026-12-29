@@ -111,6 +111,8 @@ impl App {
         match item {
             Item::Covers => self.covers.disk().map(Store::Cache),
             Item::ComicVine => self.comicvine.cache.clone().map(Store::Cache),
+            // A look locks them, and the clean-up at the start would pass over what it is to save
+            Item::Leftovers if self.recovery.is_some() => None,
             Item::Leftovers => Some(Store::Leftovers(Box::new(self.config.clone()), self.history.whole()?.to_vec())),
             Item::Backups => {
                 let files = [self.config_path.as_deref(), self.history.path()];
@@ -140,7 +142,12 @@ impl App {
     }
 
     /// Each on its own, so that a slow drive holds up only what is on it
-    fn measure(&mut self, item: Item) -> Task<Message> {
+    pub(super) fn measure(&mut self, item: Item) -> Task<Message> {
+        if item == Item::Leftovers && self.recovery.is_some() {
+            // Once that is done
+            self.storage.usage[item as usize] = None;
+            return Task::none();
+        }
         let Some(store) = self.store(item) else {
             self.storage.usage[item as usize] = Some(Usage::default());
             return Task::none();

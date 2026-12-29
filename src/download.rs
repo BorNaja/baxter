@@ -804,6 +804,12 @@ fn is_work_dir(name: &str) -> bool {
     name.strip_prefix("baxter-").and_then(|n| n.split_once('-')).is_some_and(|(pid, n)| number(pid) && number(n))
 }
 
+/// Whether a staging directory is one that this process made, if not an earlier one of its number
+pub fn is_of_this_process(dir: &Path) -> bool {
+    let own = format!("baxter-{}-", std::process::id());
+    dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&own))
+}
+
 /// Whether an error names a staging directory, which then may hold a comic
 pub fn names_work_dir(error: &str) -> bool {
     error.split(['/', '\\']).any(is_work_dir)
@@ -845,7 +851,8 @@ fn kept_name(dir: &Path) -> PathBuf {
 /// are, with the history locked. At startup only.
 pub fn sweep(config: &AppConfig, entries: &[Entry]) {
     entries.iter().filter(|e| e.state != State::Cancelled).for_each(restore);
-    for (dir, _held) in leftovers(config, entries) {
+    // Downloads may start meanwhile, and theirs is unlocked for a moment while a comic is kept
+    for (dir, _held) in leftovers(config, entries).into_iter().filter(|(dir, _)| !is_of_this_process(dir)) {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -3179,10 +3186,15 @@ pub mod tests {
             expected.sort();
             assert_eq!(left, expected);
 
-            // Its process has ended
+            // Unlocked for a moment, as while a comic is kept
             drop(lock);
             sweep(&config, &[]);
-            assert!(!working.exists() && waiting.exists());
+            assert!(working.exists() && waiting.exists());
+            // Its process has ended
+            let ended = dir.join("baxter-1-7");
+            std::fs::rename(&working, &ended).unwrap();
+            sweep(&config, &[]);
+            assert!(!ended.exists() && waiting.exists());
             std::fs::remove_dir_all(root).unwrap();
         }
     }

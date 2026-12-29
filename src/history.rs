@@ -289,9 +289,13 @@ impl History {
 
     /// Remove what killed downloads left in the staging directories. At startup only, and not
     /// if a partial file that is still wanted could be missing here.
-    pub fn sweep_staging(&self, config: &AppConfig) {
-        if self.whole {
-            download::sweep(config, &self.entries);
+    /// It may block, so it is returned to be run elsewhere.
+    pub fn sweep_staging(&self, config: &AppConfig) -> impl FnOnce() + Send + 'static {
+        let (config, entries) = (config.clone(), self.whole.then(|| self.entries.clone()));
+        move || {
+            if let Some(entries) = entries {
+                download::sweep(&config, &entries);
+            }
         }
     }
 
@@ -498,17 +502,17 @@ mod tests {
         };
         let orphan = dir.join("stage/baxter-1-0");
         fs::create_dir_all(&orphan).unwrap();
-        History::default().sweep_staging(&config);
+        History::default().sweep_staging(&config)();
         // What was wanted is not known now
         fs::write(&path, "{ cut off").unwrap();
         let (broken, _) = History::load(path.clone());
-        broken.sweep_staging(&config);
+        broken.sweep_staging(&config)();
         // Another baxter has it
         let (locked, _) = History::load(path.clone());
-        locked.sweep_staging(&config);
+        locked.sweep_staging(&config)();
         assert!(orphan.exists());
         drop(broken);
-        History::load(path).0.sweep_staging(&config);
+        History::load(path).0.sweep_staging(&config)();
         assert!(!orphan.exists());
         fs::remove_dir_all(dir).unwrap();
     }

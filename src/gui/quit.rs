@@ -29,6 +29,8 @@ impl App {
     }
 
     pub fn close_anyway(&mut self) -> Task<Message> {
+        // Before the tick, which it does not know of
+        self.save_unchecked();
         if self.quitting == Some(true) {
             // Only this changes in the file. A broken one stays, as this session has just the
             // defaults in its place. Nothing may keep the app open now, so errors are let go;

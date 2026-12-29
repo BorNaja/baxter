@@ -4,7 +4,7 @@
 use super::downloads::events;
 use super::keys::{self, Shortcut};
 use super::peek::{Book, Page, Turn, Viewer};
-use super::settings::{Edit, Field, NOTIFY};
+use super::settings::{Edit, Field, NOTIFY, look};
 use super::state::{Action, App, Message, Setup, View};
 use super::storage::{Item, Target};
 use super::theme;
@@ -39,6 +39,19 @@ fn app(dir: &Path, config: AppConfig) -> App {
 
 /// With why the settings could not be read
 fn app_warned(dir: &Path, config: AppConfig, warning: Option<String>) -> App {
+    let mut app = starting(dir, config, warning);
+    look_at_earlier(&mut app);
+    app
+}
+
+/// Clean up the staging directories, which the app waits for
+fn look_at_earlier(app: &mut App) {
+    let found = app.look_at_earlier()();
+    let _ = app.update(Message::Recovered(found));
+}
+
+/// An app that has just started, and still cleans up the staging directories
+fn starting(dir: &Path, config: AppConfig, warning: Option<String>) -> App {
     let config = AppConfig {
         output_dir: into_dir(dir).config.output_dir,
         use_local_staging: false,
@@ -54,6 +67,15 @@ fn app_warned(dir: &Path, config: AppConfig, warning: Option<String>) -> App {
 
 fn act(app: &mut App, action: Action) {
     let _ = app.update(Message::Action(action));
+    look_at_folders(app);
+}
+
+/// Answer the looks at the folders that are typed in the settings
+fn look_at_folders(app: &mut App) {
+    while app.folders.looking {
+        let (asked, wrong) = (app.folders.asked, look(app.settings.folders()));
+        let _ = app.update(Message::Folders { asked, wrong });
+    }
 }
 
 fn comic(n: u32) -> ComicResult {
@@ -1139,6 +1161,7 @@ fn downloading(dir: &Path, config: AppConfig) -> App {
 fn press(a: &mut App, modifiers: Modifiers, key: Key) {
     if let Some(message) = pressed(modifiers, key, event::Status::Ignored, false) {
         let _ = a.update(message);
+        look_at_folders(a);
     }
 }
 
@@ -1448,9 +1471,11 @@ fn a_retry_leaves_the_comic_that_was_kept() {
 fn a_late_look_at_the_files_does_not_bring_back_what_changed() {
     let dir = temp_dir();
     let mut a = app(&dir, AppConfig { max_concurrent_downloads: 3, ..AppConfig::default() });
-    // The start looked already, at nothing
-    assert!(a.looking);
-    let _ = a.update(Message::Peekable([].into()));
+    // The start looked already, at nothing, and again once the earlier downloads were known
+    for _ in 0..2 {
+        assert!(a.looking);
+        let _ = a.update(Message::Peekable([].into()));
+    }
     assert!(!a.looking);
     show(&mut a, 1, 2, true);
     open(&mut a, &["1", "2", "3"]);
@@ -2424,6 +2449,188 @@ fn selected_comics_are_queued_as_listed_but_for_those_on_their_way() {
     queue(&mut a, &[0, 1, 2]);
     assert_eq!(statuses(&a), [Completed, Paused, Cancelled, Downloading, Pending, Pending, Pending, Pending]);
     assert_eq!(pages(&a)[6..], [0, 1].map(|n| comic(n).page_url));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_answer_about_folders_counts_only_until_they_are_edited() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("file"), "").unwrap();
+    let bad = dir.join("file/below").display().to_string();
+    let good = dir.join("new").display().to_string();
+    let mut a = app(&dir, AppConfig::default());
+    // Without the answers that the helpers give
+    let send = |a: &mut App, edit| drop(a.update(Message::Action(Action::Settings(edit))));
+    let answer = |a: &mut App, asked, typed: &str| {
+        let wrong = look(vec![(Field::OutputDir, typed.into())]);
+        drop(a.update(Message::Folders { asked, wrong }));
+    };
+    send(&mut a, Edit::Type(Field::OutputDir, bad.clone()));
+    let first = a.folders.asked;
+    // Typed on while the drive wakes up. Only one look runs at a time.
+    send(&mut a, Edit::Type(Field::OutputDir, good.clone()));
+    assert!(a.folders.looking && a.folders.asked > first);
+    answer(&mut a, first, &bad);
+    assert_eq!((wrong(&a), a.folders.looking), (vec![], true), "that was about the old text");
+    let second = a.folders.asked;
+    answer(&mut a, second, &good);
+    assert_eq!((wrong(&a), a.folders.looking), (vec![], false));
+
+    // What is wrong stays while other things are edited, and goes with the text
+    type_in(&mut a, Field::OutputDir, &bad);
+    assert_eq!(wrong(&a), [Field::OutputDir]);
+    send(&mut a, Edit::Set(|c| c.convert_cbr ^= true));
+    assert_eq!((wrong(&a), a.folders.looking), (vec![Field::OutputDir], false));
+    send(&mut a, Edit::Type(Field::OutputDir, good.clone()));
+    assert_eq!(wrong(&a), []);
+    look_at_folders(&mut a);
+
+    // Saving looks again, as the folder may have become a file
+    let path = dir.join("config.toml");
+    std::fs::write(&good, "").unwrap();
+    edit(&mut a, Edit::Save);
+    assert_eq!((wrong(&a), path.exists(), a.settings.is_dirty()), (vec![Field::OutputDir], false, true));
+    std::fs::remove_file(&good).unwrap();
+    type_in(&mut a, Field::OutputDir, &good);
+
+    // An edit while that look runs takes the save back: it is not what was to be saved
+    send(&mut a, Edit::Save);
+    send(&mut a, Edit::Type(Field::Concurrent, "3".into()));
+    look_at_folders(&mut a);
+    assert!(!path.exists() && a.settings.is_dirty());
+    // Closing does not wait for it, but does not lose the save either
+    send(&mut a, Edit::Save);
+    assert!(!path.exists());
+    let _ = a.update(Message::Close);
+    let saved = config::load(&path).unwrap().unwrap();
+    assert_eq!((saved.output_dir, saved.max_concurrent_downloads), (good, 3));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A history with a download that was broken off, a paused one and a finished one that is to be
+/// synced; the partial files of the first two, and a directory that nobody needs
+fn earlier(dir: &Path) -> ([PathBuf; 2], PathBuf) {
+    let parts = [1, 2].map(|n| dir.join(format!("stage/baxter-1-{n}/a.part")));
+    let orphan = dir.join("stage/baxter-1-9");
+    let entry = |id: u64, part: Option<&PathBuf>, state: &str, more: serde_json::Value| {
+        let mut entry = serde_json::json!({
+            "id": id, "title": format!("Saga #{id}"), "url": format!("http://127.0.0.1:1/{id}"),
+            "destination": dir.join("out"), "download_url": "u", "part": part, "state": state, "total_bytes": 9,
+        });
+        entry.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        entry
+    };
+    let items = [
+        entry(1, Some(&parts[0]), "Downloading", serde_json::json!({})),
+        entry(2, Some(&parts[1]), "Queued", serde_json::json!({"paused": true})),
+        entry(3, None, "Finished", serde_json::json!({"sync": "Queued", "folder": dir, "files": [dir.join("gone.cbz")]})),
+    ];
+    for part in &parts {
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(part, "123").unwrap();
+    }
+    std::fs::create_dir_all(&orphan).unwrap();
+    let history = serde_json::json!({"schema_version": 1, "items": items});
+    std::fs::write(dir.join("history.json"), history.to_string()).unwrap();
+    (parts, orphan)
+}
+
+#[test]
+fn earlier_downloads_wait_until_the_staging_directories_are_clean() {
+    use DownloadStatus::{Downloading, Paused, Pending};
+    let dir = temp_dir();
+    let ([running, paused], orphan) = earlier(&dir);
+    let config = AppConfig { rsync_destination: "/nowhere".into(), rsync_auto_sync: true, ..AppConfig::default() };
+    let mut a = starting(&dir, config, None);
+    // They are listed at once, but nothing starts and nothing is touched
+    assert_eq!((statuses(&a)[..2].to_vec(), a.active.len(), a.syncing.is_none()), (vec![Pending, Paused], 0, true));
+    assert!(orphan.exists());
+    // Nor by anything else that starts downloads and syncs, nor can their files be cleared
+    act(&mut a, Action::Sync);
+    act(&mut a, Action::ClearFinished);
+    act(&mut a, Action::Dismiss(3));
+    act(&mut a, Action::Resume(1));
+    assert_eq!((a.downloads.len(), a.active.len(), a.syncing.is_none()), (3, 0, true));
+
+    // One that is new does not wait, and its directory is spared, also while it is not locked
+    show(&mut a, 7, 2, true);
+    queue(&mut a, &[0]);
+    assert_eq!((statuses(&a)[3].clone(), a.active.len()), (Downloading, 1));
+    let new = dir.join(format!("stage/baxter-{}-987654", std::process::id()));
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::write(new.join("b.part"), "1").unwrap();
+
+    look_at_earlier(&mut a);
+    assert!(!orphan.exists() && new.join("b.part").is_file() && running.is_file() && paused.is_file());
+    assert_eq!(statuses(&a)[..2], [Downloading, Paused]);
+    assert_eq!((a.downloads[0].bytes_downloaded, a.downloads[1].bytes_downloaded), (3, 3));
+    assert_eq!(a.downloads[2].sync, SyncState::Failed("The local files are gone".into()));
+    // A second answer changes nothing
+    act(&mut a, Action::Pause(1));
+    let _ = a.update(Message::Recovered(Vec::new()));
+    assert_eq!(statuses(&a)[..2], [Paused, Paused]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn what_the_user_does_with_earlier_downloads_meanwhile_is_done_afterwards() {
+    use DownloadStatus::{Cancelled, Downloading, Paused, Pending};
+    let dir = temp_dir();
+    let ([running, paused], _) = earlier(&dir);
+    let mut a = starting(&dir, AppConfig::default(), None);
+    act(&mut a, Action::Resume(2));
+    act(&mut a, Action::Cancel(1));
+    assert_eq!((statuses(&a)[..2].to_vec(), a.active.len()), (vec![Cancelled, Pending], 0));
+    act(&mut a, Action::Retry(1));
+    assert_eq!(statuses(&a)[0], Cancelled, "its files may still be cleaned up");
+    assert!(running.is_file() && paused.is_file());
+    look_at_earlier(&mut a);
+    assert_eq!(statuses(&a)[..2], [Cancelled, Downloading]);
+    assert_eq!(a.downloads[1].options.resume.as_ref().map(|r| &r.part), Some(&paused));
+    assert!(!running.parent().unwrap().exists() && paused.is_file());
+    drop(a);
+
+    // Resumed and paused again, it stays paused, also if the look failed
+    let ([running, paused], _) = earlier(&dir);
+    let mut a = starting(&dir, AppConfig::default(), None);
+    act(&mut a, Action::Resume(2));
+    act(&mut a, Action::PauseAll);
+    let _ = a.update(Message::Recovered(Vec::new()));
+    assert_eq!((statuses(&a)[..2].to_vec(), a.active.len()), (vec![Paused, Paused], 0));
+    assert_eq!(a.downloads[1].options.resume.as_ref().map(|r| &r.part), Some(&paused));
+    assert!(running.is_file() && paused.is_file());
+    drop(a);
+
+    // Cleared meanwhile, it does not come back
+    let _ = earlier(&dir);
+    let mut a = starting(&dir, AppConfig::default(), None);
+    let found = a.look_at_earlier()();
+    a.downloads.retain(|t| t.id != 3);
+    let _ = a.update(Message::Recovered(found));
+    assert_eq!(a.downloads.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A look at what is left locks the directories for a moment. The clean-up would then pass over
+/// one whose download was whole, and delete it as one that nobody needs.
+#[test]
+fn storage_does_not_look_at_the_staging_directories_while_they_are_cleaned_up() {
+    let dir = temp_dir();
+    let ([part, _], _) = earlier(&dir);
+    // Killed while it worked on the whole file, which has its own name then
+    std::fs::remove_file(&part).unwrap();
+    std::fs::write(part.with_file_name("a.cbz"), "123456789").unwrap();
+    let mut a = starting(&dir, AppConfig::default(), None);
+    act(&mut a, Action::Show(View::Settings));
+    assert!(!a.sweep().stores.iter().any(|(item, _)| *item == Item::Leftovers));
+    assert_eq!(a.stored(Item::Leftovers), (false, "Looking...".into()));
+    look_at_earlier(&mut a);
+    assert_eq!((std::fs::read(&part).unwrap(), a.downloads[0].bytes_downloaded), (b"123456789".to_vec(), 9));
+    assert!(a.sweep().stores.iter().any(|(item, _)| *item == Item::Leftovers));
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -2,10 +2,10 @@
 
 use super::browse::Browse;
 use super::detail::Detail;
-use super::downloads::{Active, SHUTDOWN_TIMEOUT};
+use super::downloads::{Active, Found, Recovery, SHUTDOWN_TIMEOUT};
 use super::keys::Shortcut;
 use super::peek::{self, Fit, Turn, Viewer, Zoom};
-use super::settings::{Edit, SettingsForm};
+use super::settings::{Edit, Field, Folders, SettingsForm};
 use super::storage::{Item, Storage};
 use super::theme;
 use crate::archive::Extractor;
@@ -31,6 +31,7 @@ use reqwest::Client;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
+use tokio::task::spawn_blocking;
 
 /// Covers kept in memory, at about 2 MB each, before those not shown are dropped
 const MAX_COVERS: usize = 150;
@@ -143,6 +144,13 @@ pub enum Message {
         id: u64,
         result: Result<(), String>,
     },
+    /// The staging directories are clean, and this is there of the downloads of earlier sessions
+    Recovered(Vec<Found>),
+    /// What is wrong with the folders that were typed in the settings when this was asked
+    Folders {
+        asked: u64,
+        wrong: Vec<(Field, String)>,
+    },
     /// Whether a page or folder could be opened
     Opened(Result<(), String>),
     /// The downloads that have pages to look at
@@ -216,6 +224,7 @@ pub struct App {
     pub config_path: Option<PathBuf>,
     /// The settings as they are being edited
     pub settings: SettingsForm,
+    pub folders: Folders,
     pub storage: Storage,
     /// What the desktop prefers, as far as it is known
     pub system: Mode,
@@ -243,6 +252,8 @@ pub struct App {
 
     pub downloads: Vec<DownloadTask>,
     pub active: Vec<Active>,
+    /// Set until the downloads of earlier sessions can go on
+    pub recovery: Option<Recovery>,
     /// The one rsync that is running; the others wait as `Queued`
     pub syncing: Option<task::Handle>,
     pub history: History,
@@ -277,13 +288,13 @@ impl App {
     pub fn new(setup: Setup) -> (Self, Task<Message>) {
         let Setup { config, config_path, client, vine, covers, history, warning } = setup;
         let (history, unread) = history.map(History::load).unwrap_or_default();
-        history.sweep_staging(&config);
 
         let has_settings = warning.is_none();
         let mut app = Self {
             vine: vine.enabled(&config),
             comicvine: vine,
             settings: SettingsForm::new(&config),
+            folders: Folders::default(),
             storage: Storage::default(),
             config_path,
             system: Mode::None,
@@ -300,8 +311,10 @@ impl App {
             images: HashMap::new(),
             downloads: Vec::new(),
             active: Vec::new(),
+            recovery: None,
             syncing: None,
             last_id: history.last_id(),
+            ledger: Ledger::new(&history.entries),
             history,
             peekable: HashSet::new(),
             files_changed: false,
@@ -311,7 +324,6 @@ impl App {
             library: Library::default(),
             komga_request: 0,
             komga_dirty: false,
-            ledger: Ledger::default(),
             komga_note: None,
             quitting: None,
             closing: false,
@@ -321,11 +333,10 @@ impl App {
         app.recover_downloads(has_settings);
         let feed = app.open_feed(FeedSource::Latest);
         let system = system::theme().map(Message::SystemTheme);
-        let mut tasks = vec![feed, app.list_komga(), system, app.find_peekable()];
-        // What was queued must not run with the defaults
-        if has_settings {
-            tasks.extend([app.start_downloads(), app.start_sync()]);
-        }
+        // Off this thread, or no window would open while the drive of a directory does not answer
+        let look = app.look_at_earlier();
+        let recovered = Task::future(async move { Message::Recovered(spawn_blocking(look).await.unwrap_or_default()) });
+        let tasks = [feed, app.list_komga(), system, app.find_peekable(), recovered];
         (app, Task::batch(tasks))
     }
 
@@ -381,6 +392,8 @@ impl App {
                 let list = if self.komga_dirty && self.syncing.is_none() { self.list_komga() } else { Task::none() };
                 Task::batch([next, list])
             }
+            Message::Recovered(found) => self.recovered(found),
+            Message::Folders { asked, wrong } => self.looked_at_folders(asked, wrong),
             Message::Opened(result) => {
                 if let Err(why) = result {
                     self.error = Some(why);
@@ -432,7 +445,7 @@ impl App {
                         self.files_changed = true;
                         Task::none()
                     }
-                    View::Settings => self.measure_storage(),
+                    View::Settings => Task::batch([self.measure_storage(), self.look_at_folders()]),
                 };
             }
             Action::DismissError => self.error = None,
@@ -590,6 +603,7 @@ impl App {
     /// Stop everything in the background. The window closes when the last download
     /// has ended, or after a while.
     pub fn close(&mut self) -> Task<Message> {
+        self.save_unchecked();
         self.closing = true;
         self.browse.loading = None;
         self.peek = None;

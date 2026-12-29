@@ -76,11 +76,9 @@ impl Store {
 /// As [`download::leftovers`], for while downloads run: also without those of this process and
 /// those that a download works in, which may be unlocked for a moment while a comic is kept
 fn leftovers(config: &AppConfig, entries: &[Entry]) -> Vec<(PathBuf, fs::File)> {
-    let own = format!("baxter-{}-", std::process::id());
     let mut found = download::leftovers(config, entries);
     found.retain(|(dir, _)| {
-        let ours = dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&own));
-        !ours && entries.iter().all(|e| e.part.as_deref().and_then(Path::parent) != Some(dir))
+        !download::is_of_this_process(dir) && entries.iter().all(|e| e.part.as_deref().and_then(Path::parent) != Some(dir))
     });
     found
 }

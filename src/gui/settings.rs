@@ -14,9 +14,13 @@ use std::fmt::{self, Display};
 use std::ops::RangeInclusive;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
+use tokio::task::spawn_blocking;
 
 /// How long "Settings saved" is shown
 const NOTE_TIME: Duration = Duration::from_secs(4);
+/// How long a look at the typed folders may take. A drive that does not answer must not keep the
+/// settings from being saved: they may be about to name another one.
+const LOOK_TIME: Duration = Duration::from_secs(5);
 /// 1 TiB
 const MAX_COVER_CACHE_MB: u64 = 1024 * 1024;
 /// From this width on, the cards are in two columns
@@ -61,6 +65,9 @@ impl Field {
         Self::Destination,
         Self::ExtraArgs,
     ];
+
+    /// Those that name a folder, if what is typed is one of this machine
+    const FOLDERS: [Self; 3] = [Self::OutputDir, Self::StagingDir, Self::Destination];
 
     fn is_secret(self) -> bool {
         matches!(self, Self::VineKey | Self::KomgaKey)
@@ -145,16 +152,35 @@ fn number<T: FromStr + PartialOrd + Display>(typed: &str, range: RangeInclusive<
     found.ok_or_else(|| format!("Not a number from {} to {}", range.start(), range.end()))
 }
 
-/// Blank, or a directory that is there or can be made
+/// Blank, or a full path. Whether it can be a directory is up to [`look`].
 fn directory(typed: &str) -> Result<String, String> {
     let path = config::shellexpand(typed);
     if !typed.is_empty() && !path.is_absolute() {
         return Err("Must start with / or ~/".into());
     }
-    match path.ancestors().find(|p| p.exists()) {
-        Some(there) if !there.is_dir() => Err(format!("{} is not a directory", config::short(there))),
-        _ => Ok(typed.into()),
-    }
+    Ok(typed.into())
+}
+
+/// What keeps these folders from being there or being made. Asks the file system, so it may block
+/// for as long as a drive takes to wake up.
+pub fn look(folders: Vec<(Field, String)>) -> Vec<(Field, String)> {
+    let wrong = |typed: &str| {
+        let path = config::shellexpand(typed);
+        let there = path.ancestors().find(|p| p.exists()).filter(|p| !p.is_dir())?;
+        Some(format!("{} is not a directory", config::short(there)))
+    };
+    folders.into_iter().filter_map(|(field, typed)| Some((field, wrong(&typed)?))).collect()
+}
+
+/// The looks at the folders that are typed in the form
+#[derive(Default)]
+pub struct Folders {
+    /// Counts them. Only the answer to the last one counts.
+    pub(super) asked: u64,
+    /// One runs. The next one waits for it, so that they do not pile up if a drive never answers.
+    pub(super) looking: bool,
+    /// The settings are to be saved if it finds nothing wrong
+    saving: bool,
 }
 
 /// Whether paths can be put after `url`
@@ -210,6 +236,8 @@ pub struct SettingsForm {
     /// The draft with all that was typed; to be used only without `errors`
     whole: AppConfig,
     pub errors: Vec<(Field, String)>,
+    /// What the last look said of the folders, as far as they were not edited since
+    wrong: Vec<(Field, String)>,
     dirty: bool,
     revealed: Vec<Field>,
     /// The user is asked whether to reset everything
@@ -225,6 +253,7 @@ impl SettingsForm {
             typed: Field::ALL.map(|field| field.read(config)),
             whole: config.clone(),
             errors: Vec::new(),
+            wrong: Vec::new(),
             dirty: false,
             revealed: Vec::new(),
             asking: false,
@@ -234,8 +263,7 @@ impl SettingsForm {
         form
     }
 
-    /// Compare with the `saved` settings, and look for mistakes. Not for the view, as it
-    /// asks the file system.
+    /// Compare with the `saved` settings, and look for mistakes
     fn check(&mut self, saved: &AppConfig) {
         self.dirty = self.draft != *saved;
         self.whole = self.draft.clone();
@@ -243,6 +271,8 @@ impl SettingsForm {
         for field in Field::ALL {
             let typed = &self.typed[field as usize];
             let written = field.write(&mut self.whole, typed);
+            let wrong = || self.wrong.iter().find(|(f, _)| *f == field).map_or(Ok(()), |(_, why)| Err(why.clone()));
+            let written = written.and_then(|()| wrong());
             // Nobody sees what is wrong there, so its saved value stays and nothing is held up
             if written.is_err() && field.is_hidden(&self.draft) {
                 continue;
@@ -252,6 +282,15 @@ impl SettingsForm {
                 self.errors.push((field, why));
             }
         }
+    }
+
+    /// The folders of this machine that are typed
+    pub(super) fn folders(&self) -> Vec<(Field, String)> {
+        let typed = Field::FOLDERS.map(|field| (field, self.typed[field as usize].trim().to_string()));
+        let here = |(field, typed): &(Field, String)| {
+            !typed.is_empty() && (*field != Field::Destination || rsync::is_local(typed)) && directory(typed).is_ok()
+        };
+        typed.into_iter().filter(here).collect()
     }
 
     /// The one picked, saved or not
@@ -285,14 +324,19 @@ impl SettingsForm {
 impl App {
     pub fn edit_settings(&mut self, edit: Edit) -> Task<Message> {
         let form = &mut self.settings;
-        let before = form.theme();
+        let (before, folders) = (form.theme(), form.folders());
+        let mut look = false;
         let mut asked = None;
         if !matches!(edit, Edit::Reveal(_)) {
             (form.asking, form.note) = (false, None);
+            self.folders.saving = false;
             asked = self.storage.asking.take();
         }
         match edit {
-            Edit::Type(field, value) => form.typed[field as usize] = value,
+            Edit::Type(field, value) => {
+                form.typed[field as usize] = value;
+                form.wrong.retain(|(f, _)| *f != field);
+            }
             Edit::Set(set) => {
                 set(&mut form.draft);
                 if !form.draft.notifications {
@@ -304,7 +348,7 @@ impl App {
             Edit::Reveal(field) if form.is_masked(field) => form.revealed.push(field),
             Edit::Reveal(field) => form.revealed.retain(|f| *f != field),
             Edit::Save => return self.save_settings(),
-            Edit::Discard => *form = SettingsForm::new(&self.config),
+            Edit::Discard => (*form, look) = (SettingsForm::new(&self.config), true),
             Edit::AskReset => form.asking = true,
             Edit::KeepAll => {}
             Edit::AskClear(target) => self.storage.asking = Some((target, Instant::now())),
@@ -315,23 +359,64 @@ impl App {
                 _ => {}
             },
             // The file and the running app change only on the next save
-            Edit::Reset => *form = SettingsForm::new(&AppConfig::default()),
+            Edit::Reset => (*form, look) = (SettingsForm::new(&AppConfig::default()), true),
         }
         self.settings.check(&self.config);
+        let look = if look || self.settings.folders() != folders { self.look_at_folders() } else { Task::none() };
         if self.settings.theme() == ThemeName::System && before != ThemeName::System {
             // Changes of the desktop went unnoticed until now
-            return system::theme().map(Message::SystemTheme);
+            return Task::batch([look, system::theme().map(Message::SystemTheme)]);
         }
-        Task::none()
+        look
     }
 
+    /// Look in the background whether the typed folders can be directories
+    pub fn look_at_folders(&mut self) -> Task<Message> {
+        self.folders.asked += 1;
+        if self.folders.looking { Task::none() } else { self.start_look() }
+    }
+
+    fn start_look(&mut self) -> Task<Message> {
+        self.folders.looking = true;
+        let (asked, typed) = (self.folders.asked, self.settings.folders());
+        Task::future(async move {
+            let look = tokio::time::timeout(LOOK_TIME, spawn_blocking(move || look(typed))).await;
+            Message::Folders { asked, wrong: look.map(Result::unwrap_or_default).unwrap_or_default() }
+        })
+    }
+
+    /// Take in the answer to a look, unless the folders were edited since
+    pub fn looked_at_folders(&mut self, asked: u64, wrong: Vec<(Field, String)>) -> Task<Message> {
+        self.folders.looking = false;
+        if asked != self.folders.asked {
+            return self.start_look();
+        }
+        self.settings.wrong = wrong;
+        self.settings.check(&self.config);
+        if !std::mem::take(&mut self.folders.saving) || !self.settings.can_save() {
+            return Task::none();
+        }
+        self.use_settings(self.settings.whole.clone(), "Settings saved")
+    }
+
+    /// Save once the folders were looked at again: one may have become a file since
     fn save_settings(&mut self) -> Task<Message> {
-        // A directory may have become a file since
         self.settings.check(&self.config);
         if !self.settings.can_save() {
             return Task::none();
         }
-        self.use_settings(self.settings.whole.clone(), "Settings saved")
+        self.folders.saving = true;
+        self.look_at_folders()
+    }
+
+    /// Save now what waits for a look at the folders, as the app closes
+    pub fn save_unchecked(&mut self) {
+        if std::mem::take(&mut self.folders.saving)
+            && self.settings.can_save()
+            && let Some(path) = &self.config_path
+        {
+            let _ = config::save(path, &self.settings.whole, &self.config);
+        }
     }
 
     /// Write `config` to the file and go on with it, or change nothing. `done` says that it worked.
@@ -346,6 +431,8 @@ impl App {
         };
         self.config_warning = None;
         self.settings = SettingsForm::new(&config);
+        // An answer that is still to come is about other folders
+        self.folders.asked += 1;
         let over = match kept {
             // Longer to read, so it stays until the next change
             Some(kept) => {
@@ -401,7 +488,7 @@ pub fn view(app: &App) -> Element<'_, Action> {
     let version = text(super::NAME_AND_VERSION).size(12).style(theme::muted);
     // Below the list and not in it, to be in view however far that is scrolled
     let footer = container(version).center_x(Fill).padding([6, 20]);
-    column![bar(form), note.width(Fill), cards, footer].into()
+    column![bar(form, app.folders.saving), note.width(Fill), cards, footer].into()
 }
 
 fn general(form: &SettingsForm) -> Element<'_, Action> {
@@ -557,7 +644,7 @@ fn sync(form: &SettingsForm, has_rsync: bool) -> Element<'_, Action> {
     )
 }
 
-fn bar(form: &SettingsForm) -> Element<'_, Action> {
+fn bar(form: &SettingsForm, saving: bool) -> Element<'_, Action> {
     let act = |label, style: fn(&iced::Theme, button::Status) -> button::Style, edit: Option<Edit>| {
         button(text(label).size(14)).padding([7, 16]).style(style).on_press_maybe(edit.map(Action::Settings))
     };
@@ -570,6 +657,7 @@ fn bar(form: &SettingsForm) -> Element<'_, Action> {
         ]
     } else {
         let (state, ink): (String, theme::Ink) = match form.errors.len() {
+            0 if saving => ("Checking the folders...".to_string(), theme::muted),
             0 if form.dirty => ("Unsaved changes. Queued downloads keep their settings.".to_string(), theme::muted),
             0 => (String::new(), theme::muted),
             1 => ("1 setting has to be corrected".to_string(), theme::danger),
