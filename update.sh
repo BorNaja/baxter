@@ -15,12 +15,24 @@ main() {
     changed=$(cd "$tmp/repo" && find . -type f | sort | while IFS= read -r file; do
         cmp -s "$file" "$dir/$file" || printf '  %s\n' "${file#./}"
     done)
-    if [ -z "$changed" ]; then
+    # Rust takes in files by their place, so one that GitHub no longer has can break the build
+    gone=
+    if [ -d "$dir/src" ]; then
+        gone=$(cd "$dir" && find src ! -type d | sort | while IFS= read -r file; do
+            [ -e "$tmp/repo/$file" ] || printf '  %s\n' "$file"
+        done)
+    fi
+    if [ -z "$changed$gone" ]; then
         echo "Already up to date."
         return
     fi
-    printf 'GitHub differs from this folder in:\n%s\n' "$changed"
-    printf 'Overwrite these with the GitHub copies, even if yours are newer? [y/N] '
+    if [ -n "$changed" ]; then
+        printf 'GitHub differs from this folder in:\n%s\n' "$changed"
+    fi
+    if [ -n "$gone" ]; then
+        printf 'GitHub no longer has these, which will be removed:\n%s\n' "$gone"
+    fi
+    printf 'Make this folder like GitHub here, even if yours are newer? A backup is made first. [y/N] '
     read -r answer
     case $answer in
         [Yy]*) ;;
@@ -29,8 +41,10 @@ main() {
 
     backup="$dir-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
     tar -czf "$backup" -C "$dir" --exclude=./target .
+    echo "The folder as it was is in $backup"
+    rm -rf "${dir:?}/src"
     cp -a "$tmp/repo/." "$dir/"
-    echo "Updated. The folder as it was is in $backup"
+    echo "Updated."
     # Also puts the new menu entry and icon in place
     BAXTER_VERSION=$version "$dir/install.sh"
 }
