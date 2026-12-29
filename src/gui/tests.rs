@@ -3,6 +3,7 @@
 
 use super::downloads::events;
 use super::keys::{self, Shortcut};
+use super::marquee::Drag;
 use super::peek::{Book, Page, Turn, Viewer};
 use super::settings::{Edit, Field, NOTIFY, look};
 use super::state::{Action, App, Message, Setup, View};
@@ -25,7 +26,7 @@ use crate::storage::{Store, Usage};
 use futures_util::{Stream, StreamExt};
 use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::theme::Mode;
-use iced::{event, window};
+use iced::{Point, event, window};
 use image::ImageFormat;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -2631,6 +2632,277 @@ fn storage_does_not_look_at_the_staging_directories_while_they_are_cleaned_up() 
     look_at_earlier(&mut a);
     assert_eq!((std::fs::read(&part).unwrap(), a.downloads[0].bytes_downloaded), (b"123456789".to_vec(), 9));
     assert!(a.sweep().stores.iter().any(|(item, _)| *item == Item::Leftovers));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Draw a box with these keys held, over these comics one after the other
+fn drag(a: &mut App, modifiers: Modifiers, over: &[&[usize]]) {
+    let _ = a.update(Message::Modifiers(modifiers));
+    act(a, Action::Drag(Drag::Start));
+    // Only those at the start count
+    let _ = a.update(Message::Modifiers(Modifiers::empty()));
+    for over in over {
+        act(a, Action::Drag(Drag::Over(over.to_vec())));
+    }
+}
+
+#[test]
+fn a_box_selects_as_the_keys_say() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..9, 2, true);
+    let (plain, shift, ctrl) = (Modifiers::empty(), Modifiers::SHIFT, Modifiers::COMMAND);
+    type Case = (Modifiers, &'static [&'static [usize]], &'static [usize]);
+    let cases: [Case; 8] = [
+        (plain, &[], &[]),
+        (plain, &[&[2, 3], &[2, 3, 4]], &[2, 3, 4]),
+        (plain, &[&[2, 3], &[]], &[]),
+        (shift, &[], &[0, 1]),
+        (shift, &[&[1, 2, 3], &[1, 2]], &[0, 1, 2]),
+        (shift | ctrl, &[&[1, 2]], &[0, 1, 2]),
+        // What the box leaves is as it was
+        (ctrl, &[&[0, 1, 2], &[1, 2]], &[0, 2]),
+        (ctrl, &[&[1, 2], &[]], &[0, 1]),
+    ];
+    for (modifiers, over, expected) in cases {
+        act(&mut a, Action::ClearSelection);
+        click(&mut a, 0, plain);
+        click(&mut a, 1, ctrl);
+        drag(&mut a, modifiers, over);
+        assert_eq!(selected(&a), expected, "{modifiers:?} {over:?}");
+        act(&mut a, Action::Drag(Drag::End(over.last().and_then(|over| over.first().copied()))));
+        assert_eq!(selected(&a), expected, "{modifiers:?} {over:?}");
+
+        // Cancelled, all is as before, also where a range starts
+        act(&mut a, Action::ClearSelection);
+        click(&mut a, 0, plain);
+        click(&mut a, 1, ctrl);
+        drag(&mut a, modifiers, over);
+        act(&mut a, Action::Drag(Drag::Cancel));
+        assert_eq!(selected(&a), [0, 1], "{modifiers:?} {over:?}");
+        click(&mut a, 3, shift);
+        assert_eq!(selected(&a), [1, 2, 3]);
+    }
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_range_goes_on_from_a_box() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..9, 2, true);
+    click(&mut a, 8, Modifiers::empty());
+    drag(&mut a, Modifiers::empty(), &[&[2, 3, 4]]);
+    act(&mut a, Action::Drag(Drag::End(Some(4))));
+    click(&mut a, 6, Modifiers::SHIFT);
+    assert_eq!(selected(&a), [4, 5, 6]);
+    // One that adds nothing leaves the start, and one that selects nothing takes it away
+    drag(&mut a, Modifiers::SHIFT, &[]);
+    act(&mut a, Action::Drag(Drag::End(None)));
+    click(&mut a, 5, Modifiers::SHIFT);
+    assert_eq!(selected(&a), [4, 5]);
+    drag(&mut a, Modifiers::empty(), &[]);
+    act(&mut a, Action::Drag(Drag::End(None)));
+    click(&mut a, 7, Modifiers::SHIFT);
+    assert_eq!(selected(&a), [7]);
+
+    // A click right before and after a box is no double click
+    click(&mut a, 2, Modifiers::empty());
+    drag(&mut a, Modifiers::empty(), &[&[2]]);
+    act(&mut a, Action::Drag(Drag::End(Some(2))));
+    click(&mut a, 2, Modifiers::empty());
+    assert!(a.detail.is_none());
+
+    // Other results come up meanwhile
+    drag(&mut a, Modifiers::empty(), &[&[2]]);
+    act(&mut a, Action::ApplyFilters);
+    act(&mut a, Action::Drag(Drag::Over(vec![2, 3])));
+    assert!(selected(&a).is_empty());
+    act(&mut a, Action::Drag(Drag::Cancel));
+    assert!(selected(&a).is_empty());
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_click_between_comics_selects_nothing_unless_keys_are_held() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..5, 2, true);
+    click(&mut a, 1, Modifiers::empty());
+    act(&mut a, Action::OpenMenu { at: Point::ORIGIN, on: None });
+    for held in [Modifiers::SHIFT, Modifiers::COMMAND] {
+        let _ = a.update(Message::Modifiers(held));
+        act(&mut a, Action::ClickGap);
+        assert_eq!(selected(&a), [1], "{held:?}");
+    }
+    let _ = a.update(Message::Modifiers(Modifiers::empty()));
+    act(&mut a, Action::ClickGap);
+    assert!(selected(&a).is_empty() && a.browse.menu.is_none());
+    // Nor does a range start from there
+    click(&mut a, 3, Modifiers::SHIFT);
+    assert_eq!(selected(&a), [3]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Right click a comic, or none, and say what the menu has. What cannot be used now is in brackets.
+fn menu(a: &mut App, on: Option<usize>) -> Vec<String> {
+    act(a, Action::OpenMenu { at: Point::new(9.0, 9.0), on });
+    let items = a.menu_items(a.browse.menu.unwrap());
+    items.into_iter().map(|(label, action)| if action.is_some() { label } else { format!("[{label}]") }).collect()
+}
+
+/// Pick this from the open menu
+fn pick(a: &mut App, label: &str) {
+    let items = a.menu_items(a.browse.menu.unwrap());
+    let action = items.into_iter().find(|(l, _)| l == label).and_then(|(_, action)| action);
+    act(a, action.unwrap_or_else(|| panic!("no {label}")));
+    assert!(a.browse.menu.is_none(), "{label}");
+}
+
+#[test]
+fn a_right_click_selects_only_what_is_not_selected_yet() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..6, 2, true);
+    let single = ["Download", "Details", "Open page", "Copy link"];
+    assert_eq!(menu(&mut a, None), ["Select all", "Refresh"]);
+    assert_eq!(menu(&mut a, Some(2)), single);
+    assert_eq!(selected(&a), [2]);
+    // The next range starts there
+    click(&mut a, 4, Modifiers::SHIFT);
+    assert_eq!(menu(&mut a, Some(3)), ["Download (3)", "Clear selection"]);
+    assert_eq!(selected(&a), [2, 3, 4]);
+    assert_eq!(menu(&mut a, None), ["Select all", "Clear selection", "Refresh"]);
+    assert_eq!(selected(&a), [2, 3, 4]);
+    assert_eq!(menu(&mut a, Some(0)), single);
+    assert_eq!(selected(&a), [0]);
+    assert_eq!(menu(&mut a, Some(0)), single);
+
+    // It does not make a double click of the next one
+    click(&mut a, 1, Modifiers::empty());
+    menu(&mut a, Some(1));
+    click(&mut a, 1, Modifiers::empty());
+    assert!(a.detail.is_none());
+
+    menu(&mut a, None);
+    pick(&mut a, "Select all");
+    assert_eq!(selected(&a).len(), 6);
+    menu(&mut a, Some(1));
+    pick(&mut a, "Clear selection");
+    assert!(selected(&a).is_empty());
+    menu(&mut a, Some(1));
+    pick(&mut a, "Details");
+    assert_eq!(a.detail.as_ref().map(|d| d.comic.page_url.clone()), Some(comic(1).page_url));
+    act(&mut a, Action::CloseDetail);
+    menu(&mut a, None);
+    pick(&mut a, "Refresh");
+    assert!(a.browse.loading.is_some());
+    // While there are only placeholders
+    assert_eq!(menu(&mut a, None), ["[Select all]", "Refresh"]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_menu_closes_with_whatever_else_is_done() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..6, 2, true);
+    for action in [
+        Action::CloseMenu,
+        Action::Click(1),
+        Action::ClickGap,
+        Action::Scrolled { y: 60.0, height: 100.0, content: 1000.0 },
+        Action::Show(View::Downloads),
+        Action::Show(View::Browse),
+        Action::Open(0),
+        Action::ApplyFilters,
+    ] {
+        menu(&mut a, None);
+        let said = format!("{action:?}");
+        act(&mut a, action);
+        assert!(a.browse.menu.is_none(), "{said}");
+    }
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_menu_offers_what_the_downloads_of_the_comic_allow() {
+    use DownloadStatus::{Downloading, Paused, Pending};
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    bring(&mut a, 0..4, 2, true);
+    for index in [0, 1] {
+        menu(&mut a, Some(index));
+        pick(&mut a, "Download");
+    }
+    assert_eq!(statuses(&a), [Downloading, Pending]);
+    let with = |more: &[&str]| {
+        let all = ["[Download]", "Details", "Open page", "Copy link"].iter().chain(more);
+        all.map(|s| s.to_string()).collect::<Vec<_>>()
+    };
+    for index in [0, 1] {
+        assert_eq!(menu(&mut a, Some(index)), with(&["Pause"]));
+    }
+    // Only those of this comic
+    pick(&mut a, "Pause");
+    assert_eq!(statuses(&a), [Downloading, Paused]);
+    assert_eq!(menu(&mut a, Some(1)), with(&["Resume"]));
+    menu(&mut a, Some(0));
+    pick(&mut a, "Pause");
+    assert_eq!(statuses(&a), [Paused, Paused]);
+    // It still stops
+    assert_eq!(menu(&mut a, Some(0)), with(&["[Resume]"]));
+    let id = a.downloads[0].id;
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
+    menu(&mut a, Some(0));
+    pick(&mut a, "Resume");
+    assert_eq!(statuses(&a), [Downloading, Paused]);
+    // Nothing more to pause once all of it is there
+    a.downloads[0].status = DownloadStatus::Extracting;
+    assert_eq!(menu(&mut a, Some(0)), with(&[]));
+    a.downloads[0].status = DownloadStatus::Choosing;
+    assert_eq!(menu(&mut a, Some(0)), with(&[]));
+
+    // Of several, those that are on their way do not count
+    act(&mut a, Action::SelectAll);
+    assert_eq!(menu(&mut a, Some(0)), ["Download (2)", "Clear selection"]);
+    click(&mut a, 0, Modifiers::empty());
+    click(&mut a, 1, Modifiers::COMMAND);
+    assert_eq!(menu(&mut a, Some(0)), ["[Download (0)]", "Clear selection"]);
+
+    let _ = a.update(Message::Download { id, event: saved(&dir) });
+    act(&mut a, Action::ClearSelection);
+    let finished = ["Download", "Details", "Open page", "Copy link", "Show folder"];
+    assert_eq!(menu(&mut a, Some(0)), finished);
+    assert_eq!(a.finished_folder(&comic(0).page_url), Some(&*dir));
+    // Also once it is off the list, until the history is cleared
+    act(&mut a, Action::ClearFinished);
+    assert_eq!((a.downloads.len(), menu(&mut a, Some(0))), (1, finished.map(String::from).to_vec()));
+    assert_eq!(menu(&mut a, Some(2)), finished[..4]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_copied_link_is_said_until_the_last_one_was_long_enough() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..2, 2, true);
+    menu(&mut a, Some(0));
+    pick(&mut a, "Copy link");
+    let first = a.browse.copied.unwrap();
+    menu(&mut a, Some(1));
+    pick(&mut a, "Copy link");
+    let _ = a.update(Message::CopiedNoteOver(first));
+    let last = a.browse.copied.unwrap();
+    let _ = a.update(Message::CopiedNoteOver(last));
+    assert_eq!(a.browse.copied, None);
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }

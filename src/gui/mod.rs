@@ -5,6 +5,8 @@ mod detail;
 mod downloads;
 mod focus;
 mod keys;
+mod marquee;
+mod menu;
 mod notice;
 mod peek;
 mod quit;
@@ -166,7 +168,7 @@ fn view(app: &App) -> Element<'_, Message> {
     let peek =
         app.peek.as_ref().map(|viewer| opaque(container(peek::view(viewer, theme::canvas(&app.theme()))).style(theme::page)));
     let quit = app.quitting.map(|dont_ask| opaque(quit::view(app, dont_ask)));
-    let layers = [Some(base.into()), detail, peek, quit, Some(keys::Shield.into())];
+    let layers = [Some(base.into()), menu::view(app), detail, peek, quit, Some(keys::Shield.into())];
     // A stack in any case: without the same root, `base` would lose its scroll position
     let view: Element<'_, Action> = stack(layers.into_iter().flatten()).into();
     view.map(Message::Action)

@@ -1,6 +1,8 @@
 //! The Browse view: feeds, search, filters and the results, as a list, pages of
 //! covers, or one grid that grows as it is scrolled.
 
+use super::marquee::{Drag, Marquee};
+use super::menu::Menu;
 use super::state::{Action, App, Cover, Message, View};
 use super::theme;
 use super::title::title;
@@ -68,6 +70,15 @@ pub struct Selection {
     anchor: Option<String>,
     /// When a plain click last selected a comic
     clicked: Option<Instant>,
+    drag: Option<Dragged>,
+}
+
+/// A box that is being drawn
+struct Dragged {
+    /// The comics that were selected before
+    before: HashSet<String>,
+    /// Those that were held when it started
+    modifiers: Modifiers,
 }
 
 impl Selection {
@@ -86,6 +97,49 @@ impl Selection {
     fn select_all(&mut self, comics: &[ComicResult]) {
         self.urls = comics.iter().map(|c| c.page_url.clone()).collect();
         self.clicked = None;
+    }
+
+    /// A right click on the one of `comics` at `index`, which leaves a selection that it is part of
+    pub fn point(&mut self, comics: &[ComicResult], index: usize) {
+        self.clicked = None;
+        if let Some(comic) = comics.get(index).filter(|c| !self.has(c)) {
+            self.urls = HashSet::from([comic.page_url.clone()]);
+            self.anchor = Some(comic.page_url.clone());
+        }
+    }
+
+    /// Select what is in a box: only that, with Shift that too, or with Ctrl the other way around
+    /// than before
+    fn drag(&mut self, comics: &[ComicResult], drag: Drag, modifiers: Modifiers) {
+        self.clicked = None;
+        if drag == Drag::Start {
+            self.drag = Some(Dragged { before: self.urls.clone(), modifiers });
+        }
+        // Not if the comics it started on are gone
+        let Some(Dragged { before, modifiers }) = &self.drag else { return };
+        let (adds, toggles) = (modifiers.shift(), modifiers.command() && !modifiers.shift());
+        let over = match drag {
+            Drag::Start => Vec::new(),
+            Drag::Over(over) => over,
+            Drag::End(near) => {
+                let near = near.and_then(|index| comics.get(index)).map(|c| c.page_url.clone());
+                if near.is_some() || !(adds || toggles) {
+                    self.anchor = near;
+                }
+                self.drag = None;
+                return;
+            }
+            Drag::Cancel => {
+                self.urls = self.drag.take().map(|d| d.before).unwrap_or_default();
+                return;
+            }
+        };
+        let over: HashSet<String> = over.into_iter().filter_map(|index| comics.get(index)).map(|c| c.page_url.clone()).collect();
+        self.urls = match (adds, toggles) {
+            (true, _) => before | &over,
+            (_, true) => before ^ &over,
+            _ => over,
+        };
     }
 
     /// A click at `now` on the one of `comics` at `index`. Returns whether it is the second click
@@ -148,6 +202,9 @@ pub struct Browse {
     pub selection: Selection,
     /// When a dialog over the results was last answered
     pub uncovered: Option<Instant>,
+    pub menu: Option<Menu>,
+    /// Set for a while after a link was copied
+    pub copied: Option<u64>,
 }
 
 impl Browse {
@@ -171,6 +228,8 @@ impl Browse {
             filters_open: false,
             selection: Selection::default(),
             uncovered: None,
+            menu: None,
+            copied: None,
         }
     }
 
@@ -291,6 +350,17 @@ impl App {
         }
     }
 
+    /// A click between the comics selects none, unless keys are held to keep what is selected
+    pub fn click_gap(&mut self) {
+        if self.modifiers.is_empty() {
+            self.browse.selection.clear();
+        }
+    }
+
+    pub fn drag(&mut self, drag: Drag) {
+        self.browse.selection.drag(&self.browse.comics, drag, self.modifiers);
+    }
+
     pub fn open_feed(&mut self, feed: FeedSource) -> Task<Message> {
         self.view = View::Browse;
         let filters = [0, 1, 2].map(|i| self.browse.typed[i].parse().ok());
@@ -394,6 +464,8 @@ impl App {
         let id = self.next_id();
         if fresh {
             self.browse.selection.clear();
+            // Its comic is about to be replaced
+            self.browse.menu = None;
         }
         let browse = &self.browse;
         let (from, there) = if fresh { (1, &[][..]) } else { (browse.next, &browse.comics[..]) };
@@ -566,7 +638,7 @@ fn results(app: &App) -> Element<'_, Action> {
     if browse.view == ViewMode::Scroll && waiting == 0 {
         content = content.push(more(browse));
     }
-    scrollable(content.padding([4, 20]))
+    scrollable(Marquee::new(content.padding([4, 20]), shown))
         .id(RESULTS)
         .on_scroll(|v| Action::Scrolled {
             y: v.absolute_offset().y,
@@ -756,6 +828,9 @@ fn status(app: &App, narrow: bool) -> Element<'_, Action> {
     if selected > 0 {
         let count = format!("{selected} selected");
         shown = if narrow { count } else { format!("{count}  |  {shown}") };
+    }
+    if browse.copied.is_some() {
+        shown = "Link copied".to_string();
     }
     let shown = container(text(shown).size(13).style(theme::muted)).center_x(Fill);
     let idle = browse.loading.is_none();

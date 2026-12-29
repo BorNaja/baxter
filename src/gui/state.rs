@@ -4,6 +4,7 @@ use super::browse::Browse;
 use super::detail::Detail;
 use super::downloads::{Active, Found, Recovery, SHUTDOWN_TIMEOUT};
 use super::keys::Shortcut;
+use super::marquee::Drag;
 use super::peek::{self, Fit, Turn, Viewer, Zoom};
 use super::settings::{Edit, Field, Folders, SettingsForm};
 use super::storage::{Item, Storage};
@@ -26,7 +27,7 @@ use anyhow::Result;
 use iced::keyboard::Modifiers;
 use iced::theme::Mode;
 use iced::widget::image;
-use iced::{Task, Theme, system, task};
+use iced::{Point, Task, Theme, system, task};
 use reqwest::Client;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -70,6 +71,22 @@ pub enum Action {
     Open(usize),
     /// Select the comic at this index, as the modifiers say, or open it with a second click
     Click(usize),
+    /// A click where no comic is
+    ClickGap,
+    /// Select with a box
+    Drag(Drag),
+    /// A right click there in the window, on the comic at this index or on none
+    OpenMenu {
+        at: Point,
+        on: Option<usize>,
+    },
+    CloseMenu,
+    /// What the menu does with the comic at this index: with its page, or its downloads
+    OpenComicPage(usize),
+    CopyLink(usize),
+    ShowComicFolder(usize),
+    PauseComic(usize),
+    ResumeComic(usize),
     SelectAll,
     ClearSelection,
     /// Download the selected comics without opening them
@@ -173,6 +190,8 @@ pub enum Message {
     SystemTheme(Mode),
     /// The note with this id was up long enough
     SettingsNoteOver(u64),
+    /// The same for the one that a link was copied
+    CopiedNoteOver(u64),
     /// How much there is of something stored
     Measured {
         item: Item,
@@ -415,6 +434,10 @@ impl App {
                 self.settings.end_note(id);
                 Task::none()
             }
+            Message::CopiedNoteOver(id) => {
+                self.browse.copied.take_if(|copied| *copied == id);
+                Task::none()
+            }
             Message::Measured { item, id, usage } => {
                 self.measured(item, id, usage);
                 Task::none()
@@ -431,6 +454,8 @@ impl App {
         if matches!(action, Action::CloseDetail | Action::Download | Action::KeepOpen) {
             self.browse.uncovered = Some(Instant::now());
         }
+        // Whatever is done, it was picked from the menu or beside it
+        self.browse.menu = None;
         match action {
             Action::Show(view) => {
                 self.settings.leave();
@@ -465,6 +490,15 @@ impl App {
             Action::NextPage => return self.next_page(),
             Action::Open(index) => return self.open_comic(index),
             Action::Click(index) => return self.click_comic(index),
+            Action::ClickGap => self.click_gap(),
+            Action::Drag(drag) => self.drag(drag),
+            Action::OpenMenu { at, on } => self.open_menu(at, on),
+            Action::CloseMenu => {}
+            Action::OpenComicPage(index) => return self.open_comic_page(index),
+            Action::CopyLink(index) => return self.copy_link(index),
+            Action::ShowComicFolder(index) => return self.show_comic_folder(index),
+            Action::PauseComic(index) => self.pause_comic(index),
+            Action::ResumeComic(index) => return self.resume_comic(index),
             Action::SelectAll => self.browse.select_all(),
             Action::ClearSelection => self.browse.selection.clear(),
             Action::QueueSelected => return self.queue_selected(),

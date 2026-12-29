@@ -6,7 +6,7 @@ use super::storage::Item;
 use super::theme;
 use crate::config::{self, AppConfig, NotifyMode};
 use crate::download::{self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, Outcome, Resume};
-use crate::history::Entry;
+use crate::history::{Entry, State};
 use crate::notify::{self, Notice};
 use crate::peek;
 use crate::process;
@@ -18,6 +18,7 @@ use iced::{Center, Element, Fill, Task};
 use reqwest::Client;
 use std::collections::HashSet;
 use std::future::ready;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -259,6 +260,17 @@ impl App {
         Task::future(async move { Message::Opened(process::open_folder(folder).await) })
     }
 
+    /// Where the last finished download of the page at `url` was saved. The history also knows
+    /// those that were taken off the list.
+    pub fn finished_folder(&self, url: &str) -> Option<&Path> {
+        let listed = self.downloads.iter().rev().filter(|t| t.is_finished() && t.url == url);
+        let recorded = self.history.entries.iter().rev().filter(|e| e.state == State::Finished && e.url == url);
+        listed
+            .filter_map(|t| t.saved.as_ref().map(|s| s.folder.as_path()))
+            .chain(recorded.filter_map(|e| e.folder.as_deref()))
+            .next()
+    }
+
     /// Start waiting downloads while fewer run than the settings allow
     pub fn start_downloads(&mut self) -> Task<Message> {
         let mut started = Vec::new();
@@ -349,7 +361,7 @@ impl App {
     }
 
     /// Whether it is paused and has stopped, so that its partial file is free
-    fn can_resume(&self, task: &DownloadTask) -> bool {
+    pub(super) fn can_resume(&self, task: &DownloadTask) -> bool {
         task.is_paused() && !self.active.iter().any(|a| a.id == task.id)
     }
 

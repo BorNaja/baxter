@@ -446,6 +446,22 @@ pub fn destructive(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A line of a menu, on an [`elevated`] ground
+pub fn menu_item(theme: &Theme, status: button::Status) -> button::Style {
+    let p = colors(theme);
+    match status {
+        button::Status::Active => filled(p.elevated, p.text, p.elevated),
+        button::Status::Hovered | button::Status::Pressed => filled(p.raised, p.text, p.border),
+        button::Status::Disabled => filled(p.elevated, p.text_muted, p.elevated),
+    }
+}
+
+/// The box that is drawn to select comics: what it is filled with, and its frame
+pub fn marquee(theme: &Theme) -> (Color, Border) {
+    let accent = colors(theme).accent;
+    (Color { a: 0.2, ..accent }, border::rounded(2).width(1).color(accent))
+}
+
 /// How much of the accent is in the ground of what is selected, so that text is legible on it
 const TINT: f32 = 0.12;
 
@@ -635,6 +651,37 @@ mod tests {
                 let contrast = style.text_color.relative_contrast(fill);
                 assert!(contrast >= 4.5, "{name}: {status:?} has {contrast}");
             }
+        }
+    }
+
+    #[test]
+    fn menus_are_legible_in_every_theme() {
+        use button::Status::{Active, Disabled, Hovered, Pressed};
+        for name in ThemeName::ALL {
+            let theme = theme(name);
+            let of = |status| {
+                let style = menu_item(&theme, status);
+                let Some(iced::Background::Color(fill)) = style.background else { panic!("{name}: no fill") };
+                (fill, style.text_color)
+            };
+            for status in [Active, Hovered, Pressed, Disabled] {
+                let (fill, text) = of(status);
+                let contrast = text.relative_contrast(fill);
+                assert!(contrast >= 4.5, "{name}: {status:?} has {contrast}");
+            }
+            assert_ne!(of(Active).1, of(Disabled).1, "{name}");
+            assert_ne!(of(Active).0, of(Hovered).0, "{name}");
+            assert_eq!(elevated(&theme).background, Some(of(Active).0.into()), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_selection_box_is_seen_and_seen_through_in_every_theme() {
+        for name in ThemeName::ALL {
+            let (fill, border) = marquee(&theme(name));
+            assert!(fill.a > 0.0 && fill.a < 0.5 && border.color.a == 1.0, "{name}");
+            let contrast = border.color.relative_contrast(palette(name).window);
+            assert!(contrast >= 3.0, "{name}: {contrast}");
         }
     }
 

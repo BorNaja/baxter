@@ -22,6 +22,7 @@ impl App {
         if !self.config.confirm_close_active || !self.is_busy() {
             return self.close();
         }
+        self.browse.menu = None;
         // Asked again, it keeps its tick
         self.quitting.get_or_insert(false);
         // Or else an input below would still take the keys, Escape too
