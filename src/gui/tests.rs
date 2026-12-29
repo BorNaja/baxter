@@ -1628,6 +1628,42 @@ fn a_comic_is_queued_from_its_card_only_once() {
 }
 
 #[test]
+fn a_second_click_on_the_button_of_a_comic_cancels_but_not_a_double_click() {
+    use DownloadStatus::{Cancelled, Downloading, Pending};
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    bring(&mut a, 0..2, 2, true);
+    let cancel = |n: u32| Action::CancelPage(comic(n).page_url);
+    let later = |a: &mut App| a.browse.clicked.as_mut().unwrap().1 -= Duration::from_secs(1);
+    act(&mut a, Action::Queue(0));
+    act(&mut a, cancel(0));
+    assert_eq!(statuses(&a), [Downloading]);
+    later(&mut a);
+    act(&mut a, cancel(0));
+    // Nor does a double click queue it again
+    act(&mut a, Action::Queue(0));
+    assert_eq!(statuses(&a), [Cancelled]);
+    let id = a.downloads[0].id;
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
+
+    // All books of the page, whether they run or wait, and nothing else
+    open(&mut a, &["Book 1", "Book 2"]);
+    act(&mut a, Action::TickAll);
+    act(&mut a, Action::Download);
+    act(&mut a, Action::Queue(1));
+    // The second click on a button of the dialog may land on one of the results
+    act(&mut a, cancel(0));
+    act(&mut a, Action::CloseDetail);
+    act(&mut a, cancel(0));
+    assert_eq!(statuses(&a), [Cancelled, Downloading, Pending, Pending]);
+    a.browse.uncovered = None;
+    act(&mut a, cancel(0));
+    assert_eq!(statuses(&a), [Cancelled, Cancelled, Cancelled, Pending]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn other_books_of_a_page_can_be_queued_beside_the_first() {
     use DownloadStatus::{Downloading, Failed, Pending};
     let dir = temp_dir();

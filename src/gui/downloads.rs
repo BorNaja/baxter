@@ -209,6 +209,17 @@ impl App {
         self.record(&[]);
     }
 
+    /// Cancel all that is not over yet of the page at `url`, from its button in the results
+    pub fn cancel_page(&mut self, url: &str) {
+        if self.browse.is_just_uncovered() || self.browse.is_double_click(url) {
+            return;
+        }
+        let ids: Vec<u64> = self.unfinished_of(url).map(|t| t.id).collect();
+        for id in ids {
+            self.cancel(id);
+        }
+    }
+
     /// Whether it has ended for good: one that was cancelled may still save its file, or
     /// leave a partial one to remove
     fn has_stopped(&self, task: &DownloadTask) -> bool {

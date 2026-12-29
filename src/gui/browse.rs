@@ -17,6 +17,7 @@ use iced::widget::{
 use iced::{Center, ContentFit, Element, Fill, FillPortion, Task, Theme, task};
 use std::collections::HashSet;
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 /// Comics on a page of the grid, also the least that scrolling adds
 const GRID_PAGE: usize = 12;
@@ -34,6 +35,8 @@ const TITLE_LINE: f32 = 18.2;
 const LINE: f32 = 24.0;
 /// How wide the button of a comic is, whatever it says, so that nothing moves as that changes
 const START: f32 = 96.0;
+/// A second click on that button within this time belongs to the first
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// The earliest year, and the lowest and highest issue
 type Filters = [Option<u32>; 3];
@@ -79,6 +82,10 @@ pub struct Browse {
     /// The text of the filters
     pub typed: [String; 3],
     pub filters_open: bool,
+    /// The page whose button was last clicked, and when
+    pub clicked: Option<(String, Instant)>,
+    /// When a dialog over the results was last answered
+    pub uncovered: Option<Instant>,
 }
 
 impl Browse {
@@ -100,6 +107,8 @@ impl Browse {
             query: String::new(),
             typed: Self::saved_filters(config),
             filters_open: false,
+            clicked: None,
+            uncovered: None,
         }
     }
 
@@ -111,6 +120,21 @@ impl Browse {
         if value.len() <= 6 && value.bytes().all(|b| b.is_ascii_digit()) {
             self.typed[index] = value;
         }
+    }
+
+    /// Whether a click on the button of the comic at `url` is the second of a double click. It must
+    /// not undo what the first one did, as the button queues and cancels in turn.
+    pub fn is_double_click(&mut self, url: &str) -> bool {
+        let double = self.clicked.as_ref().is_some_and(|(last, at)| last == url && at.elapsed() < DOUBLE_CLICK);
+        if !double {
+            self.clicked = Some((url.to_string(), Instant::now()));
+        }
+        double
+    }
+
+    /// Whether a click may be the second one of a double click that closed a dialog over the results
+    pub fn is_just_uncovered(&self) -> bool {
+        self.uncovered.is_some_and(|at| at.elapsed() < DOUBLE_CLICK)
     }
 
     /// The feed on its way, or else the one shown
@@ -510,23 +534,33 @@ fn line<'a>(app: &App, index: usize, comic: &'a ComicResult, owned: &'a Option<O
     button(content).padding([6, 12]).width(Fill).style(theme::card).on_press(Action::Open(index)).into()
 }
 
-/// Queues the comic, and then shows how far it is. It is within the button that opens the comic,
-/// and keeps the clicks from that, also the second one of a double click, when it is off.
+/// Queues the comic, and then shows how far it is and cancels it, or asks which books. It is
+/// within the button that opens the comic, and keeps the clicks from that.
 fn download<'a>(app: &App, index: usize, comic: &ComicResult) -> Element<'a, Action> {
     let start = |label| button(text(label).size(12).center().width(Fill)).padding([4, 0]).width(START);
     let tasks: Vec<_> = app.unfinished_of(&comic.page_url).collect();
-    opaque(match on_button(&tasks) {
-        None => start("Download".into()).style(theme::secondary).on_press(Action::Queue(index)),
-        Some((label, part)) => start(label).style(theme::filled_to(part)),
-    })
+    let Some(first) = first(&tasks) else {
+        return opaque(start("Download".into()).style(theme::secondary).on_press(Action::Queue(index)));
+    };
+    let (label, part) = on_button(first, &tasks);
+    let start = start(label).style(theme::filled_to(part));
+    if first.is_choosing() {
+        return opaque(start.on_press(Action::ChooseBooks(first.id)));
+    }
+    let hint = container(text("Click to cancel").size(12)).padding(8).style(theme::elevated);
+    opaque(tooltip(start.on_press(Action::CancelPage(first.url.clone())), hint, tooltip::Position::Top))
+}
+
+/// The one of these downloads that the button is about: what runs goes before what waits
+fn first<'a>(tasks: &[&'a DownloadTask]) -> Option<&'a DownloadTask> {
+    use DownloadStatus::{Choosing, Downloading, Extracting, Pending};
+    [Downloading, Extracting, Choosing, Pending].into_iter().find_map(|s| tasks.iter().copied().find(|t| t.status == s))
 }
 
 /// What the button of a comic says while these downloads of its page are not over, and the part
-/// of it that is filled, if that is known. What runs goes before what waits, and books that
-/// download at once count as one.
-fn on_button(tasks: &[&DownloadTask]) -> Option<(String, Option<f32>)> {
-    use DownloadStatus::{Choosing, Downloading, Extracting, Pending};
-    let first = [Downloading, Extracting, Choosing, Pending].into_iter().find_map(|s| tasks.iter().find(|t| t.status == s))?;
+/// of it that is filled, if that is known. Books that download at once count as one.
+fn on_button(first: &DownloadTask, tasks: &[&DownloadTask]) -> (String, Option<f32>) {
+    use DownloadStatus::{Downloading, Extracting};
     let part = match first.status {
         Downloading => {
             let known = tasks.iter().filter(|t| t.status == Downloading && t.total_bytes > 0);
@@ -535,14 +569,14 @@ fn on_button(tasks: &[&DownloadTask]) -> Option<(String, Option<f32>)> {
             });
             if total > 0.0 {
                 // Rounded down, so that 100% is all of it
-                return Some((format!("{}%", (done * 100.0 / total) as u8), Some((done / total) as f32)));
+                return (format!("{}%", (done * 100.0 / total) as u8), Some((done / total) as f32));
             }
             None
         }
         Extracting => Some(1.0),
         _ => Some(0.0),
     };
-    Some((progress(first).to_string(), part))
+    (progress(first).to_string(), part)
 }
 
 /// How far a download that is not over yet is, in a word or two
@@ -648,7 +682,8 @@ mod tests {
                 task
             };
             let tasks: Vec<_> = tasks.iter().map(task).collect();
-            on_button(&tasks.iter().collect::<Vec<_>>())
+            let tasks: Vec<_> = tasks.iter().collect();
+            first(&tasks).map(|first| on_button(first, &tasks))
         };
         let some = |label: &str, part| Some((label.to_string(), part));
         assert_eq!(says(&[]), None);

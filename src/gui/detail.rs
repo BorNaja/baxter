@@ -117,7 +117,7 @@ impl App {
     /// books, the download asks for a choice.
     pub fn queue(&mut self, index: usize) -> Task<Message> {
         let Some(comic) = self.browse.comics.get(index).cloned() else { return Task::none() };
-        if self.in_progress(&comic.page_url, None).is_some() {
+        if self.browse.is_double_click(&comic.page_url) || self.in_progress(&comic.page_url, None).is_some() {
             return Task::none();
         }
         let task = self.new_download(comic);

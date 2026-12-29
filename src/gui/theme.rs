@@ -437,12 +437,13 @@ pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// A button that is off while something runs, and filled from the left up to `part`. Without
-/// that, a fainter fill says that it runs.
+/// The button of something that runs, filled from the left up to `part`. Without that, a fainter
+/// fill says that it runs.
 pub fn filled_to(part: Option<f32>) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, _| {
+    move |theme, status| {
         let p = colors(theme);
-        let mut style = filled(p.disabled, p.text, p.border);
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let mut style = filled(p.disabled, p.text, if hovered { p.text_muted } else { p.border });
         style.background = Some(match part {
             None => tint(p, FILL / 2.0).into(),
             Some(part) => {
@@ -460,7 +461,7 @@ const FILL: f32 = 0.3;
 /// How wide the edge of that part is, of the whole button
 const EDGE: f32 = 0.002;
 
-/// The accent over a button that is off, which hides the cover behind it
+/// The accent over the ground of such a button, which hides the cover behind it
 fn tint(p: &Palette, part: f32) -> Color {
     mix(p.accent, p.disabled, part)
 }

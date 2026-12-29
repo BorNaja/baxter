@@ -29,6 +29,7 @@ use iced::{Task, Theme, system, task};
 use reqwest::Client;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::Instant;
 
 /// Covers kept in memory, at about 2 MB each, before those not shown are dropped
 const MAX_COVERS: usize = 150;
@@ -67,6 +68,8 @@ pub enum Action {
     Open(usize),
     /// Download the comic at this index without opening it
     Queue(usize),
+    /// Cancel all downloads of the page at this address
+    CancelPage(String),
     CloseDetail,
     RetryDetails,
     Tick(usize),
@@ -393,6 +396,9 @@ impl App {
     }
 
     pub fn act(&mut self, action: Action) -> Task<Message> {
+        if matches!(action, Action::CloseDetail | Action::Download | Action::KeepOpen) {
+            self.browse.uncovered = Some(Instant::now());
+        }
         match action {
             Action::Show(view) => {
                 self.settings.leave();
@@ -442,6 +448,7 @@ impl App {
             }
             Action::Download => return self.download(),
             Action::Cancel(id) => self.cancel(id),
+            Action::CancelPage(url) => self.cancel_page(&url),
             Action::Retry(id) => return self.retry(id),
             Action::Dismiss(id) => self.clear(|t| t.id == id),
             Action::ClearFinished => self.clear(DownloadTask::is_finished),
