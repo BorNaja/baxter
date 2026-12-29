@@ -2,8 +2,8 @@
 //! is typed, and applied once it is saved.
 
 use super::state::{Action, App, Message};
-use super::storage::{self, Item};
-use super::{focus, theme};
+use super::storage::{self, Target};
+use super::{browse, focus, theme};
 use crate::archive::Extractor;
 use crate::config::{self, AppConfig, NotifyMode, PageFormat, ThemeName, ViewMode};
 use crate::{notify, rsync};
@@ -13,7 +13,7 @@ use reqwest::Url;
 use std::fmt::{self, Display};
 use std::ops::RangeInclusive;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long "Settings saved" is shown
 const NOTE_TIME: Duration = Duration::from_secs(4);
@@ -191,8 +191,8 @@ pub enum Edit {
     KeepAll,
     Reset,
     /// Ask whether to clear something stored
-    AskClear(Item),
-    Clear(Item),
+    AskClear(Target),
+    Clear(Target),
 }
 
 /// Leaves out what was typed, as it may be a key
@@ -307,9 +307,13 @@ impl App {
             Edit::Discard => *form = SettingsForm::new(&self.config),
             Edit::AskReset => form.asking = true,
             Edit::KeepAll => {}
-            Edit::AskClear(item) => self.storage.asking = Some(item),
-            Edit::Clear(item) if asked == Some(item) => return self.clear_stored(item),
-            Edit::Clear(_) => {}
+            Edit::AskClear(target) => self.storage.asking = Some((target, Instant::now())),
+            Edit::Clear(target) => match asked {
+                // "Confirm" comes up where "Clear" was, so a double click there must not be the answer
+                Some((_, at)) if at.elapsed() < browse::DOUBLE_CLICK => self.storage.asking = asked,
+                Some((of, _)) if of == target => return self.clear_target(target),
+                _ => {}
+            },
             // The file and the running app change only on the next save
             Edit::Reset => *form = SettingsForm::new(&AppConfig::default()),
         }
@@ -583,12 +587,15 @@ fn bar(form: &SettingsForm) -> Element<'_, Action> {
 }
 
 pub(super) fn card<'a>(title: &'a str, lines: impl IntoIterator<Item = Element<'a, Action>>) -> Element<'a, Action> {
-    let lines = column(lines).spacing(16);
-    container(column![text(title).size(16).style(theme::accent), lines].spacing(16))
-        .padding(18)
-        .width(Fill)
-        .style(theme::panel)
-        .into()
+    card_with(text(title).size(16).style(theme::accent).into(), lines)
+}
+
+/// A card with more than a title at its top
+pub(super) fn card_with<'a>(
+    header: Element<'a, Action>,
+    lines: impl IntoIterator<Item = Element<'a, Action>>,
+) -> Element<'a, Action> {
+    container(column![header, column(lines).spacing(16)].spacing(16)).padding(18).width(Fill).style(theme::panel).into()
 }
 
 /// What a setting is, and what changes it

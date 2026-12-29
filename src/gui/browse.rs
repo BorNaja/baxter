@@ -36,7 +36,7 @@ const LINE: f32 = 24.0;
 /// How wide the button of a comic is, whatever it says, so that nothing moves as that changes
 const START: f32 = 96.0;
 /// A second click on that button within this time belongs to the first
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// The earliest year, and the lowest and highest issue
 type Filters = [Option<u32>; 3];

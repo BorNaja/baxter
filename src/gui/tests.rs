@@ -6,13 +6,14 @@ use super::keys::{self, Shortcut};
 use super::peek::{Book, Page, Turn, Viewer};
 use super::settings::{Edit, Field, NOTIFY};
 use super::state::{Action, App, Message, Setup, View};
-use super::storage::Item;
+use super::storage::{Item, Target};
 use super::theme;
 use crate::archive::tests::zip_of;
 use crate::cbz::tests::page;
 use crate::comicvine::ComicVine;
 use crate::config::{self, AppConfig, NotifyMode, ThemeName, ViewMode};
 use crate::covers::Covers;
+use crate::diskcache::DiskCache;
 use crate::download::tests::{gated_server, into_dir, temp_dir, wait_for_parts};
 use crate::download::{DownloadEvent, DownloadStatus, Outcome, Resume, Saved, http_client};
 use crate::history::{History, State};
@@ -1484,11 +1485,18 @@ fn komga_is_asked_once_after_the_last_sync_if_any_worked() {
     }
 }
 
+/// The user takes longer to answer than for a double click
+fn ask(a: &mut App, target: Target) {
+    edit(a, Edit::AskClear(target));
+    let (asked, at) = a.storage.asking.as_mut().unwrap();
+    assert_eq!(*asked, target);
+    *at -= Duration::from_secs(1);
+}
+
 /// Click "Clear" and confirm
 fn clear_item(a: &mut App, item: Item) {
-    edit(a, Edit::AskClear(item));
-    assert_eq!(a.storage.asking, Some(item));
-    edit(a, Edit::Clear(item));
+    ask(a, Target::One(item));
+    edit(a, Edit::Clear(Target::One(item)));
     assert_eq!(a.storage.asking, None);
 }
 
@@ -1521,13 +1529,13 @@ fn clearing_the_history_spares_what_goes_on() {
 
     // Nothing goes without the question, or for another answer
     let left = |a: &App| a.downloads.iter().map(|t| t.title.clone()).collect::<Vec<_>>();
-    edit(&mut a, Edit::Clear(Item::History));
-    edit(&mut a, Edit::AskClear(Item::Covers));
-    edit(&mut a, Edit::Clear(Item::History));
-    edit(&mut a, Edit::AskClear(Item::History));
+    edit(&mut a, Edit::Clear(Target::One(Item::History)));
+    ask(&mut a, Target::One(Item::Covers));
+    edit(&mut a, Edit::Clear(Target::One(Item::History)));
+    ask(&mut a, Target::One(Item::History));
     press(&mut a, Modifiers::empty(), Key::Named(key::Named::Escape));
     assert_eq!((left(&a).len(), a.storage.asking), (books.len(), None));
-    edit(&mut a, Edit::AskClear(Item::History));
+    ask(&mut a, Target::One(Item::History));
     act(&mut a, Action::Show(View::Settings));
     assert_eq!(a.storage.asking, None);
 
@@ -1544,14 +1552,142 @@ fn clearing_the_history_spares_what_goes_on() {
 }
 
 #[test]
+fn clearing_all_spares_the_settings_and_what_is_needed() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 2, ..AppConfig::default() });
+    show(&mut a, 1, 2, true);
+    let books = ["done", "failed", "partial", "syncs", "stuck", "runs", "waits", "more"];
+    open(&mut a, &books);
+    act(&mut a, Action::TickAll);
+    act(&mut a, Action::Download);
+    let write = |file: &str| {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "123").unwrap();
+        path
+    };
+    let measure = |a: &mut App, item, count| {
+        let id = a.last_id + 1;
+        let _ = a.measure_storage();
+        // Each look has an id of its own, in the order of the items
+        for id in id..=a.last_id {
+            let _ = a.update(Message::Measured { item, id, usage: Usage { count, bytes: 3 } });
+        }
+    };
+    let (covers, vine) = (dir.join("covers"), dir.join("vine"));
+    a.covers.use_disk(DiskCache { dir: covers.clone(), extension: "img" }, 1000);
+    a.comicvine.cache = Some(DiskCache { dir: vine.clone(), extension: "json" });
+
+    // There is nothing yet, or it is not known; the settings do not count
+    assert!(!a.any_stored());
+    let _ = a.measure_storage();
+    assert!(!a.any_stored());
+    measure(&mut a, Item::Covers, 0);
+    assert!(!a.any_stored());
+    assert!(a.stored(Item::Settings).0);
+    measure(&mut a, Item::Covers, 1);
+    assert!(a.any_stored());
+
+    let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
+    let end = |a: &mut App, n: usize, event| drop(a.update(Message::Download { id: ids[n], event }));
+    let fail = |why: String| DownloadEvent::Finished(Err(anyhow::anyhow!(why)));
+    end(&mut a, 0, saved(&dir));
+    end(&mut a, 1, fail("gone".into()));
+    let part = write("stage/baxter-1-0/a.part");
+    end(&mut a, 2, DownloadEvent::Started { resume: Resume { part: part.clone(), url: "u".into(), total: 9 }, offset: 3 });
+    end(&mut a, 2, fail("offline".into()));
+    end(&mut a, 3, saved(&dir));
+    a.downloads[3].sync = SyncState::Syncing;
+    let stuck = write("stage/baxter-1-7/Saga/b.cbz");
+    end(&mut a, 4, fail(format!("Kept {}: full", stuck.display())));
+
+    let own = format!("stage/baxter-{}-999999/c.part", std::process::id());
+    let output = into_dir(&dir).config.output_dir;
+    let comic = Path::new(&output).join("Saga/d.cbz");
+    std::fs::create_dir_all(comic.parent().unwrap()).unwrap();
+    std::fs::write(&comic, "123").unwrap();
+    let settings = write("config.toml");
+    let stay = [part, stuck, comic, settings, write(&own), write("stage/kept-1-5/Saga/e.cbz")];
+    let go = ["covers/a.img", "vine/a.json", "stage/baxter-1-9/f.part", "config.backup-1.toml", "history.corrupt-2.json"];
+    let go = go.map(write);
+    let remember = |a: &App| drop(a.comicvine.answers.lock().unwrap().insert("url".into(), Default::default()));
+    remember(&a);
+
+    // Neither a double click nor the answer to another question clears anything
+    let titles = |a: &App| a.downloads.iter().map(|t| t.title.clone()).collect::<Vec<_>>();
+    edit(&mut a, Edit::AskClear(Target::All));
+    edit(&mut a, Edit::Clear(Target::All));
+    assert!(a.storage.asking.is_some_and(|(target, _)| target == Target::All));
+    ask(&mut a, Target::One(Item::Covers));
+    edit(&mut a, Edit::Clear(Target::All));
+    assert_eq!((titles(&a).len(), a.storage.asking), (books.len(), None));
+    ask(&mut a, Target::All);
+    press(&mut a, Modifiers::empty(), Key::Named(key::Named::Escape));
+    assert_eq!(a.storage.asking, None);
+    ask(&mut a, Target::All);
+    act(&mut a, Action::Show(View::Downloads));
+    assert_eq!(a.storage.asking, None);
+    assert!(go.iter().all(|path| path.is_file()));
+
+    // What the confirmed click does before the background goes on
+    let config = a.config.clone();
+    let sweep = a.sweep();
+    let left = ["partial", "syncs", "stuck", "runs", "waits", "more"];
+    assert_eq!(titles(&a), left);
+    assert!(a.comicvine.answers.lock().unwrap().is_empty());
+    assert!(!a.any_stored(), "not to be cleared twice at once");
+    assert_eq!(sweep.stores[0].0, Item::Backups, "before a save can make a new one");
+    let result = sweep.run();
+    assert_eq!(result, Ok(15));
+    let _ = a.update(Message::ClearedAll(result));
+    assert_eq!(a.settings.note.as_ref().unwrap().1.as_deref(), Ok("Storage cleared, 15 B deleted"));
+    assert!(go.iter().all(|path| !path.exists()));
+    for path in &stay {
+        assert_eq!(std::fs::read(path).unwrap(), b"123", "{}", path.display());
+    }
+    assert!(a.config == config && a.active.len() == 2);
+
+    // The button does the same
+    remember(&a);
+    ask(&mut a, Target::All);
+    edit(&mut a, Edit::Clear(Target::All));
+    assert!(a.storage.asking.is_none() && a.comicvine.answers.lock().unwrap().is_empty());
+    drop(a);
+    let (history, _) = History::load(dir.join("history.json"));
+    assert_eq!(history.entries.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), left);
+    drop(history);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn what_cannot_be_cleared_is_said_and_does_not_keep_the_rest() {
+    let dir = temp_dir();
+    let mut a = downloading(&dir, AppConfig::default());
+    let id = a.downloads[0].id;
+    let _ = a.update(Message::Download { id, event: saved(&dir) });
+    let (history, backup) = (dir.join("history.json"), dir.join("config.backup-1.toml"));
+    std::fs::write(&backup, "123").unwrap();
+    // It cannot be written to
+    std::fs::remove_file(&history).unwrap();
+    std::fs::create_dir_all(history.join("in the way")).unwrap();
+    let result = a.sweep().run();
+    assert!(result.as_ref().is_err_and(|why| why.starts_with("Download history not cleared: ")), "{result:?}");
+    assert_eq!((a.downloads.len(), a.history.entries.len(), backup.exists()), (1, 1, false));
+    let _ = a.update(Message::ClearedAll(result));
+    assert!(a.settings.note.as_ref().is_some_and(|(_, note)| note.is_err()));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_reset_of_the_settings_is_written_at_once() {
     let dir = temp_dir();
     let path = dir.join("config.toml");
     let mut a = app(&dir, config::tests::changed());
     type_in(&mut a, Field::Quality, "7");
-    edit(&mut a, Edit::AskClear(Item::Settings));
+    ask(&mut a, Target::One(Item::Settings));
     assert!(!path.exists() && a.settings.is_dirty());
-    edit(&mut a, Edit::Clear(Item::Settings));
+    edit(&mut a, Edit::Clear(Target::One(Item::Settings)));
     assert_eq!(config::load(&path).unwrap(), Some(AppConfig::default()));
     assert!(a.config == AppConfig::default() && !a.settings.is_dirty() && a.settings.errors.is_empty());
     assert!(a.vine.is_none() && a.config.komga().is_none());

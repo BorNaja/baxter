@@ -167,6 +167,8 @@ pub enum Message {
         item: Item,
         result: Result<Usage, String>,
     },
+    /// How many bytes were deleted of everything, or what could not be
+    ClearedAll(Result<u64, String>),
     /// The window is to be closed, which the user may have to confirm
     RequestQuit,
     /// Close without asking
@@ -389,6 +391,7 @@ impl App {
                 Task::none()
             }
             Message::Cleared { item, result } => self.cleared(item, result),
+            Message::ClearedAll(result) => self.cleared_all(result),
             Message::RequestQuit => self.request_quit(),
             Message::Close => self.close(),
             Message::ShutdownTimeout => Task::none(),

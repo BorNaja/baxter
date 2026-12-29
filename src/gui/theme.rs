@@ -437,6 +437,16 @@ pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// Deletes a lot at once
+pub fn destructive(theme: &Theme, status: button::Status) -> button::Style {
+    let p = colors(theme);
+    match status {
+        button::Status::Active => filled(p.danger, p.window, p.danger),
+        button::Status::Hovered | button::Status::Pressed => filled(mix(p.danger, p.text, 0.85), p.window, p.danger),
+        button::Status::Disabled => secondary(theme, status),
+    }
+}
+
 /// The button of something that runs, filled from the left up to `part`. Without that, a fainter
 /// fill says that it runs.
 pub fn filled_to(part: Option<f32>) -> impl Fn(&Theme, button::Status) -> button::Style {
@@ -615,6 +625,19 @@ mod tests {
                 assert!(fill >= 1.1 && line >= 1.2, "{name}: {fill}, {line}");
                 // Fainter than what they stand for
                 assert!(fill < palette(name).text_muted.relative_contrast(surface), "{name}: {fill}");
+            }
+        }
+    }
+
+    #[test]
+    fn destructive_buttons_are_legible_in_every_theme() {
+        use button::Status::{Active, Hovered, Pressed};
+        for name in ThemeName::ALL {
+            for status in [Active, Hovered, Pressed] {
+                let style = destructive(&theme(name), status);
+                let Some(iced::Background::Color(fill)) = style.background else { panic!("{name}: no fill") };
+                let contrast = style.text_color.relative_contrast(fill);
+                assert!(contrast >= 4.5, "{name}: {status:?} has {contrast}");
             }
         }
     }

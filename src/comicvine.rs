@@ -181,7 +181,7 @@ pub struct ComicVine {
     last: Arc<tokio::sync::Mutex<Option<Instant>>>,
     /// The answers of this session by URL, so that one asked for by several at
     /// once is requested once; shared by all clones
-    answers: Arc<Mutex<HashMap<String, Arc<OnceCell<Value>>>>>,
+    pub answers: Arc<Mutex<HashMap<String, Arc<OnceCell<Value>>>>>,
     /// Held by the download looking up its series folder
     pub turn: Arc<tokio::sync::Mutex<()>>,
 }

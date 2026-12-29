@@ -74,7 +74,7 @@ convert_cbr = true
 rsync_destination = "nas:/comics"
 ```
 
-Storage, at the end of the Settings tab, shows what baxter stores and clears it: the caches, the history of ended downloads, leftover staging folders, old copies of the settings, and the settings themselves. It never touches your comics.
+Storage, at the end of the Settings tab, shows what baxter stores and clears it: the caches, the history of ended downloads, leftover staging folders, old copies of the settings, and the settings themselves. `Clear all` clears everything but the settings. It never touches your comics.
 
 `theme` sets the colors of the GUI: `system` (follows the desktop), `dark` (the default), `light`, or one of RustComic's: `catppuccin`, `gruvbox`, `tokyo-night`, `nord`, `rose-pine`, `dracula`, `silver-age`, `halftone`, `newsprint`. Anything else, such as RustComic's `terminal`, is `dark`.
 

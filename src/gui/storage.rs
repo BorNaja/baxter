@@ -1,15 +1,16 @@
 //! The part of the settings that says what baxter stores, and clears it. Each is asked about
 //! first, and looked at in the background: a drive that sleeps must not hold up the window.
 
-use super::settings::{Edit, card, line};
+use super::settings::{Edit, card_with, line};
 use super::state::{Action, App, Message};
 use super::theme;
 use crate::config::{self, AppConfig};
 use crate::download::size;
 use crate::storage::{Store, Usage};
 use iced::widget::{button, column, row, text};
-use iced::{Center, Element, Fill, Task};
+use iced::{Alignment, Center, Element, Fill, Task};
 use std::collections::HashSet;
+use std::time::Instant;
 use tokio::task::spawn_blocking;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +26,11 @@ pub enum Item {
 impl Item {
     /// In the order of the enum, which is also the index of what is known of them
     const ALL: [Self; 6] = [Self::Covers, Self::ComicVine, Self::History, Self::Leftovers, Self::Backups, Self::Settings];
+
+    /// Those that are cleared together
+    fn swept() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(|item| *item != Self::Settings)
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -60,14 +66,43 @@ impl Item {
     }
 }
 
+/// What a button clears
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Target {
+    One(Item),
+    /// All but the settings
+    All,
+}
+
+/// Everything that [`Target::All`] still has to delete
+pub struct Sweep {
+    pub(super) stores: Vec<(Item, Store)>,
+    /// What went wrong so far
+    failed: Vec<String>,
+}
+
+impl Sweep {
+    /// Delete all of it, which may block. One that fails does not keep the others.
+    pub fn run(mut self) -> Result<u64, String> {
+        let mut bytes = 0;
+        for (item, store) in self.stores {
+            match store.clear() {
+                Ok(gone) => bytes += gone.bytes,
+                Err(why) => self.failed.push(format!("{}: {why}", item.label())),
+            }
+        }
+        if self.failed.is_empty() { Ok(bytes) } else { Err(self.failed.join(". ")) }
+    }
+}
+
 #[derive(Default)]
 pub struct Storage {
     /// By [`Item`]; None while it is not known
     usage: [Option<Usage>; Item::ALL.len()],
     /// Only the answer to the last request counts
     requests: [u64; Item::ALL.len()],
-    /// The user is asked whether to clear it
-    pub asking: Option<Item>,
+    /// The user is asked whether to clear it, since then
+    pub asking: Option<(Target, Instant)>,
 }
 
 impl App {
@@ -154,17 +189,60 @@ impl App {
         }
     }
 
+    /// Whether there is anything that [`Target::All`] clears, as far as is known
+    pub(super) fn any_stored(&self) -> bool {
+        Item::swept().any(|item| self.stored(item).0)
+    }
+
     /// Clear what the user confirmed
-    pub fn clear_stored(&mut self, item: Item) -> Task<Message> {
+    pub fn clear_target(&mut self, target: Target) -> Task<Message> {
+        match target {
+            Target::One(item) => self.clear_stored(item),
+            Target::All => {
+                let sweep = self.sweep();
+                Task::future(async move {
+                    let result = spawn_blocking(move || sweep.run()).await.unwrap_or_else(|e| Err(e.to_string()));
+                    Message::ClearedAll(result)
+                })
+            }
+        }
+    }
+
+    /// Clear what is in memory of everything but the settings. The rest is for the background.
+    pub(super) fn sweep(&mut self) -> Sweep {
+        // Before the history is cleared, as its entries protect what is in staging
+        let mut stores: Vec<_> = Item::swept().filter_map(|item| Some((item, self.store(item)?))).collect();
+        // First, as a save of the settings may make a new one while the others are deleted
+        stores.sort_by_key(|(item, _)| *item != Item::Backups);
+        let failed = self.forget_ended().err().into_iter().collect();
+        self.comicvine.forget();
+        for (item, _) in &stores {
+            // A look that is under way would tell of what is gone
+            (self.storage.requests[*item as usize], self.storage.usage[*item as usize]) = (self.next_id(), None);
+        }
+        Sweep { stores, failed }
+    }
+
+    pub fn cleared_all(&mut self, result: Result<u64, String>) -> Task<Message> {
+        let note = result.map(|bytes| format!("Storage cleared, {} deleted", size(bytes)));
+        let looks = Task::batch(Item::swept().map(|item| self.measure(item)));
+        Task::batch([self.tell(note), looks])
+    }
+
+    /// Forget the ended downloads
+    fn forget_ended(&mut self) -> Result<(), String> {
+        let ended = self.ended();
+        self.history.forget(&ended).map_err(|e| format!("Download history not cleared: {e}"))?;
+        self.downloads.retain(|t| !ended.contains(&t.id));
+        self.record(&[]);
+        Ok(())
+    }
+
+    fn clear_stored(&mut self, item: Item) -> Task<Message> {
         match item {
             Item::History => {
-                let ended = self.ended();
-                if let Err(e) = self.history.forget(&ended) {
-                    return self.tell(Err(format!("Download history not cleared: {e}")));
-                }
-                self.downloads.retain(|t| !ended.contains(&t.id));
-                self.record(&[]);
-                self.tell(Ok("Download history cleared".into()))
+                let note = self.forget_ended().map(|()| "Download history cleared".into());
+                self.tell(note)
             }
             Item::Settings => {
                 let reset = self.use_settings(AppConfig::default(), "Settings reset");
@@ -193,30 +271,49 @@ impl App {
     }
 }
 
+/// Before everything is cleared
+const QUESTION: &str = "Clear both caches, ended downloads, leftover staging folders and old settings and history files? \
+    Ended downloads can then no longer be synced from here. \
+    Your comics, settings, kept-* folders, and downloads that are active or can be resumed are not touched.";
+
 pub fn view(app: &App) -> Element<'_, Action> {
     let act = |label, style: fn(&iced::Theme, button::Status) -> button::Style, edit: Option<Edit>| {
         button(text(label).size(13)).padding([6, 12]).style(style).on_press_maybe(edit.map(Action::Settings))
     };
+    // Where the button was that asks, so that the pointer is there already
+    let answers = |target, confirm| {
+        row![act("Cancel", theme::secondary, Some(Edit::KeepAll)), act("Confirm", confirm, Some(Edit::Clear(target))),].spacing(8)
+    };
+    let asking = app.storage.asking.map(|(target, _)| target);
     let small = |line| text(line).size(13).wrapping(text::Wrapping::WordOrGlyph);
+
+    let asked = asking == Some(Target::All);
+    let button = if asked {
+        answers(Target::All, theme::destructive)
+    } else {
+        row![act("Clear all", theme::destructive, app.any_stored().then_some(Edit::AskClear(Target::All)))]
+    };
+    let title = text("Storage").size(16).style(theme::accent).width(Fill);
+    let question = asked.then(|| text(QUESTION).size(12).style(theme::warning));
+    let header = column![row![title, button].spacing(8).align_y(Center)].push(question).spacing(8);
+
     let comics = small(config::short(&app.config.output_path())).into();
     let comics = line("Comics", "Where downloads go. Never cleared from here", theme::muted, comics);
-    card(
-        "Storage",
-        std::iter::once(comics).chain(Item::ALL.map(|item| {
-            if app.storage.asking == Some(item) {
-                let answers = row![
-                    act("Cancel", theme::secondary, Some(Edit::KeepAll)),
-                    act("Confirm", theme::primary, Some(Edit::Clear(item))),
-                ];
-                return line(item.label(), item.question(), theme::warning, answers.spacing(8).into());
-            }
-            let (any, stored) = app.stored(item);
+    let items = Item::ALL.map(|item| {
+        let (any, stored) = app.stored(item);
+        let target = Target::One(item);
+        let (hint, ink, buttons): (_, theme::Ink, _) = if asking == Some(target) {
+            (item.question(), theme::warning, answers(target, theme::primary))
+        } else {
             let label = if item == Item::Settings { "Reset" } else { "Clear" };
-            let control = row![
-                column![].push(app.place(item).map(small)).push(small(stored).style(theme::muted)).spacing(3).width(Fill),
-                act(label, theme::secondary, any.then_some(Edit::AskClear(item))),
-            ];
-            line(item.label(), item.hint(), theme::muted, control.spacing(8).align_y(Center).into())
-        })),
-    )
+            (item.hint(), theme::muted, row![act(label, theme::secondary, any.then_some(Edit::AskClear(target)))])
+        };
+        let place = app.place(item);
+        // The path may wrap more beside two buttons, which must not move them from under the pointer
+        let align = if place.is_some() { Alignment::Start } else { Center };
+        let about = column![].push(place.map(small)).push(small(stored).style(theme::muted));
+        let control = row![about.spacing(3).width(Fill), buttons].spacing(8).align_y(align);
+        line(item.label(), hint, ink, control.into())
+    });
+    card_with(header.into(), std::iter::once(comics).chain(items))
 }
