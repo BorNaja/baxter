@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 const USER_AGENT: &str =
@@ -34,6 +34,8 @@ const SNIFF_LEN: usize = 512;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// Progress is reported this often while nothing comes in, so that a stall shows
 const IDLE_INTERVAL: Duration = Duration::from_secs(1);
+/// How much may be written before it is made sure that it is on disk
+const SYNC_STEP: u64 = if cfg!(test) { 1 } else { 8 * 1024 * 1024 };
 /// How fast old data stops to count for the speed: after this long, by 63%
 const RATE_WINDOW: f64 = 4.0;
 /// How long data has to flow before the speed says anything
@@ -1062,6 +1064,10 @@ async fn try_mirror(
             staging.keep_part();
             *resume = Some(from);
         }
+        // The disk is full, or its server away. Once that is over, a retry goes on from here.
+        Err(e) if options.resumable && e.downcast_ref::<std::io::Error>().is_some() && temp_path.try_exists().unwrap_or(true) => {
+            staging.keep_part();
+        }
         Err(_) => {
             let _ = tokio::fs::remove_file(&temp_path).await;
         }
@@ -1411,7 +1417,15 @@ fn is_whole(response: &Response, len: u64, total: u64) -> bool {
     size == Some(len) && (total == 0 || total == len)
 }
 
-/// Stream the response body to `path` from `offset`, returning its size, or None if cancelled
+/// Wait until what was written to `file` is on disk
+async fn sync_written(file: &mut tokio::fs::File) -> Result<()> {
+    file.flush().await?;
+    let same = file.try_clone().await?.into_std().await;
+    Ok(tokio::task::spawn_blocking(move || config::sync(&same)).await??)
+}
+
+/// Stream the response body to `path` from `offset`, returning its size, or None if cancelled.
+/// After a disk error, only what is known to be on disk is left there.
 async fn write_body(
     response: Response,
     path: &Path,
@@ -1426,53 +1440,77 @@ async fn write_body(
     } else {
         let start = tokio::fs::File::open(path).await.context("Failed to read temp file")?;
         start.take(SNIFF_LEN as u64).read_to_end(&mut head).await.context("Failed to read temp file")?;
-        let mut append = tokio::fs::OpenOptions::new();
-        append.append(true).open(path).await.context("Failed to open temp file")?
+        // Not to append, as Windows would then not let it be cut back
+        let mut file = tokio::fs::OpenOptions::new().write(true).open(path).await.context("Failed to open temp file")?;
+        file.seek(std::io::SeekFrom::Start(offset)).await.context("Failed to open temp file")?;
+        file
     };
     let mut downloaded = offset;
     let mut last_report = Instant::now();
     let whole = response.status() == StatusCode::RANGE_NOT_SATISFIABLE;
     let mut stream = response.bytes_stream();
+    let mut stored = offset;
 
-    loop {
-        // The body of a 416 is no part of the file, which is all there
-        if whole {
-            break;
-        }
-        // Only the wait for data is cancellable, so no file write is cut short
-        let chunk = tokio::select! {
-            chunk = stream.next() => chunk,
-            _ = &mut *cancel => {
-                file.flush().await?;
-                return Ok(None);
+    let written: Result<Option<()>> = async {
+        loop {
+            // The body of a 416 is no part of the file, which is all there
+            if whole {
+                break;
             }
-            () = tokio::time::sleep(IDLE_INTERVAL) => {
-                report(DownloadEvent::Progress { downloaded, total });
-                continue;
-            }
-        };
-        let Some(chunk) = chunk else { break };
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(e) => {
-                // The next mirror may go on from this file, so all writes must have ended
-                file.flush().await?;
-                if looks_like_html(&head) {
-                    break;
+            // Only the wait for data is cancellable, so no file write is cut short
+            let chunk = tokio::select! {
+                chunk = stream.next() => chunk,
+                _ = &mut *cancel => {
+                    sync_written(&mut file).await?;
+                    return Ok(None);
                 }
-                return Err(e).context("Error while downloading chunk");
+                () = tokio::time::sleep(IDLE_INTERVAL) => {
+                    report(DownloadEvent::Progress { downloaded, total });
+                    continue;
+                }
+            };
+            let Some(chunk) = chunk else { break };
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(e) => {
+                    // The next mirror may go on from this file, so all writes must have ended
+                    sync_written(&mut file).await?;
+                    if looks_like_html(&head) {
+                        break;
+                    }
+                    return Err(e).context("Error while downloading chunk");
+                }
+            };
+            #[cfg(test)]
+            tests::disk_takes(downloaded + chunk.len() as u64)?;
+            file.write_all(&chunk).await.context("Failed to write chunk to file")?;
+            downloaded += chunk.len() as u64;
+            if downloaded - stored >= SYNC_STEP {
+                sync_written(&mut file).await.context("Failed to write chunk to file")?;
+                stored = downloaded;
             }
-        };
-        file.write_all(&chunk).await.context("Failed to write chunk to file")?;
-        downloaded += chunk.len() as u64;
-        head.extend(chunk.iter().take(SNIFF_LEN - head.len()));
+            head.extend(chunk.iter().take(SNIFF_LEN - head.len()));
 
-        if last_report.elapsed() >= PROGRESS_INTERVAL {
-            last_report = Instant::now();
-            report(DownloadEvent::Progress { downloaded, total });
+            if last_report.elapsed() >= PROGRESS_INTERVAL {
+                last_report = Instant::now();
+                report(DownloadEvent::Progress { downloaded, total });
+            }
+        }
+        sync_written(&mut file).await?;
+        Ok(Some(()))
+    }
+    .await;
+    if written.as_ref().is_err_and(|e| e.downcast_ref::<std::io::Error>().is_some()) {
+        // A network mount takes in data that it then cannot store, which leaves holes in the rest
+        let _ = file.flush().await;
+        if stored == 0 || file.set_len(stored).await.is_err() {
+            drop(file);
+            let _ = tokio::fs::remove_file(path).await;
         }
     }
-    file.flush().await?;
+    if written?.is_none() {
+        return Ok(None);
+    }
 
     if looks_like_html(&head) {
         anyhow::bail!("web page instead of a comic");
@@ -3146,6 +3184,95 @@ pub mod tests {
             sweep(&config, &[]);
             assert!(!working.exists() && waiting.exists());
             std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    thread_local! {
+        /// How long a file may get on the disk of this thread, before that is full
+        static DISK: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    }
+
+    /// Fails if a file of `length` does not fit on the disk
+    pub fn disk_takes(length: u64) -> std::io::Result<()> {
+        if length > DISK.get() { Err(std::io::ErrorKind::StorageFull.into()) } else { Ok(()) }
+    }
+
+    #[tokio::test]
+    async fn a_resumable_download_goes_on_once_the_disk_has_space_again() {
+        let body: Vec<u8> = b"PK".iter().copied().chain((0..2_000_000u32).map(|n| (n % 251) as u8)).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        tokio::spawn({
+            let (body, starts, page) = (body.clone(), starts.clone(), detail_page(&[("Download now", &format!("{base}/dls/x"))]));
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = [0; 2048];
+                    let n = socket.read(&mut request).await.unwrap();
+                    let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                    if !request.starts_with("GET /dls/x ") {
+                        let _ = socket.write_all(page.as_bytes()).await;
+                        continue;
+                    }
+                    let from = request.split_once("range: bytes=").and_then(|(_, r)| r.split_once('-')?.0.parse::<usize>().ok());
+                    starts.lock().unwrap().push(from);
+                    let (from, size) = (from.unwrap_or(0), body.len());
+                    let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Range: bytes {from}-{}/{size}\r\nContent-Length: {}\r\n\r\n",
+                        size - 1,
+                        size - from
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body[from..]).await;
+                }
+            }
+        });
+        let run = async |options: DownloadOptions, disk: u64| {
+            DISK.set(disk);
+            let task = Mutex::new(DownloadTask::queued(1, "T".into(), base.clone(), options.clone()));
+            let (_cancel, cancelled) = oneshot::channel();
+            let report = |event| {
+                task.lock().unwrap().apply(event);
+            };
+            let result = download_comic(&http_client().unwrap(), &base, "T", &options, cancelled, &report).await;
+            report(DownloadEvent::Finished(result));
+            DISK.set(u64::MAX);
+            task.into_inner().unwrap()
+        };
+        for staged in [false, true] {
+            let root = temp_dir();
+            let options = DownloadOptions { resumable: true, ..staged_in(&root, staged) };
+            starts.lock().unwrap().clear();
+            let mut task = DownloadTask::new(1, String::new(), String::new());
+            let mut sizes = vec![0];
+            // Still too full at the second try, which must not lose what the first one got
+            for disk in [500_000, 500_000, 1_500_000] {
+                let options = if sizes.len() == 1 { options.clone() } else { task.options };
+                task = run(options, disk).await;
+                assert_eq!(task.status, DownloadStatus::Failed);
+                assert!(task.error.as_ref().unwrap().contains("space"), "{:?}", task.error);
+                let part = std::fs::read(&task.options.resume.as_ref().unwrap().part).unwrap();
+                assert!(part.len() as u64 <= disk && part == body[..part.len()]);
+                assert!(part.len() >= *sizes.last().unwrap() && !part.is_empty());
+                sizes.push(part.len());
+            }
+            task = run(task.options, u64::MAX).await;
+            assert_eq!((task.status, task.saved.unwrap().size), (DownloadStatus::Completed, body.len() as u64));
+            assert_eq!(files_in(&root), [("out/T/T.cbz".to_string(), body.clone())]);
+            let expected: Vec<_> = sizes.iter().map(|size| Some(*size).filter(|size| *size > 0)).collect();
+            assert_eq!(*starts.lock().unwrap(), expected);
+            std::fs::remove_dir_all(root).unwrap();
+
+            // Without another try, nothing is left. Nor is it if nothing got onto the disk.
+            for (resumable, disk) in [(false, 500_000), (true, 0)] {
+                let root = temp_dir();
+                let task = run(DownloadOptions { resumable, ..staged_in(&root, staged) }, disk).await;
+                assert_eq!((task.status, task.options.resume), (DownloadStatus::Failed, None));
+                assert_eq!(leftovers(&root), 0, "{resumable} {disk}");
+                std::fs::remove_dir_all(root).unwrap();
+            }
         }
     }
 

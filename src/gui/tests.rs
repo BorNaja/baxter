@@ -2182,6 +2182,36 @@ fn cancelling_what_is_paused_deletes_no_directory_that_is_no_longer_its_own() {
 }
 
 #[test]
+fn what_a_full_disk_stopped_is_retried_or_dismissed() {
+    for retry in [true, false] {
+        let dir = temp_dir();
+        let mut a = downloading(&dir, AppConfig::default());
+        let id = a.downloads[0].id;
+        let part = dir.join("stage/baxter-1-0/a.part");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, "123").unwrap();
+        let resume = Resume { part: part.clone(), url: "u".into(), total: 9 };
+        let _ = a.update(Message::Download { id, event: DownloadEvent::Started { resume, offset: 0 } });
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Err(full.into())) });
+        assert_eq!((statuses(&a), part.is_file()), (vec![DownloadStatus::Failed], true));
+        // These spare what can still go on
+        act(&mut a, Action::ClearFinished);
+        clear_item(&mut a, Item::History);
+        assert_eq!((a.downloads.len(), part.is_file()), (1, true));
+        if retry {
+            act(&mut a, Action::Retry(id));
+            assert_eq!(a.downloads[0].options.resume.as_ref().map(|r| &r.part), Some(&part));
+        } else {
+            act(&mut a, Action::Dismiss(id));
+            assert!(a.downloads.is_empty() && !part.parent().unwrap().exists());
+        }
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn cancelling_what_is_paused_finds_a_partial_file_that_is_back() {
     let dir = temp_dir();
     let mut a = downloading(&dir, AppConfig::default());

@@ -487,13 +487,18 @@ fn extract(
                 relative = cleaned;
             }
         }
+        if cfg!(windows) {
+            // What follows a ":" would go into a hidden stream of the file
+            relative.set_file_name(naming::safe_filename(&relative.file_name().unwrap_or_default().to_string_lossy()));
+        }
         let target = staging.join(relative);
-        if target == staging || !target.starts_with(staging) {
+        // No name is left of one that ends in ".."
+        if target == staging || !target.starts_with(staging) || target.file_name().is_none() {
             return Err(Failure::Invalid("unsafe path in zip".into()));
         }
         let mut entry = archive.by_index(*index).map_err(invalid)?;
         fs::create_dir_all(target.parent().unwrap_or(staging))?;
-        let mut out = File::create(&target)?;
+        let mut out = create_free(&target)?;
         loop {
             if cancelled() {
                 return Err(Failure::Cancelled);
@@ -513,6 +518,34 @@ fn extract(
         config::sync(&out)?;
     }
     Ok(())
+}
+
+/// Most files of one name in a pack
+const MAX_NAMESAKES: u32 = 1000;
+
+/// `path` as "name (2).ext" and so on
+fn numbered(path: &Path, number: u32) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!(" ({number})"));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
+}
+
+/// A new file at `target`, or at the next free name. Names that a zip tells apart may be one on
+/// disk: macOS and Windows ignore case.
+fn create_free(target: &Path) -> Result<File, Failure> {
+    let others = (2..=MAX_NAMESAKES).map(|number| numbered(target, number));
+    for candidate in std::iter::once(target.to_path_buf()).chain(others) {
+        match File::create_new(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            created => return Ok(created?),
+        }
+    }
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    Err(Failure::Local(anyhow!("Cannot unpack: more than {MAX_NAMESAKES} files are named {name}")))
 }
 
 /// Held while a free name is found and taken, as downloads share folders
@@ -561,21 +594,18 @@ pub fn move_unique(from: &Path, to: &Path, stop: &dyn Fn() -> bool) -> io::Resul
 fn settle(from: &Path, to: &Path, stop: &dyn Fn() -> bool) -> io::Result<PathBuf> {
     let mut candidate = to.to_path_buf();
     for number in 2.. {
-        // Also true of a link that leads nowhere
-        if candidate.symlink_metadata().is_err() {
-            break;
+        // Not found by any other error, which a network mount may have for a moment. A link that
+        // leads nowhere is there too.
+        match candidate.symlink_metadata() {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
         }
         if same_content(from, &candidate)? {
             fs::remove_file(from)?;
             return Ok(candidate);
         }
-        let mut name = to.file_stem().unwrap_or_default().to_os_string();
-        name.push(format!(" ({number})"));
-        if let Some(extension) = to.extension() {
-            name.push(".");
-            name.push(extension);
-        }
-        candidate = to.with_file_name(name);
+        candidate = numbered(to, number);
     }
     move_file(from, &candidate, stop)?;
     Ok(candidate)
@@ -883,6 +913,52 @@ pub mod tests {
         let file = download(&dir, "Pack.zip", &zip);
         put(&file, "Pack", RULES, || false).unwrap();
         assert_eq!(names(&dir), ["Pack/A (2020) (Webrip).cbz", "Pack/A (2020).cbz", "Pack/B (Digital).cbz", "Pack/B.cbz"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn names_that_are_one_on_disk_lose_no_comic() {
+        // On every system these are one path. Where case is ignored, so are the last two.
+        let zip = zip_of(&[
+            ("Saga 1.cbz", b"1"),
+            ("./Saga 1.cbz", b"2"),
+            (".//Saga 1.cbz", b"3"),
+            ("in/A.cbz", b"4"),
+            ("in/a.cbz", b"5"),
+        ]);
+        let (root, dir) = folders();
+        let file = download(&dir, "Pack.zip", &zip);
+        // Nor do they replace what the folder has
+        fs::create_dir(dir.join("Pack")).unwrap();
+        fs::write(dir.join("Pack/SAGA 1.cbz"), "0").unwrap();
+        let placed = put(&file, "Pack", RULES, || false).unwrap();
+        assert_eq!((placed.extracted, placed.files.len()), (Some(5), 5));
+        let mut found: Vec<_> = files_in(&dir).into_iter().map(|(_, content)| content).collect();
+        found.sort();
+        assert_eq!(found, [b"0", b"1", b"2", b"3", b"4", b"5"]);
+        let mut said: Vec<_> = placed.files.iter().map(|f| fs::read(placed.folder.join(f)).unwrap()).collect();
+        said.sort();
+        assert_eq!(said, found[1..]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_colon_in_a_name_hides_no_comic() {
+        let (root, dir) = folders();
+        let file = download(&dir, "Pack.zip", &zip_of(&[("Saga: 1.cbz", b"1"), ("Saga: 2.cbz", b"2")]));
+        put(&file, "Pack", Rules { clean: false, ..RULES }, || false).unwrap();
+        assert_eq!(names(&dir), ["Pack/Saga 1.cbz", "Pack/Saga 2.cbz"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_free_name_is_not_looked_for_forever() {
+        let (root, dir) = folders();
+        let names: Vec<_> = (2..=MAX_NAMESAKES).map(|n| numbered(&dir.join("a.cbz"), n)).collect();
+        assert!(names[0].ends_with("a (2).cbz"));
+        names.iter().chain([&dir.join("a.cbz")]).for_each(|name| fs::write(name, "1").unwrap());
+        assert!(matches!(create_free(&dir.join("a.cbz")), Err(Failure::Local(_))));
         fs::remove_dir_all(root).unwrap();
     }
 

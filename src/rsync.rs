@@ -4,8 +4,9 @@ use crate::config::{self, AppConfig};
 use crate::ownership::date;
 use crate::process;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -104,16 +105,10 @@ fn backup_suffix(seconds: u64) -> String {
 /// each that [`arrived`] reads. These come last, to win over the user's own arguments.
 const COMPARE: [&str; 4] = ["--dry-run", "--checksum", "-ii", "--out-format=%i/%n"];
 
-/// The arguments of one run, which only compares if `compare` is set; `files` are relative to
-/// its directory. The local files are never left to `--remove-source-files`: the openrsync of
-/// macOS, on either side, mixes up which file has arrived, and deletes ones that have not.
-fn arguments(config: &AppConfig, files: &[PathBuf], compare: bool) -> Result<Vec<OsString>, String> {
-    let destination = config.rsync_destination.trim();
-    let extra = split_args(&config.rsync_extra_args)?;
-    // What is there may be the only copy of another comic that had the same name
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let suffix = format!("--suffix={}", backup_suffix(now));
-    let mut args: Vec<OsString> = vec!["-aR".into(), "--backup".into(), suffix.into()];
+/// What every run needs to reach `destination`, and the user's own arguments
+fn connection(destination: &str, extra: &str) -> Result<Vec<OsString>, String> {
+    let extra = split_args(extra)?;
+    let mut args: Vec<OsString> = Vec::new();
     if kind(destination) != Kind::Local {
         args.push(IO_TIMEOUT.into());
     }
@@ -121,6 +116,19 @@ fn arguments(config: &AppConfig, files: &[PathBuf], compare: bool) -> Result<Vec
         args.extend(["-e".into(), BATCH_SSH.into()]);
     }
     args.extend(extra.into_iter().map(OsString::from));
+    Ok(args)
+}
+
+/// The arguments of one run, which only compares if `compare` is set; `files` are relative to
+/// its directory. The local files are never left to `--remove-source-files`: the openrsync of
+/// macOS, on either side, mixes up which file has arrived, and deletes ones that have not.
+fn arguments(config: &AppConfig, files: &[PathBuf], compare: bool) -> Result<Vec<OsString>, String> {
+    let destination = config.rsync_destination.trim();
+    // What is there may be the only copy of another comic that had the same name
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let suffix = format!("--suffix={}", backup_suffix(now));
+    let mut args: Vec<OsString> = vec!["-aR".into(), "--backup".into(), suffix.into()];
+    args.extend(connection(destination, &config.rsync_extra_args)?);
     if compare {
         args.extend(COMPARE.map(OsString::from));
     }
@@ -202,6 +210,93 @@ fn prune(root: &Path, files: &[PathBuf]) {
     }
 }
 
+/// What the name of a [`Probe`] starts with
+const PROBE: &str = "baxter-same-check-";
+
+/// An empty file that shows whether its folder is also the destination. Removed when dropped.
+struct Probe(PathBuf);
+
+impl Probe {
+    fn create(path: PathBuf) -> io::Result<Self> {
+        let file = File::create_new(&path)?;
+        let probe = Self(path);
+        // Where it is shared, it must be seen there too
+        config::sync(&file)?;
+        Ok(probe)
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// `path`, below the folder that is listed, as an rsync filter that matches only that and `end`,
+/// which may have wildcards
+fn literal(path: &str, end: &str) -> String {
+    // A backslash stands for itself, unless there is something to escape
+    let wild = [path, end].iter().any(|part| part.contains(['*', '?', '[']));
+    let escaped = path.chars().flat_map(|c| (wild && matches!(c, '*' | '?' | '[' | '\\')).then_some('\\').into_iter().chain([c]));
+    std::iter::once('/').chain(escaped).chain(end.chars()).collect()
+}
+
+/// `destination` with what makes rsync list what is in it
+fn inside(destination: &str) -> OsString {
+    match kind(destination) {
+        Kind::Local => config::absolute(destination).join("").into(),
+        // The home directory there, not "/"
+        Kind::Ssh if destination.ends_with(':') => format!("{destination}./").into(),
+        _ => format!("{}/", destination.trim_end_matches('/')).into(),
+    }
+}
+
+/// Fails unless the destination is seen to be apart from the folders of `sent`, which are files
+/// relative to `root` that arrived there. It may be the same folder by another way, such as over
+/// SSH to the server that the download directory is mounted from. Each file is then the same as
+/// "its copy", and deleting it would delete the only one. What this cannot tell is a mount that
+/// uploads later, such as one of rclone with a write cache: the probe is not there yet then.
+async fn check_apart(config: &AppConfig, root: &Path, sent: &[&str]) -> Result<(), String> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    // One file of each folder, which has to be listed too: a listing that leaves it out says nothing
+    let folders: BTreeMap<&str, &str> =
+        sent.iter().map(|file| (file.rsplit_once('/').map_or("", |(dir, _)| dir), *file)).collect();
+    let mut shown = BTreeSet::new();
+    let mut probes = Vec::new();
+    for (folder, file) in &folders {
+        let ends = folder.match_indices('/').map(|(at, _)| at).chain((!folder.is_empty()).then_some(folder.len()));
+        shown.extend(ends.map(|end| literal(&folder[..end], "/")));
+        shown.insert(literal(file, ""));
+        let inside = |name: &str| if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") };
+        // That of an earlier run says the same, if the listing is an old one that was kept
+        shown.insert(literal(&inside(PROBE), "*"));
+        // Named as a comic, as a server may hide what is not, or what starts with a dot
+        let extension = Path::new(file).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let probe = inside(&format!("{PROBE}{}-{now}{extension}", std::process::id()));
+        probes.push(
+            Probe::create(root.join(probe)).map_err(|e| format!("cannot check that the destination is another folder: {e}"))?,
+        );
+    }
+
+    let destination = config.rsync_destination.trim();
+    let mut command = Command::new(process::program("rsync"));
+    // Before the user's own arguments, as the first filter that matches counts
+    command.args(["--list-only", "-r"]).args(shown.iter().map(|path| format!("--include={path}"))).arg("--exclude=*");
+    command.args(connection(destination, &config.rsync_extra_args)?).arg("--").arg(inside(destination)).current_dir(root);
+    never_ask(&mut command, std::env::var_os("RSYNC_PASSWORD").as_deref());
+    let listed = run(command).await.map_err(|e| format!("cannot check that the destination is another folder: {e}"))?;
+    drop(probes);
+
+    let lines: Vec<Vec<u8>> = listed.split(|b| *b == b'\n').map(|l| unescape(l.strip_suffix(b"\r").unwrap_or(l))).collect();
+    if lines.iter().any(|line| line.windows(PROBE.len()).any(|part| part == PROBE.as_bytes())) {
+        return Err("the destination is the same folder, so there is no other copy".into());
+    }
+    match folders.values().find(|file| !lines.iter().any(|line| line.ends_with(format!(" {file}").as_bytes()))) {
+        Some(file) => Err(format!("cannot check that the destination is another folder: {file} is not listed there")),
+        None => Ok(()),
+    }
+}
+
 /// Send `files`, all under `root`, to the configured destination
 pub async fn sync(config: &AppConfig, root: &Path, files: &[PathBuf]) -> Result<(), String> {
     // A retry after only some were sent and deleted finds those gone
@@ -217,6 +312,10 @@ pub async fn sync(config: &AppConfig, root: &Path, files: &[PathBuf]) -> Result<
     // It may have been cleared since this was queued, and rsync could take "" for here
     if destination.is_empty() {
         return Err("No rsync destination is set".into());
+    }
+    // It would delete them before anything is checked
+    if config.rsync_delete_local && split_args(&config.rsync_extra_args)?.iter().any(|a| a.starts_with("--remove-s")) {
+        return Err("Not with --remove-source-files: baxter deletes the local files itself, once they were checked".into());
     }
     // Onto itself, deleting what arrived would delete the only copy
     if kind(destination) == Kind::Local {
@@ -236,19 +335,30 @@ pub async fn sync(config: &AppConfig, root: &Path, files: &[PathBuf]) -> Result<
     if config.rsync_delete_local {
         let compared =
             rsync(true)?.await.map_err(|e| format!("Sent, but the local files are kept, as checking them failed: {e}"))?;
-        remove_arrived(root, &relative, &arrived(&compared))?;
+        let arrived = arrived(&compared);
+        let names = relative.iter().map(|file| plain(file)).filter(|name| arrived.contains(*name));
+        let sent: Result<Vec<&str>, _> = names.map(std::str::from_utf8).collect();
+        let sent = sent.map_err(|_| "Sent, but the local files are kept, as a name is not UTF-8")?;
+        if !sent.is_empty() {
+            check_apart(config, root, &sent).await.map_err(|e| format!("Sent, but the local files are kept: {e}"))?;
+        }
+        remove_arrived(root, &relative, &arrived)?;
         prune(root, files);
     }
     Ok(())
+}
+
+/// A path that `relative` made, as [`arrived`] has it
+fn plain(file: &Path) -> &[u8] {
+    let name = file.as_os_str().as_encoded_bytes();
+    name.strip_prefix(b"./").unwrap_or(name)
 }
 
 /// Delete those of `files`, relative to `root`, that have `arrived`. An error if any is kept.
 fn remove_arrived(root: &Path, files: &[PathBuf], arrived: &HashSet<Vec<u8>>) -> Result<(), String> {
     let mut kept = 0;
     for file in files {
-        // As `relative` made it
-        let name = file.as_os_str().as_encoded_bytes();
-        if !arrived.contains(name.strip_prefix(b"./").unwrap_or(name)) {
+        if !arrived.contains(plain(file)) {
             kept += 1;
         } else if let Err(e) = std::fs::remove_file(root.join(file)) {
             return Err(format!("Sent, but cannot delete {}: {e}", file.display()));
@@ -502,6 +612,146 @@ mod tests {
         assert!(files.iter().all(|f| f.exists()));
         for dir in [root, there] {
             std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_listing_shows_only_what_is_asked_for() {
+        assert_eq!(literal("Saga (2012)/1.cbz", ""), "/Saga (2012)/1.cbz");
+        assert_eq!(literal("a\\b", ""), "/a\\b");
+        assert_eq!(literal("in\\side/x-", "*"), "/in\\\\side/x-*");
+        assert_eq!(literal("[a]*\\?", ""), "/\\[a]\\*\\\\\\?");
+        for (destination, expected) in [
+            ("nas:/comics", "nas:/comics/"),
+            ("nas:/comics/", "nas:/comics/"),
+            ("nas:", "nas:./"),
+            ("nas:/", "nas:/"),
+            ("nas::module", "nas::module/"),
+            ("rsync://nas/module", "rsync://nas/module/"),
+        ] {
+            assert_eq!(inside(destination), expected);
+        }
+    }
+
+    /// Stands for SSH: runs here what would run on the host. `list` is run instead of a listing.
+    #[cfg(unix)]
+    fn remote(dir: &Path, list: &str) -> String {
+        let script = dir.join("remote");
+        // The list is asked for with rsync as the sender, unlike all else
+        let text = format!("shift\ncase \"$*\" in *--sender*) {list};; esac\nexec \"$@\"\n");
+        std::fs::write(&script, text).unwrap();
+        format!("-e 'sh {}'", script.display())
+    }
+
+    /// A server may hide files, and the user's arguments may leave some out
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_for_the_same_folder_is_told_whatever_it_hides() {
+        if std::process::Command::new("rsync").arg("--version").output().is_err() {
+            return;
+        }
+        for (hides, extra) in [
+            ("", ""),
+            ("exclude = .*", ""),
+            ("filter = + */ + *.cbz - *", ""),
+            ("", "--min-size=1"),
+            ("", "--exclude=.* --exclude=baxter*"),
+        ] {
+            let (root, tools) = (temp_dir(), temp_dir());
+            let file = root.join("Saga/1.cbz");
+            std::fs::create_dir(root.join("Saga")).unwrap();
+            std::fs::write(&file, "comic").unwrap();
+            let settings = format!("use chroot = no\n[comics]\npath = {}\nread only = no\n{hides}\n", root.display());
+            std::fs::write(tools.join("rsyncd.conf"), settings).unwrap();
+            let daemon = format!("exec rsync --server --daemon --config={}/rsyncd.conf .", tools.display());
+            std::fs::write(tools.join("remote"), daemon).unwrap();
+            let extra = format!("-e 'sh {}/remote' {extra}", tools.display());
+            let result = sync(&config("nas::comics", &extra, true), &root, std::slice::from_ref(&file)).await;
+            assert!(result.as_ref().is_err_and(|e| e.contains("the same folder")), "{hides} {extra}: {result:?}");
+            assert_eq!(crate::archive::tests::files_in(&root).len(), 1, "{hides} {extra}");
+            for dir in [root, tools] {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    /// Each on its own, as the probe of one folder would speak for the others
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_same_folder_is_told_whatever_it_is_called() {
+        if std::process::Command::new("rsync").arg("--version").output().is_err() {
+            return;
+        }
+        for name in ["in\\side/2.cbz", "in\\[1]*?/2.cbz", "a/b\\/2.cbz", "Vol. 1/README", " a /\u{e9}.cbz", "3.cbz"] {
+            let (root, there, tools) = (temp_dir(), temp_dir(), temp_dir());
+            let file = root.join(name);
+            for (to, same) in [(&root, true), (&there, false)] {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, "comic").unwrap();
+                let config = config(&format!("nas:{}", to.display()), &remote(&tools, ":"), true);
+                let result = sync(&config, &root, std::slice::from_ref(&file)).await;
+                assert_eq!(result.as_ref().is_err_and(|e| e.contains("the same folder")), same, "{name}: {result:?}");
+                assert_eq!((result.is_ok(), file.exists()), (!same, same), "{name}: {result:?}");
+            }
+            for dir in [root, there, tools] {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rsync_never_deletes_by_itself() {
+        let (root, there) = (temp_dir(), temp_dir());
+        let file = root.join("a.cbz");
+        std::fs::write(&file, "a").unwrap();
+        let config = config(there.to_str().unwrap(), "--remove-source-files", true);
+        assert!(sync(&config, &root, std::slice::from_ref(&file)).await.is_err());
+        assert!(file.exists() && std::fs::read_dir(&there).unwrap().next().is_none());
+        for dir in [root, there] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_are_deleted_only_if_the_destination_is_another_folder() {
+        if std::process::Command::new("rsync").arg("--version").output().is_err() {
+            return;
+        }
+        // As the destination, whether the files stay, and what is said
+        for (same, list, delete, said) in [
+            (true, ":", true, Some("the same folder")),
+            (false, ":", true, None),
+            (false, "exit 9", true, Some("cannot check")),
+            // It lists another folder than the files went to
+            (false, "mkdir -p \"$0.d\"; exec $(echo \"$*\" | sed \"s#[^ ]*\\$#$0.d/#\")", true, Some("is not listed there")),
+            (true, "exit 9", false, None),
+        ] {
+            let (root, there, tools) = (temp_dir(), temp_dir(), temp_dir());
+            let files = ["Saga [1] (2012)/\u{e9} 1.cbz", "in\\side/2.cbz", "3.cbz"].map(|name| root.join(name));
+            for file in &files {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "comic").unwrap();
+            }
+            // By another way, which leads to the same place
+            let to = if same { &root } else { &there };
+            let config = config(&format!("nas:{}", to.display()), &remote(&tools, list), delete);
+            let result = sync(&config, &root, &files).await;
+            let case = format!("{same} {list} {delete}: {result:?}");
+            match said {
+                Some(said) => assert!(result.as_ref().is_err_and(|e| e.contains(said)), "{case}"),
+                None => assert_eq!(result, Ok(()), "{case}"),
+            }
+            let left: Vec<_> = crate::archive::tests::files_in(&root).into_iter().map(|(name, _)| name).collect();
+            // No probe either way
+            assert_eq!(left.len(), if delete && said.is_none() { 0 } else { files.len() }, "{case}: {left:?}");
+            if !same {
+                assert_eq!(crate::archive::tests::files_in(&there).len(), files.len(), "{case}");
+            }
+            for dir in [root, there, tools] {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
         }
     }
 
