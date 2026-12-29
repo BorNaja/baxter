@@ -13,6 +13,7 @@ use crate::scraper::{self, ComicDetails, ComicResult};
 use anyhow::Result;
 use iced::widget::{button, checkbox, column, container, row, scrollable, space, text};
 use iced::{Center, Element, Fill, Task};
+use std::sync::Arc;
 
 pub enum Page {
     Loading,
@@ -153,7 +154,11 @@ impl App {
                 self.downloads.extend(tasks);
             }
             // The page has a single book by now
-            None => self.downloads.push(DownloadTask::queued(page.id, page.title, page.url, page.options)),
+            None => {
+                // Its flag may still be set, if it was paused as it found the books
+                let options = DownloadOptions { keep_partial: Arc::default(), ..page.options };
+                self.downloads.push(DownloadTask::queued(page.id, page.title, page.url, options));
+            }
         }
         self.record(&[]);
         self.start_downloads()
@@ -191,8 +196,10 @@ pub fn view<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
     let body = row![cover, facts].spacing(20).height(Fill);
 
     let chosen = app.chosen(detail);
+    let queued = app.in_progress(&detail.comic.page_url, None);
     let label = match (chosen, &detail.picker) {
-        (0, None) if app.in_progress(&detail.comic.page_url, None).is_some() => "Already queued".to_string(),
+        (0, None) if queued.is_some_and(DownloadTask::is_paused) => "Paused".to_string(),
+        (0, None) if queued.is_some() => "Already queued".to_string(),
         (0, Some(_)) => "Tick a book to download".to_string(),
         (n, Some(_)) if n > 1 => format!("Download {n} books"),
         _ => "Download".to_string(),

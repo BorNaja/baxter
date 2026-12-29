@@ -68,14 +68,20 @@ pub enum Action {
     Open(usize),
     /// Download the comic at this index without opening it
     Queue(usize),
-    /// Cancel all downloads of the page at this address
+    /// Cancel all downloads of the page at this address, but for paused ones
     CancelPage(String),
+    /// Resume the paused downloads of the page at this address
+    ResumePage(String),
     CloseDetail,
     RetryDetails,
     Tick(usize),
     TickAll,
     Download,
     Cancel(u64),
+    Pause(u64),
+    Resume(u64),
+    PauseAll,
+    ResumeAll,
     Retry(u64),
     /// Take an ended download off the list
     Dismiss(u64),
@@ -451,7 +457,12 @@ impl App {
             }
             Action::Download => return self.download(),
             Action::Cancel(id) => self.cancel(id),
+            Action::Pause(id) => self.pause(|t| t.id == id),
+            Action::PauseAll => self.pause(|_| true),
+            Action::Resume(id) => return self.resume(|t| t.id == id),
+            Action::ResumeAll => return self.resume(|_| true),
             Action::CancelPage(url) => self.cancel_page(&url),
+            Action::ResumePage(url) => return self.resume_page(&url),
             Action::Retry(id) => return self.retry(id),
             Action::Dismiss(id) => self.clear(|t| t.id == id),
             Action::ClearFinished => self.clear(DownloadTask::is_finished),

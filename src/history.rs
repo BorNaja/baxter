@@ -80,6 +80,9 @@ pub struct Entry {
     pub bytes_downloaded: u64,
     pub total_bytes: u64,
     pub state: State,
+    /// It is `Queued`, but waits for the user. Not a state of its own, which earlier versions
+    /// could not read.
+    pub paused: bool,
     pub sync: SyncState,
     pub error: Option<String>,
     pub created_at: u64,
@@ -94,7 +97,7 @@ impl Entry {
         let partial = task.options.resume.as_ref();
         self.state = match task.status {
             // The page is read again next time, and asks again
-            DownloadStatus::Pending | DownloadStatus::Choosing => State::Queued,
+            DownloadStatus::Pending | DownloadStatus::Paused | DownloadStatus::Choosing => State::Queued,
             DownloadStatus::Downloading | DownloadStatus::Extracting => State::Downloading,
             DownloadStatus::Completed => State::Finished,
             // Such as with no network: what is left is resumed next time
@@ -102,6 +105,7 @@ impl Entry {
             DownloadStatus::Failed | DownloadStatus::LinksSaved => State::Failed,
             DownloadStatus::Cancelled => State::Cancelled,
         };
+        self.paused = task.status == DownloadStatus::Paused;
         self.id = task.id;
         self.title.clone_from(&task.title);
         self.url.clone_from(&task.url);
@@ -132,11 +136,12 @@ impl Entry {
         }
     }
 
-    /// The task as it was. What was under way is queued again; the caller decides
+    /// The task as it was. What was under way is queued again, unless paused; the caller decides
     /// about syncs. Of the options, only where it goes is known.
     pub fn task(&self) -> DownloadTask {
         let mut task = DownloadTask::new(self.id, self.title.clone(), self.url.clone());
         task.status = match self.state {
+            State::Queued if self.paused => DownloadStatus::Paused,
             State::Queued | State::Downloading => DownloadStatus::Pending,
             State::Finished => DownloadStatus::Completed,
             State::Failed if self.links_file.is_some() => DownloadStatus::LinksSaved,
@@ -174,10 +179,15 @@ impl Entry {
             })
     }
 
+    /// The partial file, which may be gone, or on a drive that is away
+    pub fn partial(&self) -> Option<Resume> {
+        let part = self.part.clone()?;
+        Some(Resume { part, url: self.download_url.clone().unwrap_or_default(), total: self.total_bytes })
+    }
+
     /// The partial file to go on with, if it is still there
     pub fn resume(&self) -> Option<Resume> {
-        let part = self.part.clone().filter(|p| p.is_file())?;
-        Some(Resume { part, url: self.download_url.clone().unwrap_or_default(), total: self.total_bytes })
+        self.partial().filter(|r| r.part.is_file())
     }
 }
 
@@ -398,6 +408,29 @@ mod tests {
         // Missing keys keep their defaults
         fs::write(&path, r#"{"items":[{"id":7}]}"#).unwrap();
         assert_eq!(History::load(path).0.entries, [Entry { id: 7, ..Entry::default() }]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn paused_is_no_state_of_its_own() {
+        let dir = temp_dir();
+        let path = dir.join("history.json");
+        let (mut history, _) = History::load(path.clone());
+        history.record(&[task(1, DownloadStatus::Paused), task(2, DownloadStatus::Pending)], &[]).unwrap();
+        drop(history);
+        let (history, _) = History::load(path.clone());
+        let read: Vec<_> = history.entries.iter().map(|e| (e.state, e.paused, e.task().status, e.is_over())).collect();
+        let expected =
+            [(State::Queued, true, DownloadStatus::Paused, false), (State::Queued, false, DownloadStatus::Pending, false)];
+        assert_eq!(read, expected);
+        drop(history);
+
+        // As an earlier version wrote it
+        fs::write(&path, r#"{"items":[{"id":1,"state":"Queued"},{"id":2,"state":"Downloading"}]}"#).unwrap();
+        let (history, warning) = History::load(path);
+        assert_eq!(warning, None);
+        assert!(history.entries.iter().all(|e| !e.paused && e.task().status == DownloadStatus::Pending));
+        drop(history);
         fs::remove_dir_all(dir).unwrap();
     }
 

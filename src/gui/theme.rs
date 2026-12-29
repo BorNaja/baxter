@@ -448,8 +448,8 @@ pub fn destructive(theme: &Theme, status: button::Status) -> button::Style {
 }
 
 /// The button of something that runs, filled from the left up to `part`. Without that, a fainter
-/// fill says that it runs.
-pub fn filled_to(part: Option<f32>) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// fill says that it runs. The fill of one that is paused has no color.
+pub fn filled_to(part: Option<f32>, paused: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
         let p = colors(theme);
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -459,7 +459,10 @@ pub fn filled_to(part: Option<f32>) -> impl Fn(&Theme, button::Status) -> button
             Some(part) => {
                 // Two stops right next to each other make a sharp edge
                 let edge = part.clamp(0.0, 1.0) * (1.0 - EDGE);
-                Linear::new(Degrees(90.0)).add_stop(edge, tint(p, FILL)).add_stop(edge + EDGE, p.disabled).into()
+                Linear::new(Degrees(90.0))
+                    .add_stop(edge, if paused { paused_fill(p) } else { tint(p, FILL) })
+                    .add_stop(edge + EDGE, p.disabled)
+                    .into()
             }
         });
         style
@@ -470,6 +473,10 @@ pub fn filled_to(part: Option<f32>) -> impl Fn(&Theme, button::Status) -> button
 const FILL: f32 = 0.3;
 /// How wide the edge of that part is, of the whole button
 const EDGE: f32 = 0.002;
+
+fn paused_fill(p: &Palette) -> Color {
+    mix(p.text_muted, p.disabled, FILL)
+}
 
 /// The accent over the ground of such a button, which hides the cover behind it
 fn tint(p: &Palette, part: f32) -> Color {
@@ -591,6 +598,10 @@ pub fn progress(theme: &Theme) -> progress_bar::Style {
     progress_bar::Style { background: p.raised.into(), bar: p.accent.into(), border: border::rounded(4) }
 }
 
+pub fn paused_progress(theme: &Theme) -> progress_bar::Style {
+    progress_bar::Style { bar: colors(theme).text_muted.into(), ..progress(theme) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,6 +675,8 @@ mod tests {
             check("a disabled button", p.on_disabled, p.disabled, 3.5);
             check("a filled button", p.text, tint(p, FILL), 4.5);
             check("the fill of a button", tint(p, FILL), p.disabled, 1.2);
+            check("a paused button", p.text, paused_fill(p), 4.5);
+            check("the fill of a paused button", paused_fill(p), p.disabled, 1.2);
             check("an accent button", p.on_accent, p.accent, 4.4);
             check("a hovered accent button", p.on_accent, p.accent_hover, 4.4);
             check("the error bar", p.on_error_bar, p.error_bar, 4.5);

@@ -45,8 +45,21 @@ impl DownloadTask {
     }
 
     fn is_unfinished(&self) -> bool {
-        use DownloadStatus::{Choosing, Downloading, Extracting, Pending};
-        matches!(self.status, Pending | Choosing | Downloading | Extracting)
+        use DownloadStatus::{Choosing, Downloading, Extracting, Paused, Pending};
+        matches!(self.status, Pending | Paused | Choosing | Downloading | Extracting)
+    }
+
+    pub(super) fn is_paused(&self) -> bool {
+        self.status == DownloadStatus::Paused
+    }
+
+    /// Not once all of it is there: what is left is to process it and to move it out of staging
+    pub(super) fn can_pause(&self) -> bool {
+        match self.status {
+            DownloadStatus::Pending => true,
+            DownloadStatus::Downloading => self.total_bytes == 0 || self.bytes_downloaded < self.total_bytes,
+            _ => false,
+        }
     }
 
     pub(super) fn is_finished(&self) -> bool {
@@ -96,7 +109,11 @@ impl App {
             let mut options = self.options_for(&task.url, entry.destination.clone(), entry.subfolder.clone());
             options.book.clone_from(&entry.book);
             options.resume = entry.resume().and_then(|r| r.recover(&mut options.config));
-            if task.status == DownloadStatus::Pending {
+            if options.resume.is_none() && task.is_paused() {
+                // Not forgotten: its drive may be back by the time it goes on
+                options.resume = entry.partial();
+            }
+            if matches!(task.status, DownloadStatus::Pending | DownloadStatus::Paused) {
                 task.bytes_downloaded = options.resume.as_ref().and_then(|r| r.part.metadata().ok()).map_or(0, |m| m.len());
                 task.error = None;
             }
@@ -134,10 +151,14 @@ impl App {
     }
 
     /// The download that is not over yet of the page at `url`, or of only this `book` of it. One
-    /// that runs goes before one that waits.
+    /// that runs goes before one that waits, and that before a paused one.
     pub fn in_progress(&self, url: &str, book: Option<&str>) -> Option<&DownloadTask> {
         let same = |t: &&DownloadTask| book.is_none() || t.options.book.as_deref() == book;
-        self.unfinished_of(url).filter(same).max_by_key(|t| t.status != DownloadStatus::Pending)
+        self.unfinished_of(url).filter(same).max_by_key(|t| match t.status {
+            DownloadStatus::Paused => 0,
+            DownloadStatus::Pending => 1,
+            _ => 2,
+        })
     }
 
     pub fn open_page(&self, id: u64) -> Task<Message> {
@@ -199,25 +220,75 @@ impl App {
         let Some(task) = self.downloads.iter_mut().find(|t| t.id == id && t.is_unfinished()) else { return };
         task.status = DownloadStatus::Cancelled;
         match self.active.iter_mut().find(|a| a.id == id) {
-            // It removes its partial file itself
-            Some(active) => active.cancel = None,
+            // It removes its partial file itself, also if it was just paused and still stops
+            Some(active) => {
+                task.options.keep_partial.store(false, Ordering::Relaxed);
+                active.cancel = None;
+            }
             None => {
                 task.error = None;
+                // Only if it is there: its directory may be another's by now, or its drive is back
+                let options = &mut task.options;
+                options.resume = options.resume.take().and_then(|r| r.recover(&mut options.config));
                 task.discard_partial();
             }
         }
         self.record(&[]);
     }
 
-    /// Cancel all that is not over yet of the page at `url`, from its button in the results
+    /// Pause the downloads that `which` picks, as far as they can be. Those that run stop, and
+    /// leave their partial files.
+    pub fn pause(&mut self, which: impl Fn(&DownloadTask) -> bool) {
+        let mut paused = HashSet::new();
+        // All of them before any stops, as the next one in the queue then starts
+        for task in self.downloads.iter_mut().filter(|t| t.can_pause() && which(t)) {
+            task.status = DownloadStatus::Paused;
+            task.error = None;
+            task.options.keep_partial.store(true, Ordering::Relaxed);
+            paused.insert(task.id);
+        }
+        for active in self.active.iter_mut().filter(|a| paused.contains(&a.id)) {
+            active.cancel = None;
+        }
+        self.record(&[]);
+    }
+
+    /// Whether it is paused and has stopped, so that its partial file is free
+    fn can_resume(&self, task: &DownloadTask) -> bool {
+        task.is_paused() && !self.active.iter().any(|a| a.id == task.id)
+    }
+
+    /// Queue the paused downloads that `which` picks again. As after a restart, they go where
+    /// they were to go, with the other settings as they are now.
+    pub fn resume(&mut self, which: impl Fn(&DownloadTask) -> bool) -> Task<Message> {
+        for index in 0..self.downloads.len() {
+            let task = &self.downloads[index];
+            if self.can_resume(task) && which(task) {
+                self.requeue(index, task.options.config.output_dir.clone());
+            }
+        }
+        self.record(&[]);
+        self.start_downloads()
+    }
+
+    /// Cancel all that is not over yet of the page at `url`, from its button in the results. Not
+    /// what is paused: only its own button in Downloads deletes that partial file.
     pub fn cancel_page(&mut self, url: &str) {
         if self.browse.is_just_uncovered() || self.browse.is_double_click(url) {
             return;
         }
-        let ids: Vec<u64> = self.unfinished_of(url).map(|t| t.id).collect();
+        let ids: Vec<u64> = self.unfinished_of(url).filter(|t| !t.is_paused()).map(|t| t.id).collect();
         for id in ids {
             self.cancel(id);
         }
+    }
+
+    /// Resume all that is paused of the page at `url`, from its button in the results
+    pub fn resume_page(&mut self, url: &str) -> Task<Message> {
+        if self.browse.is_just_uncovered() || self.browse.is_double_click(url) {
+            return Task::none();
+        }
+        self.resume(|t| t.url == url)
     }
 
     /// Whether it has ended for good: one that was cancelled may still save its file, or
@@ -238,17 +309,27 @@ impl App {
         };
         let old = &self.downloads[index];
         if self.in_progress(&old.url, old.options.book.as_deref()).is_some() {
-            self.error = Some(format!("Not tried again, as another download of it goes on: {}", old.title));
+            self.error = Some(format!("Not tried again, as another download of it is not over: {}", old.title));
             return Task::none();
         }
         if let Some(Err(e)) = old.error.as_deref().map(download::keep_named) {
             self.error = Some(format!("Not tried again, as the comic of the last time cannot be kept: {e}"));
             return Task::none();
         }
-        let mut options = self.options_for(&old.url, self.config.output_dir.clone(), old.options.folder.clone());
+        self.requeue(index, self.config.output_dir.clone());
+        self.record(&[]);
+        self.start_downloads()
+    }
+
+    /// Let the download at `index` wait for its turn again, to go on from its partial file if
+    /// that is still there
+    fn requeue(&mut self, index: usize, output_dir: String) {
+        let old = &self.downloads[index];
+        let mut options = self.options_for(&old.url, output_dir, old.options.folder.clone());
         options.book.clone_from(&old.options.book);
         options.resume = old.options.resume.clone().and_then(|r| r.recover(&mut options.config));
         let task = &mut self.downloads[index];
+        task.forget_missing_partial();
         if options.resume.is_none() {
             // It would be left where nothing looks for it
             task.discard_partial();
@@ -260,8 +341,6 @@ impl App {
         if task.options.resume.is_none() {
             (task.bytes_downloaded, task.total_bytes) = (0, 0);
         }
-        self.record(&[]);
-        self.start_downloads()
     }
 
     /// Take the downloads that `which` picks off the list, unless something still
@@ -405,12 +484,17 @@ impl App {
 
 pub fn view(app: &App) -> Element<'_, Action> {
     let mut bar = row![text("Downloads").size(18).width(Fill)].spacing(12).align_y(Center);
-    if !app.history.is_recorded() {
-        bar = bar.push(text("Not recorded in the history").size(13).style(theme::danger));
+    let act = |label, action| button(text(label).size(14)).padding([7, 16]).style(theme::secondary).on_press_maybe(action);
+    if app.downloads.iter().any(DownloadTask::can_pause) {
+        bar = bar.push(act("Pause all", Some(Action::PauseAll)));
+    }
+    if app.downloads.iter().any(DownloadTask::is_paused) {
+        let resume = app.downloads.iter().any(|t| app.can_resume(t)).then_some(Action::ResumeAll);
+        bar = bar.push(act("Resume all", resume));
     }
     if !app.downloads.is_empty() {
         let clear = app.downloads.iter().any(|t| t.is_finished() && app.can_clear(t)).then_some(Action::ClearFinished);
-        bar = bar.push(button(text("Clear finished").size(14)).padding([7, 16]).style(theme::secondary).on_press_maybe(clear));
+        bar = bar.push(act("Clear finished", clear));
     }
     if app.can_rsync() {
         let waiting = app.downloads.iter().filter(|t| t.can_sync()).count();
@@ -422,7 +506,9 @@ pub fn view(app: &App) -> Element<'_, Action> {
         let sync = (waiting > 0).then_some(Action::Sync);
         bar = bar.push(button(text(label).size(14)).padding([7, 16]).style(theme::primary).on_press_maybe(sync));
     }
-    let bar = container(bar).padding([12, 20]);
+    // On a line of its own, as the buttons fill a narrow window
+    let unrecorded = (!app.history.is_recorded()).then(|| text("Not recorded in the history").size(13).style(theme::danger));
+    let bar = container(column![bar].push(unrecorded).spacing(6)).padding([12, 20]);
     if app.downloads.is_empty() {
         return column![bar, center(text("No downloads yet").style(theme::muted))].into();
     }
@@ -482,6 +568,8 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
     let mut lines = column![text(&task.title).size(15), status].spacing(6).width(Fill);
     if running {
         lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(8).style(theme::progress));
+    } else if task.is_paused() && task.bytes_downloaded > 0 {
+        lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(8).style(theme::paused_progress));
     }
     if let Some(error) = &task.error {
         let ink: theme::Ink = match task.status {
@@ -500,6 +588,12 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
     let mut entry = row![lines].spacing(12).align_y(Center);
     if task.is_choosing() {
         entry = entry.push(act("Choose books", Action::ChooseBooks(task.id)));
+    }
+    if task.can_pause() {
+        entry = entry.push(act("Pause", Action::Pause(task.id)));
+    }
+    if app.can_resume(task) {
+        entry = entry.push(act("Resume", Action::Resume(task.id)));
     }
     if task.is_unfinished() {
         entry = entry.push(act("Cancel", Action::Cancel(task.id)));

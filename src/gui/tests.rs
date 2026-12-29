@@ -1,6 +1,7 @@
 //! The app without its window: messages go in, and the state is looked at. What the
 //! tasks would do is fed in by hand, or by running the events of a download.
 
+use super::browse::on_click;
 use super::downloads::events;
 use super::keys::{self, Shortcut};
 use super::peek::{Book, Page, Turn, Viewer};
@@ -14,20 +15,21 @@ use crate::comicvine::ComicVine;
 use crate::config::{self, AppConfig, NotifyMode, ThemeName, ViewMode};
 use crate::covers::Covers;
 use crate::diskcache::DiskCache;
-use crate::download::tests::{gated_server, into_dir, temp_dir, wait_for_parts};
-use crate::download::{DownloadEvent, DownloadStatus, Outcome, Resume, Saved, http_client};
+use crate::download::tests::{gated_server, into_dir, serve_routes, temp_dir, wait_for_parts};
+use crate::download::{DownloadEvent, DownloadStatus, MirrorState, Outcome, Resume, Saved, http_client};
 use crate::history::{History, State};
 use crate::notify::Notice;
 use crate::peek::Peek;
 use crate::rsync::SyncState;
 use crate::scraper::{Batch, ComicDetails, ComicResult, DownloadGroup, FeedSource};
-use crate::storage::Usage;
-use futures_util::StreamExt;
+use crate::storage::{Store, Usage};
+use futures_util::{Stream, StreamExt};
 use iced::keyboard::{self, Key, Location, Modifiers, key};
 use iced::theme::Mode;
 use iced::{event, window};
 use image::ImageFormat;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -1841,6 +1843,429 @@ fn what_cannot_be_opened_is_said() {
     assert_eq!(a.error, None);
     let _ = a.update(Message::Opened(Err("no longer here".into())));
     assert_eq!(a.error.as_deref(), Some("no longer here"));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Run the only active download, which nothing does here otherwise
+fn run_active(a: &mut App) -> Pin<Box<dyn Stream<Item = DownloadEvent>>> {
+    let (cancel, stopped) = oneshot::channel();
+    a.active[0].cancel = Some(cancel);
+    let task = a.downloads.iter().find(|t| a.active[0].is(t.id)).unwrap();
+    Box::pin(events(a.client.clone(), task.url.clone(), task.title.clone(), task.options.clone(), stopped))
+}
+
+/// Tell the app of these events until there are no more
+async fn drain(a: &mut App, id: u64, mut stream: Pin<Box<dyn Stream<Item = DownloadEvent>>>) {
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(10), stream.next()).await.unwrap() {
+        let _ = a.update(Message::Download { id, event });
+    }
+}
+
+const PAGE: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\
+    <a class='aio-red' href='{base}/getcomics.org/dls/x'>Download now</a>";
+
+/// An app with a real download, paused after 4 of its 10 bytes but not stopped yet. It is staged
+/// under `stage`, which may be another directory than the next start uses.
+async fn pausing(dir: &Path, stage: &str) -> (App, u64, Pin<Box<dyn Stream<Item = DownloadEvent>>>) {
+    let half = "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"Saga.pdf\"\r\nContent-Length: 10\r\n\r\n0123";
+    let file = "/getcomics.org/dls/x";
+    let (url, _) = serve_routes(&[("/", PAGE), (file, half)], Some(file)).await;
+    let mut a = app(dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    a.config.use_local_staging = true;
+    a.config.staging_dir = dir.join(stage).to_str().unwrap().into();
+    show(&mut a, 1, 2, true);
+    a.browse.comics[0].page_url = url;
+    act(&mut a, Action::Queue(0));
+    let id = a.downloads[0].id;
+    let mut stream = run_active(&mut a);
+    while a.downloads[0].bytes_downloaded < 4 {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.next()).await.unwrap().unwrap();
+        let _ = a.update(Message::Download { id, event });
+    }
+    act(&mut a, Action::Pause(id));
+    assert_eq!((statuses(&a), a.active.len(), a.is_busy()), (vec![DownloadStatus::Paused], 1, false));
+    (a, id, stream)
+}
+
+fn part_of(a: &App) -> PathBuf {
+    a.downloads[0].options.resume.as_ref().unwrap().part.clone()
+}
+
+#[tokio::test]
+async fn a_paused_download_goes_on_from_its_bytes() {
+    // In the same session, after a restart, and after one with another staging directory
+    for (restart, stage) in [(false, "stage"), (true, "stage"), (true, "old")] {
+        let dir = temp_dir();
+        let (mut a, id, stream) = pausing(&dir, stage).await;
+        // Not while it still stops
+        act(&mut a, Action::Resume(id));
+        assert_eq!(statuses(&a), [DownloadStatus::Paused]);
+        drain(&mut a, id, stream).await;
+        assert!(a.active.is_empty());
+        if restart {
+            // Twice, as the first start records it anew
+            for _ in 0..2 {
+                drop(a);
+                a = app(&dir, AppConfig::default());
+            }
+        }
+        let part = part_of(&a);
+        assert!(part.starts_with(dir.join(stage)));
+        assert_eq!(std::fs::read(&part).unwrap(), b"0123");
+        let task = &a.downloads[0];
+        assert_eq!((task.status.clone(), task.bytes_downloaded, task.total_bytes), (DownloadStatus::Paused, 4, 10));
+        assert!(a.active.is_empty() && !a.is_busy() && a.unfinished() == 1);
+
+        let rest = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/10\r\nContent-Disposition: attachment; filename=\"Saga.pdf\"\r\nContent-Length: 6\r\n\r\n456789";
+        let (url, requests) = serve_routes(&[("/", PAGE), ("/getcomics.org/dls/x", rest)], None).await;
+        a.downloads[0].url = url;
+        act(&mut a, Action::Resume(id));
+        assert_eq!((statuses(&a), a.downloads[0].bytes_downloaded), (vec![DownloadStatus::Downloading], 4));
+        let stream = run_active(&mut a);
+        drain(&mut a, id, stream).await;
+        assert_eq!(statuses(&a), [DownloadStatus::Completed], "{:?}", a.downloads[0].error);
+        let comic = &a.downloads[0].saved.as_ref().unwrap().paths[0];
+        assert_eq!(std::fs::read(comic).unwrap(), b"0123456789");
+        assert!(requests.lock().unwrap()[1].contains("range: bytes=4-"));
+        assert!(!part.parent().unwrap().exists());
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_paused_download_removes_its_partial_file() {
+    // While it still stops, once it has, and after a restart with another staging directory
+    for (stopped, restart, stage) in [(false, false, "stage"), (true, false, "stage"), (true, true, "old")] {
+        let dir = temp_dir();
+        let (mut a, id, stream) = pausing(&dir, stage).await;
+        let work = part_of(&a).parent().unwrap().to_path_buf();
+        let mut stream = Some(stream);
+        if stopped {
+            drain(&mut a, id, stream.take().unwrap()).await;
+            assert!(work.exists());
+        }
+        if restart {
+            drop(a);
+            a = app(&dir, AppConfig::default());
+        }
+        act(&mut a, Action::Cancel(id));
+        if let Some(stream) = stream {
+            drain(&mut a, id, stream).await;
+        }
+        assert_eq!(statuses(&a), [DownloadStatus::Cancelled]);
+        assert!(!work.exists() && a.active.is_empty(), "{stopped} {restart}");
+        drop(a);
+        let (history, _) = History::load(dir.join("history.json"));
+        assert_eq!((history.entries[0].state, history.entries[0].paused), (State::Cancelled, false));
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn quitting_while_a_paused_download_stops_leaves_it_paused() {
+    let dir = temp_dir();
+    let (mut a, id, stream) = pausing(&dir, "stage").await;
+    let _ = a.update(Message::RequestQuit);
+    // It is nothing to ask about
+    assert!(a.closing && a.quitting.is_none());
+    drain(&mut a, id, stream).await;
+    drop(a);
+    let a = app(&dir, AppConfig::default());
+    assert_eq!((statuses(&a), a.downloads[0].bytes_downloaded), (vec![DownloadStatus::Paused], 4));
+    assert!(part_of(&a).is_file());
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn paused_downloads_are_passed_over_until_resumed() {
+    use DownloadStatus::{Completed, Downloading, Paused, Pending};
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    bring(&mut a, 0..4, 2, true);
+    (0..4).for_each(|index| act(&mut a, Action::Queue(index)));
+    let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
+    let stopped = |a: &mut App, n: usize| {
+        let _ = a.update(Message::Download { id: ids[n], event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
+    };
+    act(&mut a, Action::Pause(ids[1]));
+    let _ = a.update(Message::Download { id: ids[0], event: saved(&dir) });
+    assert_eq!(statuses(&a), [Completed, Paused, Downloading, Pending]);
+
+    // The slot is free once the download has stopped, and then nothing takes it
+    act(&mut a, Action::PauseAll);
+    assert_eq!((statuses(&a), a.active.len()), (vec![Completed, Paused, Paused, Paused], 1));
+    stopped(&mut a, 2);
+    assert_eq!((statuses(&a), a.active.len()), (vec![Completed, Paused, Paused, Paused], 0));
+    act(&mut a, Action::ResumeAll);
+    assert_eq!((statuses(&a), a.active.len()), (vec![Completed, Downloading, Pending, Pending], 1));
+
+    // Pausing only the one that runs lets the next one start
+    act(&mut a, Action::Pause(ids[1]));
+    stopped(&mut a, 1);
+    assert_eq!(statuses(&a), [Completed, Paused, Downloading, Pending]);
+    drop(a);
+    let a = app(&dir, AppConfig { max_concurrent_downloads: 4, ..AppConfig::default() });
+    assert_eq!(statuses(&a), [Completed, Paused, Downloading, Downloading]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_download_that_is_all_there_is_not_paused() {
+    use DownloadStatus::{Completed, Downloading, Extracting, Paused};
+    let dir = temp_dir();
+    let mut a = downloading(&dir, AppConfig::default());
+    let id = a.downloads[0].id;
+    let part = dir.join("stage/baxter-1-0/a.part");
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, "123").unwrap();
+    let send = |a: &mut App, event| drop(a.update(Message::Download { id, event }));
+    let resume = Resume { part: part.clone(), url: "u".into(), total: 9 };
+    send(&mut a, DownloadEvent::Started { resume, offset: 3 });
+    // Moved to its folder, or processed
+    send(&mut a, DownloadEvent::Progress { downloaded: 9, total: 9 });
+    act(&mut a, Action::PauseAll);
+    assert_eq!(statuses(&a), [Downloading]);
+    send(&mut a, DownloadEvent::Extracting { size: 9 });
+    act(&mut a, Action::PauseAll);
+    act(&mut a, Action::Pause(id));
+    assert_eq!(statuses(&a), [Extracting]);
+    assert!(!a.downloads[0].options.keep_partial.load(Ordering::Relaxed) && a.active[0].cancel.is_some());
+
+    // What was on its way as it was paused does not count, unless the comic was saved
+    a.downloads[0].status = Downloading;
+    send(&mut a, DownloadEvent::Progress { downloaded: 3, total: 9 });
+    act(&mut a, Action::Pause(id));
+    send(&mut a, DownloadEvent::Extracting { size: 9 });
+    send(&mut a, DownloadEvent::Mirror { index: 0, state: MirrorState::Trying });
+    assert_eq!((statuses(&a), a.downloads[0].bytes_downloaded), (vec![Paused], 0));
+    send(&mut a, DownloadEvent::Finished(Ok(Outcome::Cancelled)));
+    let task = &a.downloads[0];
+    assert_eq!((task.status.clone(), task.bytes_downloaded, task.total_bytes), (Paused, 3, 9));
+    assert!(part.is_file());
+    send(&mut a, saved(&dir));
+    assert_eq!(statuses(&a), [Completed]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A session that has ended, with one paused download and its partial file of 3 bytes
+fn paused(dir: &Path) -> PathBuf {
+    let mut a = downloading(dir, AppConfig::default());
+    let id = a.downloads[0].id;
+    let part = dir.join("stage/baxter-1-0/a.part");
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, "123").unwrap();
+    let resume = Resume { part: part.clone(), url: "u".into(), total: 9 };
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Started { resume, offset: 3 } });
+    act(&mut a, Action::Pause(id));
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
+    part
+}
+
+#[test]
+fn what_is_paused_is_neither_swept_nor_cleared() {
+    let dir = temp_dir();
+    let part = paused(&dir);
+    let orphan = dir.join("stage/baxter-1-9");
+    std::fs::create_dir_all(&orphan).unwrap();
+    let mut a = app(&dir, AppConfig::default());
+    assert!(part.is_file() && !orphan.exists(), "at the start");
+
+    let leftovers = |a: &App| Store::Leftovers(Box::new(a.config.clone()), a.history.whole().unwrap().to_vec());
+    std::fs::create_dir_all(&orphan).unwrap();
+    assert_eq!(leftovers(&a).clear().map(|gone| gone.count), Ok(1));
+    assert!(part.is_file() && !orphan.exists(), "leftover staging folders");
+    clear_item(&mut a, Item::History);
+    assert_eq!((statuses(&a), a.history.entries.len()), (vec![DownloadStatus::Paused], 1));
+    std::fs::create_dir_all(&orphan).unwrap();
+    a.sweep().run().unwrap();
+    assert!(part.is_file() && !orphan.exists(), "clear all");
+    // Nor by what takes ended ones off the list
+    act(&mut a, Action::ClearFinished);
+    let id = a.downloads[0].id;
+    act(&mut a, Action::Dismiss(id));
+    assert_eq!((statuses(&a), a.history.entries.len()), (vec![DownloadStatus::Paused], 1));
+    drop(a);
+
+    // Its drive is away for a session
+    let away = dir.join("away");
+    std::fs::rename(dir.join("stage"), &away).unwrap();
+    drop(app(&dir, AppConfig::default()));
+    let _ = std::fs::remove_dir_all(dir.join("stage"));
+    std::fs::rename(&away, dir.join("stage")).unwrap();
+    let mut a = app(&dir, AppConfig::default());
+    assert!(part.is_file());
+    act(&mut a, Action::ResumeAll);
+    assert_eq!((statuses(&a), a.downloads[0].bytes_downloaded, part_of(&a)), (vec![DownloadStatus::Downloading], 3, part));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_paused_download_without_its_partial_file_starts_over() {
+    // Only the file or its directory too, while baxter runs or not
+    for (whole, running) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = temp_dir();
+        let part = paused(&dir);
+        let work = part.parent().unwrap();
+        let delete = || if whole { std::fs::remove_dir_all(work) } else { std::fs::remove_file(&part) };
+        if !running {
+            delete().unwrap();
+        }
+        let mut a = app(&dir, AppConfig::default());
+        assert_eq!(statuses(&a), [DownloadStatus::Paused]);
+        if running {
+            delete().unwrap();
+        }
+        act(&mut a, Action::ResumeAll);
+        let task = &a.downloads[0];
+        assert_eq!((task.status.clone(), task.error.as_deref()), (DownloadStatus::Downloading, None));
+        assert_eq!((task.bytes_downloaded, task.total_bytes, task.options.resume.as_ref()), (0, 0, None));
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn a_paused_comic_is_not_queued_again() {
+    use DownloadStatus::{Failed, Paused};
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    bring(&mut a, 0..1, 2, true);
+    let end = |a: &mut App, id, event| drop(a.update(Message::Download { id, event }));
+    // An earlier try that failed
+    act(&mut a, Action::Queue(0));
+    let failed = a.downloads[0].id;
+    end(&mut a, failed, DownloadEvent::Finished(Err(anyhow::anyhow!("offline"))));
+    a.browse.clicked = None;
+    act(&mut a, Action::Queue(0));
+    let id = a.downloads[1].id;
+    act(&mut a, Action::Pause(id));
+    end(&mut a, id, DownloadEvent::Finished(Ok(Outcome::Cancelled)));
+
+    a.browse.clicked = None;
+    act(&mut a, Action::Queue(0));
+    open(&mut a, &["Saga"]);
+    act(&mut a, Action::Download);
+    act(&mut a, Action::CloseDetail);
+    act(&mut a, Action::Retry(failed));
+    assert_eq!(statuses(&a), [Failed, Paused]);
+    act(&mut a, Action::Cancel(id));
+
+    // Of a page with several books, the others can be
+    open(&mut a, &["Book 1", "Book 2"]);
+    act(&mut a, Action::Tick(0));
+    act(&mut a, Action::Download);
+    act(&mut a, Action::PauseAll);
+    open(&mut a, &["Book 1", "Book 2"]);
+    act(&mut a, Action::TickAll);
+    act(&mut a, Action::Download);
+    let books: Vec<_> = a.downloads[2..].iter().map(|t| t.options.book.as_deref()).collect();
+    assert_eq!(books, [Some("Book 1"), Some("Book 2")]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cancelling_what_is_paused_deletes_no_directory_that_is_no_longer_its_own() {
+    let dir = temp_dir();
+    let part = paused(&dir);
+    std::fs::remove_file(&part).unwrap();
+    let mut a = app(&dir, AppConfig::default());
+    // Another process with the same id made it anew
+    let other = part.with_file_name("b.part");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, "other").unwrap();
+    let id = a.downloads[0].id;
+    act(&mut a, Action::Cancel(id));
+    assert_eq!((statuses(&a), other.is_file()), (vec![DownloadStatus::Cancelled], true));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cancelling_what_is_paused_finds_a_partial_file_that_is_back() {
+    let dir = temp_dir();
+    let mut a = downloading(&dir, AppConfig::default());
+    let id = a.downloads[0].id;
+    // Not where the next start stages, and away then
+    let (old, away) = (dir.join("old"), dir.join("away"));
+    let part = old.join("baxter-1-0/a.part");
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, "123").unwrap();
+    let resume = Resume { part: part.clone(), url: "u".into(), total: 9 };
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Started { resume, offset: 3 } });
+    act(&mut a, Action::Pause(id));
+    drop(a);
+    std::fs::rename(&old, &away).unwrap();
+    let mut a = app(&dir, AppConfig::default());
+    std::fs::rename(&away, &old).unwrap();
+    act(&mut a, Action::Cancel(id));
+    assert!(!part.parent().unwrap().exists() && old.exists());
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_choice_that_crosses_a_pause_leaves_no_trace_of_it() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    show(&mut a, 1, 2, true);
+    act(&mut a, Action::Queue(0));
+    let id = a.downloads[0].id;
+    act(&mut a, Action::Pause(id));
+    let groups = vec![group("Book 1"), group("Book 2")];
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Choose(groups))) });
+    assert_eq!(statuses(&a), [DownloadStatus::Choosing]);
+    // By now it has only one
+    open(&mut a, &["Saga"]);
+    act(&mut a, Action::Download);
+    assert_eq!(statuses(&a), [DownloadStatus::Downloading]);
+    assert!(!a.downloads[0].options.keep_partial.load(Ordering::Relaxed));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_click_on_a_paused_comic_resumes_it_and_never_deletes_it() {
+    use DownloadStatus::{Cancelled, Downloading, Paused, Pending};
+    let dir = temp_dir();
+    let part = paused(&dir);
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    let later = |a: &mut App| a.browse.clicked.as_mut().unwrap().1 -= Duration::from_secs(1);
+    let click = |a: &mut App| {
+        let (hint, action) = on_click(&a.downloads[0]);
+        act(a, action);
+        hint
+    };
+    assert_eq!(click(&mut a), "Click to resume");
+    assert_eq!((statuses(&a), a.downloads[0].bytes_downloaded), (vec![Downloading], 3));
+    assert!(part.is_file());
+    // Nor do more quick clicks cancel what the first one resumed, however many there are
+    for _ in 0..3 {
+        a.browse.clicked.as_mut().unwrap().1 -= Duration::from_millis(300);
+        assert_eq!(click(&mut a), "Click to cancel");
+        assert_eq!(statuses(&a), [Downloading]);
+    }
+    assert!(part.is_file());
+
+    // Beside a book that is not paused, the button cancels only that
+    let id = a.downloads[0].id;
+    act(&mut a, Action::Pause(id));
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Cancelled)) });
+    let mut other = a.downloads[0].clone();
+    (other.id, other.status, other.options.resume) = (99, Pending, None);
+    a.downloads.push(other);
+    let url = a.downloads[0].url.clone();
+    later(&mut a);
+    act(&mut a, Action::CancelPage(url));
+    assert_eq!(statuses(&a), [Paused, Cancelled]);
+    assert!(part.is_file());
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }

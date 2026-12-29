@@ -46,6 +46,8 @@ const MAX_ETA: f64 = 24.0 * 60.0 * 60.0;
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadStatus {
     Pending,
+    /// The user stopped it for now, and it keeps its partial file
+    Paused,
     /// The page has several books, and none was chosen yet
     Choosing,
     Downloading,
@@ -62,6 +64,7 @@ impl std::fmt::Display for DownloadStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DownloadStatus::Pending => write!(f, "Pending"),
+            DownloadStatus::Paused => write!(f, "Paused"),
             DownloadStatus::Choosing => write!(f, "Choose Books"),
             DownloadStatus::Downloading => write!(f, "Downloading"),
             DownloadStatus::Extracting => write!(f, "Processing..."),
@@ -92,7 +95,8 @@ pub struct DownloadOptions {
     /// Whether it can be tried again later: it then keeps its partial file when the
     /// network fails.
     pub resumable: bool,
-    /// Set when the app quits: a cancelled download then leaves its partial file
+    /// Set when the app quits or the user pauses it: a cancelled download then leaves its
+    /// partial file
     pub keep_partial: Arc<AtomicBool>,
 }
 
@@ -435,6 +439,13 @@ impl DownloadTask {
                     self.groups = groups;
                 }
             }
+            DownloadEvent::Finished(Ok(Outcome::Cancelled)) if self.status == DownloadStatus::Paused => {
+                self.error = None;
+                self.forget_missing_partial();
+                // The last progress may be of a mirror that was only just tried
+                let partial = self.options.resume.as_ref().and_then(|r| Some((r.part.metadata().ok()?.len(), r.total)));
+                (self.bytes_downloaded, self.total_bytes) = partial.unwrap_or_default();
+            }
             DownloadEvent::Finished(Ok(Outcome::Cancelled)) => {
                 self.status = DownloadStatus::Cancelled;
                 self.error = None;
@@ -456,7 +467,7 @@ impl DownloadTask {
 
     /// Once the partial file is gone, its directory is not ours to remove either: it may
     /// hold a finished comic that could not be moved out
-    fn forget_missing_partial(&mut self) {
+    pub fn forget_missing_partial(&mut self) {
         self.options.resume.take_if(|r| !r.part.is_file());
     }
 
@@ -631,8 +642,8 @@ pub async fn download_comic(
     download_from_mirrors(client, &mirrors, title, &options, cancel, report).await
 }
 
-/// Try the mirrors, and leave no partial file unless the app quits or, for a resumable
-/// download, the network failed
+/// Try the mirrors, and leave no partial file unless the app quits, the user pauses or, for a
+/// resumable download, the network failed
 async fn download_from_mirrors(
     client: &Client,
     mirrors: &[DownloadMirror],
@@ -643,8 +654,8 @@ async fn download_from_mirrors(
 ) -> Result<Outcome> {
     let mut resume = options.resume.clone().filter(|r| r.fits(&options.config));
     let result = try_mirrors(client, mirrors, title, options, &mut resume, cancel, report).await;
-    let quit = options.keep_partial.load(Ordering::Relaxed);
-    if let (Ok(Outcome::Cancelled), Some(resume), false) = (&result, resume, quit) {
+    let keep = options.keep_partial.load(Ordering::Relaxed);
+    if let (Ok(Outcome::Cancelled), Some(resume), false) = (&result, resume, keep) {
         resume.discard(&options.config);
     }
     result
@@ -838,9 +849,9 @@ pub fn sweep(config: &AppConfig, entries: &[Entry]) {
 }
 
 /// The staging directories that nobody needs, each locked. Those are not among them that a
-/// process works in, that hold a partial file one of `entries` goes on with, or that an earlier
-/// version said it kept a comic in; now such a one is renamed to `kept-`. `entries` must
-/// be all there are.
+/// process works in, that hold a partial file one of `entries` goes on with, that a paused one
+/// names, or that an earlier version said it kept a comic in; now such a one is renamed to
+/// `kept-`. `entries` must be all there are.
 pub fn leftovers(config: &AppConfig, entries: &[Entry]) -> Vec<(PathBuf, File)> {
     let mut found = Vec::new();
     for root in [config.staging_root(), config.output_path()] {
@@ -848,7 +859,8 @@ pub fn leftovers(config: &AppConfig, entries: &[Entry]) -> Vec<(PathBuf, File)> 
             let name = dir.file_name();
             let Some(text) = name.to_str().filter(|n| is_work_dir(n)) else { continue };
             let used = entries.iter().any(|e| {
-                e.resume().is_some_and(|r| r.part.parent().and_then(Path::file_name) == Some(&name))
+                let wanted = if e.paused { e.partial() } else { e.resume() };
+                wanted.is_some_and(|r| r.part.parent().and_then(Path::file_name) == Some(&name))
                     || e.error.as_ref().is_some_and(|why| why.contains(text))
             });
             if used || !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -923,7 +935,7 @@ impl Staging {
         }
     }
 
-    /// The download was cancelled. If the app is quitting, its bytes stay at `part`,
+    /// The download was cancelled. If the app is quitting or it was paused, its bytes stay at `part`,
     /// moved there from `file` unless they are there already. Only renames, as not
     /// every file system has hard links.
     fn cancelled(&mut self, file: &Path) {

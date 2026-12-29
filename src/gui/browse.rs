@@ -126,9 +126,8 @@ impl Browse {
     /// not undo what the first one did, as the button queues and cancels in turn.
     pub fn is_double_click(&mut self, url: &str) -> bool {
         let double = self.clicked.as_ref().is_some_and(|(last, at)| last == url && at.elapsed() < DOUBLE_CLICK);
-        if !double {
-            self.clicked = Some((url.to_string(), Instant::now()));
-        }
+        // Also of the second one, as a third may follow it
+        self.clicked = Some((url.to_string(), Instant::now()));
         double
     }
 
@@ -534,7 +533,7 @@ fn line<'a>(app: &App, index: usize, comic: &'a ComicResult, owned: &'a Option<O
     button(content).padding([6, 12]).width(Fill).style(theme::card).on_press(Action::Open(index)).into()
 }
 
-/// Queues the comic, and then shows how far it is and cancels it, or asks which books. It is
+/// Queues the comic, and then shows how far it is and cancels or resumes it, or asks which books. It is
 /// within the button that opens the comic, and keeps the clicks from that.
 fn download<'a>(app: &App, index: usize, comic: &ComicResult) -> Element<'a, Action> {
     let start = |label| button(text(label).size(12).center().width(Fill)).padding([4, 0]).width(START);
@@ -543,36 +542,42 @@ fn download<'a>(app: &App, index: usize, comic: &ComicResult) -> Element<'a, Act
         return opaque(start("Download".into()).style(theme::secondary).on_press(Action::Queue(index)));
     };
     let (label, part) = on_button(first, &tasks);
-    let start = start(label).style(theme::filled_to(part));
+    let start = start(label).style(theme::filled_to(part, first.is_paused()));
     if first.is_choosing() {
         return opaque(start.on_press(Action::ChooseBooks(first.id)));
     }
-    let hint = container(text("Click to cancel").size(12)).padding(8).style(theme::elevated);
-    opaque(tooltip(start.on_press(Action::CancelPage(first.url.clone())), hint, tooltip::Position::Top))
+    let (hint, action) = on_click(first);
+    let hint = container(text(hint).size(12)).padding(8).style(theme::elevated);
+    opaque(tooltip(start.on_press(action), hint, tooltip::Position::Top))
+}
+
+/// What a click on the button does while it is about this download, and how its tooltip says so
+pub fn on_click(first: &DownloadTask) -> (&'static str, Action) {
+    match first.is_paused() {
+        true => ("Click to resume", Action::ResumePage(first.url.clone())),
+        false => ("Click to cancel", Action::CancelPage(first.url.clone())),
+    }
 }
 
 /// The one of these downloads that the button is about: what runs goes before what waits
 fn first<'a>(tasks: &[&'a DownloadTask]) -> Option<&'a DownloadTask> {
-    use DownloadStatus::{Choosing, Downloading, Extracting, Pending};
-    [Downloading, Extracting, Choosing, Pending].into_iter().find_map(|s| tasks.iter().copied().find(|t| t.status == s))
+    use DownloadStatus::{Choosing, Downloading, Extracting, Paused, Pending};
+    [Downloading, Extracting, Choosing, Pending, Paused].into_iter().find_map(|s| tasks.iter().copied().find(|t| t.status == s))
 }
 
 /// What the button of a comic says while these downloads of its page are not over, and the part
-/// of it that is filled, if that is known. Books that download at once count as one.
+/// of it that is filled, if that is known. Books that download at once count as one, and so do
+/// paused ones.
 fn on_button(first: &DownloadTask, tasks: &[&DownloadTask]) -> (String, Option<f32>) {
-    use DownloadStatus::{Downloading, Extracting};
+    use DownloadStatus::{Downloading, Extracting, Paused};
+    let known = tasks.iter().filter(|t| t.status == first.status && t.total_bytes > 0);
+    let (done, total) = known
+        .fold((0.0, 0.0), |(done, total), t| (done + t.bytes_downloaded.min(t.total_bytes) as f64, total + t.total_bytes as f64));
     let part = match first.status {
-        Downloading => {
-            let known = tasks.iter().filter(|t| t.status == Downloading && t.total_bytes > 0);
-            let (done, total) = known.fold((0.0, 0.0), |(done, total), t| {
-                (done + t.bytes_downloaded.min(t.total_bytes) as f64, total + t.total_bytes as f64)
-            });
-            if total > 0.0 {
-                // Rounded down, so that 100% is all of it
-                return (format!("{}%", (done * 100.0 / total) as u8), Some((done / total) as f32));
-            }
-            None
-        }
+        // Rounded down, so that 100% is all of it
+        Downloading if total > 0.0 => return (format!("{}%", (done * 100.0 / total) as u8), Some((done / total) as f32)),
+        Downloading => None,
+        Paused if total > 0.0 => Some((done / total) as f32),
         Extracting => Some(1.0),
         _ => Some(0.0),
     };
@@ -583,6 +588,7 @@ fn on_button(first: &DownloadTask, tasks: &[&DownloadTask]) -> (String, Option<f
 pub fn progress(task: &DownloadTask) -> &'static str {
     match task.status {
         DownloadStatus::Pending => "Queued",
+        DownloadStatus::Paused => "Paused",
         DownloadStatus::Choosing => "Choose books",
         DownloadStatus::Extracting => "Processing",
         _ => "Downloading",
@@ -674,7 +680,7 @@ mod tests {
 
     #[test]
     fn the_button_shows_how_far_the_downloads_of_a_page_are() {
-        use DownloadStatus::{Choosing, Completed, Downloading, Extracting, Pending};
+        use DownloadStatus::{Choosing, Completed, Downloading, Extracting, Paused, Pending};
         let says = |tasks: &[(DownloadStatus, u64, u64)]| {
             let task = |(status, done, total): &(DownloadStatus, u64, u64)| {
                 let mut task = DownloadTask::new(1, "Saga".into(), "https://page/".into());
@@ -710,5 +716,14 @@ mod tests {
         assert_eq!(says(&[(Pending, 0, 0), (Extracting, 9, 9), (Downloading, 1, 4)]), some("25%", Some(0.25)));
         assert_eq!(says(&[(Pending, 0, 0), (Choosing, 0, 0), (Extracting, 9, 9)]), some("Processing", Some(1.0)));
         assert_eq!(says(&[(Pending, 0, 0), (Choosing, 0, 0)]), some("Choose books", Some(0.0)));
+
+        // A paused one keeps its fill, if its size is known, and goes last
+        assert_eq!(says(&[(Paused, 2, 8)]), some("Paused", Some(0.25)));
+        assert_eq!(says(&[(Paused, 5, 0)]), some("Paused", Some(0.0)));
+        assert_eq!(says(&[(Paused, 1, 2), (Paused, 1, 6), (Completed, 5, 5)]), some("Paused", Some(0.25)));
+        assert_eq!(says(&[(Paused, 2, 8), (Pending, 0, 0)]), some("Queued", Some(0.0)));
+        assert_eq!(says(&[(Paused, 2, 8), (Choosing, 0, 0)]), some("Choose books", Some(0.0)));
+        assert_eq!(says(&[(Paused, 2, 8), (Extracting, 9, 9)]), some("Processing", Some(1.0)));
+        assert_eq!(says(&[(Paused, 8, 8), (Downloading, 1, 4)]), some("25%", Some(0.25)));
     }
 }

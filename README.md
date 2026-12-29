@@ -64,7 +64,7 @@ Without one, the window does not open, so baxter does not set this itself. If a 
 
 ## Settings
 
-The GUI has a Settings tab. Saving there applies at once, except to downloads that are already queued or running.
+The GUI has a Settings tab. Saving there applies at once, except to downloads that are already queued or running. A paused one takes the new settings when it is resumed, but keeps its download directory.
 
 Settings are kept in `~/.config/baxter/config.toml`; every key is optional. A `config.toml` from RustComic works as it is: keys that only its terminal UI used are ignored, and kept when the GUI saves. Comments are not kept. A file that is broken, or whose settings were changed while baxter ran, is first copied to `config.corrupt-*.toml` or `config.backup-*.toml` beside it.
 
