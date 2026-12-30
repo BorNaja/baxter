@@ -8,6 +8,8 @@ use crate::{archive, download};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Usage {
@@ -73,14 +75,28 @@ impl Store {
     }
 }
 
-/// As [`download::leftovers`], for while downloads run: also without those of this process and
-/// those that a download works in, which may be unlocked for a moment while a comic is kept
+/// How long to wait for locks in all. Windows has no fork to wait for.
+const LOCK_WAIT: Duration = Duration::from_millis(if cfg!(unix) { 50 } else { 0 });
+
+/// As [`download::leftovers`], each locked, for while downloads run: also without those of this
+/// process and those that a download works in, which may be unlocked for a moment while a comic
+/// is kept
 fn leftovers(config: &AppConfig, entries: &[Entry]) -> Vec<(PathBuf, fs::File)> {
-    let mut found = download::leftovers(config, entries);
-    found.retain(|(dir, _)| {
+    let mut dirs = download::leftovers(config, entries);
+    dirs.retain(|dir| {
         !download::is_of_this_process(dir) && entries.iter().all(|e| e.part.as_deref().and_then(Path::parent) != Some(dir))
     });
-    found
+    let until = Instant::now() + LOCK_WAIT;
+    // A program that this process starts has a copy of every lock from its fork to its exec. So
+    // one that was just let go, as after `usage`, may still be held for a moment.
+    let hold = |dir: PathBuf| loop {
+        match download::hold(&dir) {
+            Ok(lock) => return Some((dir, lock)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => sleep(Duration::from_millis(5)),
+            Err(_) => return None,
+        }
+    };
+    dirs.into_iter().filter_map(hold).collect()
 }
 
 /// The files that [`crate::config`] made beside these, such as `config.backup-1766900000.toml`

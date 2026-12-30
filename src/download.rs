@@ -852,16 +852,18 @@ fn kept_name(dir: &Path) -> PathBuf {
 pub fn sweep(config: &AppConfig, entries: &[Entry]) {
     entries.iter().filter(|e| e.state != State::Cancelled).for_each(restore);
     // Downloads may start meanwhile, and theirs is unlocked for a moment while a comic is kept
-    for (dir, _held) in leftovers(config, entries).into_iter().filter(|(dir, _)| !is_of_this_process(dir)) {
+    let dirs = leftovers(config, entries).into_iter().filter(|dir| !is_of_this_process(dir));
+    let held: Vec<_> = dirs.filter_map(|dir| hold(&dir).ok().map(|lock| (dir, lock))).collect();
+    for (dir, _lock) in held {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
 
-/// The staging directories that nobody needs, each locked. Those are not among them that a
-/// process works in, that hold a partial file one of `entries` goes on with, that a paused one
-/// names, or that an earlier version said it kept a comic in; now such a one is renamed to
-/// `kept-`. `entries` must be all there are.
-pub fn leftovers(config: &AppConfig, entries: &[Entry]) -> Vec<(PathBuf, File)> {
+/// The staging directories that nobody needs, unless a process works in one: only those that
+/// [`hold`] can lock may be removed. Those are not among them that hold a partial file one of
+/// `entries` goes on with, that a paused one names, or that an earlier version said it kept a
+/// comic in; now such a one is renamed to `kept-`. `entries` must be all there are.
+pub fn leftovers(config: &AppConfig, entries: &[Entry]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for root in [config.staging_root(), config.output_path()] {
         for dir in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -875,9 +877,7 @@ pub fn leftovers(config: &AppConfig, entries: &[Entry]) -> Vec<(PathBuf, File)> 
             if used || !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
-            if let Ok(held) = hold(&dir.path()) {
-                found.push((dir.path(), held));
-            }
+            found.push(dir.path());
         }
     }
     found
