@@ -2,10 +2,11 @@
 //! style functions here look them up from the theme that is drawn with.
 
 use crate::config::ThemeName;
+use iced::overlay::menu;
 use iced::theme::palette::{Extended, Pair};
 use iced::theme::{self, Base, Mode};
 use iced::widget::{button, container, pick_list, progress_bar, text, text_input};
-use iced::{Border, Color, Theme, border, color};
+use iced::{Border, Color, Shadow, Theme, border, color};
 use std::sync::LazyLock;
 
 struct Palette {
@@ -401,7 +402,12 @@ pub fn toggle(open: bool, set: bool) -> impl Fn(&Theme, button::Status) -> butto
         let p = colors(theme);
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let line = if hovered { p.text_muted } else { p.border };
-        let (text, line) = if set { (p.accent, p.accent) } else { (p.text, line) };
+        let (text, line) = match (set, open || hovered) {
+            (false, _) => (p.text, line),
+            // The accent is too faint on the raised ground of some themes
+            (true, true) => (p.text, p.accent),
+            (true, false) => (p.accent_hover, p.accent),
+        };
         filled(if open || hovered { p.raised } else { p.surface }, text, line)
     }
 }
@@ -577,7 +583,7 @@ pub fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     }
 }
 
-/// The closed list; the open one has the shades of [`build`]
+/// The closed list. The open one has the shades of [`build`], or those of [`picker_menu`].
 pub fn picker(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
     let p = colors(theme);
     let line = match status {
@@ -591,6 +597,19 @@ pub fn picker(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
         handle_color: p.text_muted,
         background: p.window.into(),
         border: outline(line),
+    }
+}
+
+/// The open list, in which the line below the mouse looks like that of a [`menu_item`]
+pub fn picker_menu(theme: &Theme) -> menu::Style {
+    let p = colors(theme);
+    menu::Style {
+        background: p.elevated.into(),
+        border: outline(p.border),
+        text_color: p.text,
+        selected_text_color: p.text,
+        selected_background: p.raised.into(),
+        shadow: Shadow::default(),
     }
 }
 
@@ -672,6 +691,35 @@ mod tests {
             assert_ne!(of(Active).1, of(Disabled).1, "{name}");
             assert_ne!(of(Active).0, of(Hovered).0, "{name}");
             assert_eq!(elevated(&theme).background, Some(of(Active).0.into()), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_order_of_the_results_is_legible_in_every_theme() {
+        use pick_list::Status::{Active, Hovered, Opened};
+        for name in ThemeName::ALL {
+            let theme = theme(name);
+            let check = |what: &str, text: Color, background: iced::Background| {
+                let iced::Background::Color(fill) = background else { panic!("{name}: no fill") };
+                let contrast = text.relative_contrast(fill);
+                assert!(contrast >= 4.5, "{name}: {what} has {contrast}");
+            };
+            for status in [Active, Hovered, Opened { is_hovered: false }, Opened { is_hovered: true }] {
+                let style = picker(&theme, status);
+                check("the closed list", style.text_color, style.background);
+                check("its arrow", style.handle_color, style.background);
+            }
+            let open = picker_menu(&theme);
+            check("the open list", open.text_color, open.background);
+            check("its line below the mouse", open.selected_text_color, open.selected_background);
+            assert_ne!(open.background, open.selected_background, "{name}");
+            check("its label", muted(&theme).color.unwrap(), palette(name).window.into());
+            for (open, status) in
+                [(false, button::Status::Active), (true, button::Status::Active), (true, button::Status::Hovered)]
+            {
+                let style = toggle(open, true)(&theme, status);
+                check("the button of the filters", style.text_color, style.background.unwrap());
+            }
         }
     }
 

@@ -25,6 +25,7 @@ pub mod process;
 pub mod rsync;
 pub mod scraper;
 pub mod signals;
+pub mod sort;
 pub mod storage;
 #[cfg(test)]
 mod version;

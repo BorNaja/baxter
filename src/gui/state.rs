@@ -22,6 +22,7 @@ use crate::ownership::{Ledger, Library, Owned};
 use crate::peek::Peek;
 use crate::process;
 use crate::scraper::{Batch, ComicDetails, FeedSource};
+use crate::sort::SortBy;
 use crate::storage::Usage;
 use anyhow::Result;
 use iced::keyboard::Modifiers;
@@ -58,6 +59,7 @@ pub enum Action {
     ApplyFilters,
     ClearFilters,
     ToggleFilters,
+    Sort(SortBy),
     ViewAs(ViewMode),
     /// The results show from `y` on, `height` of all their `content`, in pixels
     Scrolled {
@@ -481,9 +483,11 @@ impl App {
             Action::ApplyFilters => return self.apply_filters(),
             Action::ClearFilters => {
                 self.browse.typed = Default::default();
+                self.reset_sort();
                 return self.apply_filters();
             }
             Action::ToggleFilters => self.browse.filters_open = !self.browse.filters_open,
+            Action::Sort(sort) => return self.sort_by(sort),
             Action::ViewAs(view) => return self.set_view(view),
             Action::Scrolled { y, height, content } => return self.scrolled(y, height, content),
             Action::PreviousPage => return self.previous_page(),

@@ -10,17 +10,19 @@ static ISSUES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#(\d+)(?:\s*[-–
 /// range such as "#1 – 6" passes if any part of it does. A title that does not
 /// state a year or issue number fails any filter on it.
 pub fn matches(title: &str, from_year: Option<u32>, min: Option<u32>, max: Option<u32>) -> bool {
-    let year_ok = from_year.is_none_or(|from| {
-        // The last match: the year follows other bracketed text
-        let years = YEARS.captures_iter(title).last();
-        years.and_then(range).is_some_and(|(_, last)| last >= from)
-    });
+    let year_ok = from_year.is_none_or(|from| years(title).is_some_and(|(_, last)| last >= from));
     let issue_ok = (min.is_none() && max.is_none())
         || ISSUES
             .captures(title)
             .and_then(range)
             .is_some_and(|(first, last)| min.is_none_or(|min| last >= min) && max.is_none_or(|max| first <= max));
     year_ok && issue_ok
+}
+
+/// The first and last year that a title states
+pub fn years(title: &str) -> Option<(u32, u32)> {
+    // The last match: the year follows other bracketed text
+    YEARS.captures_iter(title).last().and_then(range)
 }
 
 fn range(captures: regex::Captures) -> Option<(u32, u32)> {

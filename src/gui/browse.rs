@@ -11,14 +11,16 @@ use crate::download::{DownloadStatus, DownloadTask};
 use crate::filter;
 use crate::ownership::{Owned, Source};
 use crate::scraper::{self, Batch, ComicResult, FeedSource};
+use crate::sort::SortBy;
 use anyhow::Result;
 use iced::keyboard::Modifiers;
 use iced::widget::{
-    Container, Row, button, center, column, container, grid, image, operation, progress_bar, responsive, row, scrollable, sensor,
-    space, stack, text, text_input, tooltip,
+    Container, Row, button, center, column, container, grid, image, operation, pick_list, progress_bar, responsive, row,
+    scrollable, sensor, space, stack, text, text_input, tooltip,
 };
 use iced::{Center, ContentFit, Element, Fill, FillPortion, Padding, Task, Theme, task};
 use std::collections::HashSet;
+use std::fmt::{self, Display};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -174,8 +176,10 @@ pub struct Browse {
     /// The feed that is shown, with which filters
     feed: FeedSource,
     filters: Filters,
-    /// All that was fetched of the feed. Pages are parts of it, so turning back needs
-    /// no request.
+    /// All that was fetched of the feed, as the site lists it
+    fetched: Vec<ComicResult>,
+    pub sort: SortBy,
+    /// The same as `sort` says. Pages are parts of it, so turning back needs no request.
     pub comics: Vec<ComicResult>,
     /// For each comic
     owned: Vec<Option<Owned>>,
@@ -213,6 +217,8 @@ impl Browse {
             view: config.view,
             feed: FeedSource::Latest,
             filters: Filters::default(),
+            fetched: Vec::new(),
+            sort: SortBy::default(),
             comics: Vec::new(),
             owned: Vec::new(),
             next: 1,
@@ -268,6 +274,10 @@ impl Browse {
     /// The feed on its way, or else the one shown
     fn target(&self) -> &FeedSource {
         self.loading.as_ref().map_or(&self.feed, |l| &l.feed)
+    }
+
+    fn is_search(&self) -> bool {
+        matches!(self.target(), FeedSource::Search(_))
     }
 
     /// How many filters the comics shown, or on their way, had to pass
@@ -363,6 +373,9 @@ impl App {
 
     pub fn open_feed(&mut self, feed: FeedSource) -> Task<Message> {
         self.view = View::Browse;
+        if matches!(feed, FeedSource::Search(_)) != self.browse.is_search() {
+            self.reset_sort();
+        }
         let filters = [0, 1, 2].map(|i| self.browse.typed[i].parse().ok());
         self.fetch_feed(feed, filters, true, 1)
     }
@@ -376,6 +389,40 @@ impl App {
 
     pub fn apply_filters(&mut self) -> Task<Message> {
         self.open_feed(self.browse.target().clone())
+    }
+
+    /// Show the comics in this order, from the first page on
+    pub fn sort_by(&mut self, sort: SortBy) -> Task<Message> {
+        if sort == self.browse.sort {
+            return Task::none();
+        }
+        self.browse.sort = sort;
+        self.arrange();
+        let browse = &mut self.browse;
+        browse.selection.clear();
+        if let Some(load) = &mut browse.loading {
+            // What is on its way does not turn the page
+            load.page = 1;
+        }
+        // Not the covers of all that was scrolled through
+        let near = browse.near.len().max(2 * GRID_PAGE);
+        let top = browse.show_page(browse.page.min(1));
+        browse.near.end = browse.near.end.min(near);
+        Task::batch([top, self.load_covers()])
+    }
+
+    /// Back to the order of the site. The caller loads the feed anew.
+    pub fn reset_sort(&mut self) {
+        self.browse.sort = SortBy::default();
+        self.arrange();
+    }
+
+    /// Put what was fetched in order, always from that of the site, so that equal ones keep it
+    fn arrange(&mut self) {
+        let browse = &mut self.browse;
+        browse.comics = browse.fetched.clone();
+        browse.sort.sort(&mut browse.comics);
+        self.mark_owned();
     }
 
     pub fn previous_page(&mut self) -> Task<Message> {
@@ -494,29 +541,36 @@ impl App {
             Ok(batch) => batch,
             Err(e) => {
                 self.error = Some(format!("Cannot load {}: {e:#}", load.feed.label()));
-                return self.browse.scroll_back();
+                // They may be in another order than before
+                return Task::batch([self.browse.scroll_back(), self.load_covers()]);
             }
         };
         let browse = &mut self.browse;
         if !batch.comics.is_empty() {
             browse.grown = id;
+            if browse.sort != SortBy::Default {
+                // The index it has may now be that of another comic
+                browse.menu = None;
+            }
         }
         (browse.next, browse.end) = (batch.next, batch.end);
-        let scroll = if load.fresh {
-            (browse.feed, browse.filters, browse.comics) = (load.feed, load.filters, batch.comics);
-            browse.show_page(1)
+        if load.fresh {
+            (browse.feed, browse.filters, browse.fetched) = (load.feed, load.filters, batch.comics);
         } else {
-            browse.comics.extend(batch.comics);
-            if load.page != browse.page {
-                browse.show_page(load.page)
-            } else {
-                // The new ones are right below the window
-                browse.near.end = browse.shown().end;
-                // A dragged scrollbar keeps its place in relation to the height, which grew
-                browse.scroll_back()
-            }
+            browse.fetched.extend(batch.comics);
+        }
+        self.arrange();
+        let browse = &mut self.browse;
+        let scroll = if load.fresh {
+            browse.show_page(1)
+        } else if load.page != browse.page {
+            browse.show_page(load.page)
+        } else {
+            // The new ones are right below the window, or among the others if those are sorted
+            browse.near.end = browse.shown().end;
+            // A dragged scrollbar keeps its place in relation to the height, which grew
+            browse.scroll_back()
         };
-        self.mark_owned();
         Task::batch([scroll, self.load_covers()])
     }
 
@@ -569,7 +623,7 @@ fn controls(browse: &Browse, narrow: bool) -> Element<'_, Action> {
     let label = if count > 0 { format!("Filters ({count})") } else { "Filters".to_string() };
     let toggle = button(text(label).size(14))
         .padding([6, 12])
-        .style(theme::toggle(browse.filters_open, count > 0))
+        .style(theme::toggle(browse.filters_open, count > 0 || browse.sort != SortBy::Default))
         .on_press(Action::ToggleFilters);
     let views = [("Scroll", ViewMode::Scroll), ("Grid", ViewMode::Grid), ("List", ViewMode::List)].map(|(label, view)| {
         let style = theme::nav(browse.view == view);
@@ -588,6 +642,26 @@ fn controls(browse: &Browse, narrow: bool) -> Element<'_, Action> {
     controls.spacing(10).padding([12, 20]).into()
 }
 
+/// An order as the list of them names it
+#[derive(Clone, PartialEq)]
+struct Order {
+    sort: SortBy,
+    search: bool,
+}
+
+impl Display for Order {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self.sort {
+            SortBy::Default if self.search => "Relevance",
+            SortBy::Default => "Default",
+            SortBy::YearNewest => "Newest year",
+            SortBy::YearOldest => "Oldest year",
+            SortBy::SizeLargest => "Largest size",
+            SortBy::SizeSmallest => "Smallest size",
+        })
+    }
+}
+
 fn filters(browse: &Browse) -> Element<'_, Action> {
     let filter = |index: usize, hint: &'static str| {
         text_input(hint, &browse.typed[index])
@@ -599,15 +673,25 @@ fn filters(browse: &Browse) -> Element<'_, Action> {
             .width(100)
     };
     let small = |label, action| button(text(label).size(13)).padding([5, 12]).style(theme::secondary).on_press(action);
+    let order = |sort| Order { sort, search: browse.is_search() };
+    let orders = pick_list(SortBy::ALL.map(order), Some(order(browse.sort)), |order| Action::Sort(order.sort))
+        .style(theme::picker)
+        .menu_style(theme::picker_menu)
+        .padding([5, 10])
+        .text_size(13)
+        .width(140);
     row![
         filter(0, "From year"),
         filter(1, "Issue from"),
         filter(2, "Issue to"),
         small("Apply", Action::ApplyFilters),
         small("Clear", Action::ClearFilters),
+        row![text("Sort by").size(13).style(theme::muted), orders].spacing(8).align_y(Center),
     ]
     .spacing(8)
     .align_y(Center)
+    // Below the filters where there is no room beside them
+    .wrap()
     .into()
 }
 

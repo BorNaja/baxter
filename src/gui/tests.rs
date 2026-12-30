@@ -22,6 +22,7 @@ use crate::notify::Notice;
 use crate::peek::Peek;
 use crate::rsync::SyncState;
 use crate::scraper::{Batch, ComicDetails, ComicResult, DownloadGroup, FeedSource};
+use crate::sort::SortBy;
 use crate::storage::{Store, Usage};
 use futures_util::{Stream, StreamExt};
 use iced::keyboard::{self, Key, Location, Modifiers, key};
@@ -2406,6 +2407,95 @@ fn a_selection_lasts_as_long_as_its_results() {
         // Nor does a range start from an old one
         click(&mut a, 5, Modifiers::SHIFT);
         assert_eq!(selected(&a), [5]);
+    }
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Answer the last request with comics of these years, 0 for none, numbered from `first` on
+fn bring_years(a: &mut App, first: u32, years: &[u32], end: bool) {
+    let dated = |(n, year): (u32, &u32)| ComicResult { year: (*year > 0).then(|| year.to_string()), ..comic(n) };
+    let batch = Batch { comics: (first..).zip(years).map(dated).collect(), next: 9, end };
+    let _ = a.update(Message::Feed { id: a.last_id, result: Ok(batch) });
+}
+
+/// The numbers of the comics, as they are listed
+fn listed(a: &App) -> Vec<u32> {
+    a.browse.comics.iter().map(|c| c.page_url.rsplit('/').next().unwrap().parse().unwrap()).collect()
+}
+
+#[test]
+fn what_loads_later_is_sorted_in() {
+    let dir = temp_dir();
+    for view in [ViewMode::Scroll, ViewMode::Grid, ViewMode::List] {
+        let mut a = app(&dir, config(view));
+        bring_years(&mut a, 0, &[2020, 0, 2024, 2020], false);
+        act(&mut a, Action::Sort(SortBy::YearNewest));
+        assert_eq!(listed(&a), [2, 0, 3, 1], "{view:?}");
+        act(&mut a, Action::NextPage);
+        act(&mut a, Action::OpenMenu { at: Point::ORIGIN, on: Some(0) });
+        bring_years(&mut a, 4, &[2020, 2026, 0], true);
+        assert_eq!(listed(&a), [5, 2, 0, 3, 4, 1, 6], "{view:?}");
+        assert_eq!((a.browse.shown(), a.browse.menu), (0..7, None), "{view:?}");
+        // Back to that of the site
+        act(&mut a, Action::Sort(SortBy::Default));
+        assert_eq!(listed(&a), [0, 1, 2, 3, 4, 5, 6], "{view:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn another_order_starts_at_the_first_page_with_nothing_selected() {
+    let dir = temp_dir();
+    let mut a = app(&dir, config(ViewMode::Grid));
+    bring_years(&mut a, 0, &[2020; 12], false);
+    act(&mut a, Action::NextPage);
+    bring_years(&mut a, 12, &[2021; 12], false);
+    click(&mut a, 13, Modifiers::empty());
+    // The third page is on its way
+    act(&mut a, Action::NextPage);
+    act(&mut a, Action::Sort(SortBy::YearNewest));
+    assert!(selected(&a).is_empty());
+    assert_eq!((a.browse.shown(), listed(&a)[0]), (0..12, 12));
+    // It is kept, but does not turn the page
+    bring_years(&mut a, 24, &[2022; 12], false);
+    assert_eq!((a.browse.shown(), listed(&a)[0], a.browse.comics.len()), (0..12, 24, 36));
+    // Nor does a range start from the old click
+    click(&mut a, 5, Modifiers::SHIFT);
+    assert_eq!(selected(&a), [5]);
+    // The same order again changes nothing
+    act(&mut a, Action::NextPage);
+    act(&mut a, Action::Sort(SortBy::YearNewest));
+    assert_eq!((a.browse.shown(), selected(&a)), (12..24, vec![5]));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_order_lasts_until_search_and_feeds_change_places() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    let search = |query: &str| FeedSource::Search(query.into());
+    for (from, action, kept) in [
+        (FeedSource::Latest, Action::Feed(FeedSource::Marvel), true),
+        (FeedSource::Latest, Action::ApplyFilters, true),
+        (FeedSource::Latest, Action::ClearFilters, false),
+        (FeedSource::Latest, Action::Feed(search("saga")), false),
+        (search("saga"), Action::Feed(search("batman")), true),
+        (search("saga"), Action::ApplyFilters, true),
+        (search("saga"), Action::ClearFilters, false),
+        (search("saga"), Action::Feed(FeedSource::Latest), false),
+    ] {
+        let what = format!("{from:?}, {action:?}");
+        act(&mut a, Action::Feed(from));
+        bring_years(&mut a, 0, &[2020, 2024], true);
+        act(&mut a, Action::Sort(SortBy::YearNewest));
+        assert_eq!(listed(&a), [1, 0], "{what}");
+        act(&mut a, action);
+        assert_eq!(a.browse.sort, if kept { SortBy::YearNewest } else { SortBy::Default }, "{what}");
+        // If that cannot be loaded, what is still there is in the order that is named
+        let _ = a.update(Message::Feed { id: a.last_id, result: Err(anyhow::anyhow!("offline")) });
+        assert_eq!(listed(&a), if kept { [1, 0] } else { [0, 1] }, "{what}");
     }
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
