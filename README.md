@@ -94,7 +94,7 @@ Storage, at the end of the Settings tab, shows what baxter stores and clears it:
 | `Esc` | Close what is on top, or clear the selection |
 | `Ctrl+Q`, `Alt+F4` | Quit |
 
-In Browse, a click opens a comic beside the results: what its page says, its books, and the first pages once it is downloaded. The box in the corner of a comic selects it, as `Ctrl`+click does, and `Shift`+click selects all from the last one clicked. A drag draws a box that selects what it touches: `Shift` adds that to the selection, and `Ctrl` toggles it. A click between the comics clears the selection, and a right click opens a menu. The bar at the bottom downloads what is selected. `Filters` also has the order of what is loaded so far: by year or file size.
+In Browse, a click opens a comic beside the results: what its page says, its books, and the first pages once it is downloaded. The box in the corner of a comic selects it, as `Ctrl`+click does, and `Shift`+click selects all from the last one clicked. A drag draws a box that selects what it touches: `Shift` adds that to the selection, and `Ctrl` toggles it. A click between the comics clears the selection, and a right click opens a menu. The bar at the bottom queues what is selected. `Activity`, or what that bar says of the queue, opens the downloads below the results. `Filters` also has the order of what is loaded so far: by year or file size.
 
 On macOS it is `Cmd` instead of `Ctrl`. Quitting during a download or sync asks first, unless that is turned off in the settings.
 

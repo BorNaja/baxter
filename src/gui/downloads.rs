@@ -4,6 +4,7 @@
 use super::state::{Action, App, Message, View};
 use super::storage::Item;
 use super::theme;
+use super::title::title;
 use crate::config::{self, AppConfig, NotifyMode};
 use crate::download::{self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, Outcome, Resume};
 use crate::history::{Entry, State};
@@ -478,6 +479,32 @@ impl App {
         newest().filter(|t| t.is_unfinished()).chain(newest().filter(|t| !t.is_unfinished()).take(RECENT))
     }
 
+    /// The same, but in the order of the queue: what runs, what waits for it or for the user, and
+    /// then what ended last
+    pub fn by_turn(&self) -> Vec<&DownloadTask> {
+        use DownloadStatus::{Choosing, Downloading, Extracting, Paused, Pending};
+        let going = [Downloading, Extracting, Choosing, Pending, Paused];
+        let going = going.into_iter().flat_map(|status| self.downloads.iter().filter(move |t| t.status == status));
+        going.chain(self.listed().filter(|t| !t.is_unfinished())).collect()
+    }
+
+    /// What can be done with all downloads at once, unless it cannot now
+    fn queue_actions(&self) -> Vec<(&'static str, Option<Action>)> {
+        let any = |which: &dyn Fn(&DownloadTask) -> bool| self.downloads.iter().any(which);
+        let mut actions = Vec::new();
+        if any(&DownloadTask::can_pause) {
+            actions.push(("Pause all", Some(Action::PauseAll)));
+        }
+        if any(&DownloadTask::is_paused) {
+            actions.push(("Resume all", any(&|t| self.can_resume(t)).then_some(Action::ResumeAll)));
+        }
+        if !self.downloads.is_empty() {
+            let clear = any(&|t| t.is_finished() && self.can_clear(t));
+            actions.push(("Clear finished", clear.then_some(Action::ClearFinished)));
+        }
+        actions
+    }
+
     /// Look which downloads have pages, if that may have changed. Off this thread, as the drive
     /// may sleep, and one look at a time, so that they do not pile up if it never answers.
     pub fn find_peekable(&mut self) -> Task<Message> {
@@ -600,17 +627,8 @@ impl App {
 
 pub fn view(app: &App) -> Element<'_, Action> {
     let mut bar = row![text("Downloads").size(18).width(Fill)].spacing(12).align_y(Center);
-    let act = |label, action| button(text(label).size(14)).padding([7, 16]).style(theme::secondary).on_press_maybe(action);
-    if app.downloads.iter().any(DownloadTask::can_pause) {
-        bar = bar.push(act("Pause all", Some(Action::PauseAll)));
-    }
-    if app.downloads.iter().any(DownloadTask::is_paused) {
-        let resume = app.downloads.iter().any(|t| app.can_resume(t)).then_some(Action::ResumeAll);
-        bar = bar.push(act("Resume all", resume));
-    }
-    if !app.downloads.is_empty() {
-        let clear = app.downloads.iter().any(|t| t.is_finished() && app.can_clear(t)).then_some(Action::ClearFinished);
-        bar = bar.push(act("Clear finished", clear));
+    for (label, action) in app.queue_actions() {
+        bar = bar.push(button(text(label).size(14)).padding([7, 16]).style(theme::secondary).on_press_maybe(action));
     }
     if app.can_rsync() {
         let waiting = app.downloads.iter().filter(|t| t.can_sync()).count();
@@ -632,7 +650,7 @@ pub fn view(app: &App) -> Element<'_, Action> {
         return column![bar, center(text("No downloads yet").style(theme::muted))].into();
     }
     let hidden = app.downloads.len() - app.listed().count();
-    let mut list = column(app.listed().map(|t| entry(app, t))).spacing(10);
+    let mut list = column(app.listed().map(|t| entry(app, t, false))).spacing(10);
     if hidden > 0 {
         list = list.push(text(format!("{hidden} older downloads are not shown")).size(13).style(theme::muted));
     }
@@ -641,11 +659,20 @@ pub fn view(app: &App) -> Element<'_, Action> {
 
 /// The downloads below the results in Browse, `height` high
 pub fn activity(app: &App, height: f32) -> Element<'_, Action> {
+    let small = |label| button(text(label).size(12)).padding([4, 10]).style(theme::secondary);
+    let mut bar = row![text("Queue and processing").size(13).width(Fill)].spacing(8).align_y(Center);
+    for (label, action) in app.queue_actions() {
+        bar = bar.push(small(label).on_press_maybe(action));
+    }
+    let bar = container(bar.push(small("×").on_press(Action::ToggleActivity))).padding([6, 20]).style(theme::bar);
     let list: Element<'_, Action> = match app.downloads.is_empty() {
         true => center(text("No downloads yet").size(13).style(theme::muted)).into(),
-        false => scrollable(column(app.listed().map(|t| entry(app, t))).spacing(8).padding([10, 20])).width(Fill).into(),
+        false => {
+            let list = column(app.by_turn().into_iter().map(|t| entry(app, t, true)));
+            scrollable(list.spacing(6).padding([8, 20])).width(Fill).into()
+        }
     };
-    column![theme::line(), container(list).width(Fill).height(Fill)].height(height).into()
+    column![theme::line(), bar, container(list).width(Fill).height(Fill)].height(height).into()
 }
 
 /// Rounded up, as "27s", "4m 12s" or "1h 04m"
@@ -658,7 +685,8 @@ fn duration(time: Duration) -> String {
     }
 }
 
-fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
+/// A download, in less space if it is `compact`
+fn entry<'a>(app: &App, task: &'a DownloadTask, compact: bool) -> Element<'a, Action> {
     let ink: theme::Ink = match task.status {
         DownloadStatus::Completed => theme::success,
         DownloadStatus::Failed => theme::danger,
@@ -693,11 +721,13 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
     };
     status = status.push(sync.map(|(line, ink)| small(line, ink)));
 
-    let mut lines = column![text(&task.title).size(15), status].spacing(6).width(Fill);
+    let name = if compact { title(&task.title, 1) } else { text(&task.title).size(15).into() };
+    let (gap, girth, padding) = if compact { (3, 4, [7, 12]) } else { (6, 8, [14, 14]) };
+    let mut lines = column![name, status].spacing(gap).width(Fill);
     if running {
-        lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(8).style(theme::progress));
+        lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(girth).style(theme::progress));
     } else if task.is_paused() && task.bytes_downloaded > 0 {
-        lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(8).style(theme::paused_progress));
+        lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(girth).style(theme::paused_progress));
     }
     if let Some(error) = &task.error {
         let ink: theme::Ink = match task.status {
@@ -708,7 +738,7 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
         };
         lines = lines.push(small(error.clone(), ink));
     }
-    if let Some(saved) = &task.saved {
+    if let Some(saved) = task.saved.as_ref().filter(|_| !compact) {
         lines = lines.push(small(config::short(&saved.folder), theme::muted));
     }
 
@@ -741,7 +771,7 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
     if app.can_clear(task) {
         entry = entry.push(act("Dismiss", Action::Dismiss(task.id)));
     }
-    container(entry).padding(14).width(Fill).style(theme::panel).into()
+    container(entry).padding(padding).width(Fill).style(theme::panel).into()
 }
 
 #[cfg(test)]

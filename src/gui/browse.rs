@@ -1004,33 +1004,41 @@ fn status(app: &App, narrow: bool) -> Element<'_, Action> {
     if browse.copied.is_some() {
         shown = "Link copied".to_string();
     }
-    let shown = container(text(shown).size(13).wrapping(text::Wrapping::None).style(theme::muted)).width(Fill).clip(true);
+    let shown = text(shown).size(13).wrapping(text::Wrapping::None).style(theme::on_card(selected > 0));
+    let shown = container(shown).width(Fill).clip(true);
     let idle = browse.loading.is_none();
     let turn = |label, action, possible: bool| {
         let turn = button(text(label).size(13)).padding([5, 14]).style(theme::secondary);
         (!scroll).then(|| turn.on_press_maybe((idle && possible).then_some(action)))
     };
-    let queue = button(text(app.queue_status()).size(13)).padding([5, 12]).style(theme::nav(app.activity));
+    let queue = button(text(app.queue_status()).size(13)).padding([5, 12]).style(theme::toggle(app.activity, false));
     let queue = queue.on_press(Action::ToggleActivity);
     let bar = row![]
         .push(turn("Prev", Action::PreviousPage, browse.page > 1))
         .push(turn("Next", Action::NextPage, browse.has_next()))
         .push(shown)
-        .push((selected > 0).then(|| selection_buttons(app)))
+        .push((selected > 0).then(|| selection_buttons(app, narrow)))
         .push((!short).then_some(queue));
-    column![theme::line(), container(bar.spacing(12).height(30).align_y(Center)).padding([5, 20]).style(theme::bar)].into()
+    column![
+        theme::line(),
+        container(bar.spacing(12).height(30).align_y(Center)).padding([5, 20]).style(theme::dock(selected > 0))
+    ]
+    .into()
 }
 
-fn selection_buttons(app: &App) -> Element<'_, Action> {
+/// What can be done with all selected comics
+fn selection_buttons(app: &App, narrow: bool) -> Element<'_, Action> {
     let small = |label: String| button(text(label).size(13)).padding([5, 12]).style(theme::secondary);
     let queueable = app.queueable().count();
     let label = match queueable == app.browse.selection.len() {
-        true => "Download".to_string(),
-        false => format!("Download ({queueable})"),
+        true => "Queue selected".to_string(),
+        // The others are on their way
+        false => format!("Queue {queueable} of them"),
     };
+    let clear = if narrow { "Clear" } else { "Clear selection" };
     let download = small(label).style(theme::primary).on_press_maybe((queueable > 0).then_some(Action::QueueSelected));
-    let count = text(format!("{} selected", app.browse.selection.len())).size(13).style(theme::accent);
-    row![count, download].align_y(Center).push(small("Clear".into()).on_press(Action::ClearSelection)).spacing(8).into()
+    let count = text(format!("{} selected", app.browse.selection.len())).size(13);
+    row![count, download].align_y(Center).push(small(clear.into()).on_press(Action::ClearSelection)).spacing(8).into()
 }
 
 #[cfg(test)]

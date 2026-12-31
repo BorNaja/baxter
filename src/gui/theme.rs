@@ -539,6 +539,15 @@ pub fn bar(theme: &Theme) -> container::Style {
     container::Style::default().background(colors(theme).surface)
 }
 
+/// The bar below the results, with the tint of a selected comic while there are any
+pub fn dock(selected: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let p = colors(theme);
+        let style = bar(theme);
+        if selected { style.background(mix(p.accent, p.surface, TINT)) } else { style }
+    }
+}
+
 /// Between a bar and what is beside it
 pub fn line<'a, Message: 'a>() -> Container<'a, Message> {
     container(space()).width(Fill).height(1).style(|theme| container::Style::default().background(colors(theme).border))
@@ -797,6 +806,10 @@ mod tests {
                     assert!(line >= 2.0, "{name}: {status:?} has {line}");
                 }
             }
+            // The bar with what to do with them too
+            let Some(iced::Background::Color(fill)) = dock(true)(&theme).background else { panic!("{name}: no fill") };
+            assert!(p.text.relative_contrast(fill) >= 4.5, "{name}");
+            assert_ne!(dock(true)(&theme).background, dock(false)(&theme).background, "{name}");
             for paused in [false, true] {
                 let style = status_badge(paused)(&theme);
                 let Some(iced::Background::Color(fill)) = style.background else { panic!("{name}: no fill") };

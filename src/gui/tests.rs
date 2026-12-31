@@ -3054,10 +3054,13 @@ fn the_status_bar_says_what_the_queue_does() {
     let last = a.downloads[3].id;
     act(&mut a, Action::Pause(last));
     assert_eq!(a.queue_status(), "1 downloading · 1 processing · 1 queued · 1 paused");
+    let turns = |a: &App| a.by_turn().iter().map(|t| t.url.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(turns(&a), ["1", "0", "2", "3"]);
     // What is over does not count
     act(&mut a, Action::PauseAll);
     a.downloads[0].status = DownloadStatus::Completed;
     assert_eq!(a.queue_status(), "3 paused");
+    assert_eq!(turns(&a), ["1", "2", "3", "0"]);
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }

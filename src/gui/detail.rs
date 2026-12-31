@@ -12,7 +12,7 @@ use crate::ownership::Owned;
 use crate::peek::{self, Peek};
 use crate::scraper::{self, ComicDetails, ComicResult};
 use anyhow::Result;
-use iced::widget::{Button, Column, button, checkbox, column, container, image, row, scrollable, space, text};
+use iced::widget::{Button, Column, button, checkbox, column, container, image, responsive, row, scrollable, space, text};
 use iced::{Center, ContentFit, Element, Fill, Length, Shrink, Task, task};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -22,6 +22,8 @@ use tokio::task::spawn_blocking;
 /// How many pages the strip has, and how high they are
 const STRIP: usize = 4;
 const STRIP_HEIGHT: u32 = 110;
+/// Below this height, all of the comic beside the results scrolls
+const SHORT: f32 = 260.0;
 
 pub enum Page {
     Loading,
@@ -282,25 +284,37 @@ pub fn view<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
 
 /// Beside the results
 pub fn inspector<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
-    let comic = &detail.comic;
     let close = button(text("×").size(16)).padding([1, 9]).style(theme::secondary).on_press(Action::CloseDetail);
     let header = row![text("Details").size(13).style(theme::muted).width(Fill), close].align_y(Center);
+    let body = responsive(move |size| {
+        // Room for the scrollbar
+        let scrolled = |content| scrollable(container(content).padding(iced::padding::right(14))).width(Fill).height(Fill);
+        let (about, buttons) = (overview(app, detail), buttons(app, detail));
+        // Where the buttons would leave no room for the rest, they scroll with it
+        match size.height < SHORT {
+            true => scrolled(column![buttons, about].spacing(12)).into(),
+            false => column![scrolled(about), buttons].spacing(10).into(),
+        }
+    });
+    let panel = container(column![header, body].spacing(10)).padding(14).height(Fill).style(theme::bar);
+    row![theme::line().width(1).height(Fill), panel].width(browse::INSPECTOR).into()
+}
 
+fn overview<'a>(app: &'a App, detail: &'a Detail) -> Column<'a, Action> {
+    let comic = &detail.comic;
     let cover = container(browse::cover(app, detail.cover_url())).width(Fill).height(280);
     let mut about = column![cover, text(&comic.title).size(17)].spacing(12);
     if let Some(download) = browse::shown_download(app, comic) {
         about = about.push(column![row![download.label()], download.bar(6.0)].spacing(6));
     }
-    about = about.push(detail.strip.as_ref().map(strip)).push(facts(app, detail));
-    // Room for the scrollbar
-    let about = scrollable(container(about).padding(iced::padding::right(14))).width(Fill).height(Fill);
+    about.push(detail.strip.as_ref().map(strip)).push(facts(app, detail))
+}
 
-    let more = app.comic_actions(&comic.page_url).into_iter().map(|(label, action)| {
+fn buttons<'a>(app: &App, detail: &Detail) -> Column<'a, Action> {
+    let more = app.comic_actions(&detail.comic.page_url).into_iter().map(|(label, action)| {
         button(text(label).size(13)).padding([5, 10]).style(theme::secondary).on_press_maybe(action).into()
     });
-    let buttons = column![start(app, detail, Fill), row(more).spacing(6).wrap().vertical_spacing(6)].spacing(8);
-    let panel = container(column![header, about, buttons].spacing(10)).padding(14).height(Fill).style(theme::bar);
-    row![theme::line().width(1).height(Fill), panel].width(browse::INSPECTOR).into()
+    column![start(app, detail, Fill), row(more).spacing(6).wrap().vertical_spacing(6)].spacing(8)
 }
 
 /// The first pages, and the way to all of them
