@@ -3130,7 +3130,8 @@ pub mod tests {
                 download_with(name, &body, &options).await.unwrap();
                 // The title that `download_with` gives
                 let path = preview(&options.config, None, None, "Saga #2 (2012)", name);
-                expected.push(path.strip_prefix(&dir).unwrap().to_string_lossy().into_owned());
+                // As `files_in` writes them, also on Windows
+                expected.push(path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"));
             }
             let mut names: Vec<String> = files_in(&dir).into_iter().map(|(name, _)| name).collect();
             names.sort();
