@@ -179,8 +179,8 @@ fn grid_rows<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<usize>
 
 /// macOS speeds touchpads up itself. On Wayland, browsers are about this much faster than what it says.
 const TOUCHPAD_SPEED: f64 = if cfg!(target_os = "macos") { 1.0 } else { 1.6 };
-const MIN_TOUCHPAD_SPEED: f64 = 0.5;
-const MAX_TOUCHPAD_SPEED: f64 = 4.0;
+pub const MIN_TOUCHPAD_SPEED: f64 = 0.5;
+pub const MAX_TOUCHPAD_SPEED: f64 = 4.0;
 
 /// A number within bounds. As for the view, anything else is the default.
 fn touchpad_speed<'de, D: serde::Deserializer<'de>>(input: D) -> Result<f64, D::Error> {

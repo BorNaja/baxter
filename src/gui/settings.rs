@@ -9,7 +9,9 @@ use crate::archive::Extractor;
 use crate::config::{self, AppConfig, Kept, NotifyMode, PageFormat, ThemeName, ViewMode};
 use crate::{download, notify, rsync};
 use iced::widget::operation::{self, AbsoluteOffset};
-use iced::widget::{button, column, container, grid, pick_list, responsive, row, scrollable, space, text, text_input, toggler};
+use iced::widget::{
+    button, column, container, grid, pick_list, responsive, row, scrollable, slider, space, text, text_input, toggler,
+};
 use iced::{Center, Element, Fill, Font, Shrink, Task, padding, system};
 use reqwest::Url;
 use std::fmt::{self, Display};
@@ -257,6 +259,8 @@ pub enum Edit {
     Set(Set),
     /// Shown at once, but like the others kept only once saved
     Theme(ThemeName),
+    /// The same for how fast a touchpad scrolls
+    TouchpadSpeed(f64),
     /// The most columns of covers, and how many rows are to be on screen. Shown and saved at once.
     Columns(Option<usize>),
     Rows(Option<usize>),
@@ -345,6 +349,11 @@ impl SettingsForm {
         self.draft.theme
     }
 
+    /// The one picked, saved or not
+    pub fn touchpad_speed(&self) -> f64 {
+        self.draft.touchpad_scroll_speed
+    }
+
     /// Those picked, saved or not
     pub fn limits(&self) -> Limits {
         Limits::of(&self.draft)
@@ -397,6 +406,8 @@ impl App {
                 }
             }
             Edit::Theme(theme) => form.draft.theme = theme,
+            // The steps of the slider are not exact
+            Edit::TouchpadSpeed(speed) => form.draft.touchpad_scroll_speed = (speed * 10.0).round() / 10.0,
             Edit::Columns(most) => {
                 form.draft.grid_max_columns = most;
                 return self.save_limits();
@@ -774,6 +785,18 @@ fn appearance<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
             ),
         ],
     );
+    let speed = draft.touchpad_scroll_speed;
+    let bounds = config::MIN_TOUCHPAD_SPEED..=config::MAX_TOUCHPAD_SPEED;
+    let speeds = slider(bounds, speed, |speed| Action::Settings(Edit::TouchpadSpeed(speed))).step(0.1).width(180);
+    let scrolling = card(
+        "Scrolling",
+        [line(
+            "Touchpad speed",
+            "Not for a mouse wheel, nor on X11 and Windows. Try it here; kept once saved",
+            theme::muted,
+            row![speeds, text(format!("{speed}x")).size(14).width(40)].spacing(12).align_y(Center).into(),
+        )],
+    );
     let start = card(
         "Browse at the start",
         [
@@ -791,7 +814,7 @@ fn appearance<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
             typed(form, Field::MaxIssue, "Filter: highest issue", "Only issues up to this number", "Any"),
         ],
     );
-    column![themes, covers, start].spacing(GAP).into()
+    column![themes, covers, scrolling, start].spacing(GAP).into()
 }
 
 fn integrations(form: &SettingsForm, has_rsync: bool) -> Element<'_, Action> {

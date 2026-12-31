@@ -82,7 +82,7 @@ Data & Storage, in the Settings tab, shows what baxter stores and clears it: the
 
 `grid_max_columns` (2 to 12, 6 by default) is the most covers beside each other in Browse, and `grid_visible_rows` (1 to 6, 3 by default) how many rows are to fit in the window. Covers get smaller for that, but never narrower than a card of 180 pixels, so that a small window may show fewer rows. `"auto"` rows set no limit, and `"auto"` columns fill the width with covers of the size that the rows ask for. With both set, a page of the Grid view has as many comics as the two make; else it has 12. In Settings, these two are saved as soon as they are picked.
 
-`touchpad_scroll_speed` (0.5 to 4, 1.6 by default, or 1 on macOS) is how fast a touchpad scrolls. It is only in the file, which is read when baxter starts. The wheel of a mouse stays as it is. On Windows and X11 touchpads count as one.
+`touchpad_scroll_speed` (0.5 to 4, 1.6 by default, or 1 on macOS) is how fast a touchpad scrolls. In Settings, under Appearance, it is tried out at once and kept once saved. The wheel of a mouse stays as it is. On Windows and X11 touchpads count as one.
 
 `convert_cbr` needs `unrar`, `7z` or `bsdtar`. RustComic's [CONFIGURATION.md](https://github.com/BorNaja/RustComic/blob/main/CONFIGURATION.md) describes the shared settings.
 

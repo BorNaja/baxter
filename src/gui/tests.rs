@@ -360,6 +360,18 @@ fn the_limits_of_the_grid_are_saved_and_used_at_once() {
 }
 
 #[test]
+fn the_touchpad_speed_is_tried_out_before_it_is_saved() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { touchpad_scroll_speed: 1.5, ..AppConfig::default() });
+    edit(&mut a, Edit::TouchpadSpeed(2.300_000_000_4));
+    assert_eq!((a.settings.touchpad_speed(), a.config.touchpad_scroll_speed, a.settings.can_save()), (2.3, 1.5, true));
+    edit(&mut a, Edit::Discard);
+    assert_eq!((a.settings.touchpad_speed(), a.settings.is_dirty()), (1.5, false));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn failed_and_cancelled_downloads_are_retried_once_stopped() {
     use DownloadStatus::{Cancelled, Downloading, Failed};
     let dir = temp_dir();
