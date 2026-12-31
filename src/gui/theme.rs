@@ -599,6 +599,12 @@ pub fn count(running: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// How many mistakes there are in what a label names
+pub fn mistakes(theme: &Theme) -> container::Style {
+    let p = colors(theme);
+    container::Style::default().background(p.error_bar).color(p.on_error_bar).border(outline(p.danger))
+}
+
 pub fn error_bar(theme: &Theme) -> container::Style {
     let p = colors(theme);
     container::Style::default().background(p.error_bar).color(p.on_error_bar)

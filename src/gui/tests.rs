@@ -5,7 +5,7 @@ use super::downloads::events;
 use super::keys::{self, Shortcut};
 use super::marquee::Drag;
 use super::peek::{Book, Page, Turn, Viewer};
-use super::settings::{Edit, Field, NOTIFY, look};
+use super::settings::{Edit, Field, NOTIFY, Section, look};
 use super::state::{Action, App, Message, Setup, View};
 use super::storage::{Item, Target};
 use super::theme;
@@ -915,6 +915,45 @@ fn edits_wait_for_save_and_can_be_taken_back() {
     edit(&mut a, Edit::Discard);
     assert!(!a.settings.is_dirty() && a.settings.errors.is_empty());
     assert!(a.config == before && !dir.join("config.toml").exists());
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn another_section_keeps_the_edits_and_takes_back_the_question() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { comicvine_api_key: "key".into(), ..AppConfig::default() });
+    act(&mut a, Action::Show(View::Settings));
+    assert_eq!(a.section, Section::Downloads);
+    type_in(&mut a, Field::Concurrent, "9");
+    edit(&mut a, Edit::Set(|c| c.convert_cbr = true));
+    edit(&mut a, Edit::Theme(ThemeName::Nord));
+    act(&mut a, Action::Section(Section::Data));
+    for target in [Target::One(Item::Settings), Target::One(Item::History), Target::All] {
+        ask(&mut a, target);
+        act(&mut a, Action::Section(Section::Integrations));
+        assert_eq!((a.section, a.storage.asking), (Section::Integrations, None));
+        // The answer to a question that is gone
+        act(&mut a, Action::Section(Section::Data));
+        edit(&mut a, Edit::Clear(target));
+        ask(&mut a, target);
+        press(&mut a, Modifiers::empty(), ESCAPE);
+        assert_eq!((a.section, a.storage.asking), (Section::Data, None));
+    }
+    // Neither what is wrong nor what is right was lost, also after another view
+    act(&mut a, Action::Show(View::Browse));
+    act(&mut a, Action::Show(View::Settings));
+    assert_eq!((a.section, wrong(&a), a.settings.theme()), (Section::Data, vec![Field::Concurrent], ThemeName::Nord));
+    assert!(a.settings.is_dirty() && !dir.join("config.toml").exists());
+    type_in(&mut a, Field::Concurrent, "3");
+
+    // Nor does it take back a save that waits for a look at the folders
+    let _ = a.update(Message::Action(Action::Settings(Edit::Save)));
+    let _ = a.update(Message::Action(Action::Section(Section::Appearance)));
+    look_at_folders(&mut a);
+    let saved = config::load(&dir.join("config.toml")).unwrap().unwrap();
+    assert_eq!((saved.max_concurrent_downloads, saved.convert_cbr, saved.theme), (3, true, ThemeName::Nord));
+    assert_eq!((a.section, a.settings.is_dirty()), (Section::Appearance, false));
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -6,7 +6,7 @@ use super::downloads::{Active, Found, Recovery, SHUTDOWN_TIMEOUT};
 use super::keys::Shortcut;
 use super::marquee::Drag;
 use super::peek::{self, Fit, Turn, Viewer, Zoom};
-use super::settings::{Edit, Field, Folders, SettingsForm};
+use super::settings::{Edit, Field, Folders, Section, SettingsForm};
 use super::storage::{Item, Storage};
 use super::theme;
 use crate::archive::Extractor;
@@ -130,6 +130,8 @@ pub enum Action {
     Fit(Fit),
     Zoom(Zoom),
     Settings(Edit),
+    /// Show another part of the settings
+    Section(Section),
     /// Show a folder that a setting names, or the one of the settings
     OpenFolder(PathBuf),
     /// Answers to whether to close while something still runs
@@ -259,6 +261,8 @@ pub struct App {
     pub config_path: Option<PathBuf>,
     /// The settings as they are being edited
     pub settings: SettingsForm,
+    /// The part of them that is shown
+    pub section: Section,
     pub folders: Folders,
     pub storage: Storage,
     /// What the desktop prefers, as far as it is known
@@ -335,6 +339,7 @@ impl App {
             vine: vine.enabled(&config),
             comicvine: vine,
             settings: SettingsForm::new(&config),
+            section: Section::Downloads,
             folders: Folders::default(),
             storage: Storage::default(),
             config_path,
@@ -592,6 +597,7 @@ impl App {
                 let task = self.edit_settings(edit);
                 return Task::batch([task, self.limit_grid()]);
             }
+            Action::Section(section) => return self.show_section(section),
             Action::OpenFolder(folder) => {
                 return Task::future(async move { Message::Opened(process::open_folder(folder).await) });
             }

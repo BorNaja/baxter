@@ -1,7 +1,7 @@
 //! The part of the settings that says what baxter stores, and clears it. Each is asked about
 //! first, and looked at in the background: a drive that sleeps must not hold up the window.
 
-use super::settings::{Edit, Field, SettingsForm, card_with, typed};
+use super::settings::{Edit, Field, GAP, SettingsForm, card_with, typed};
 use super::state::{Action, App, Message};
 use super::theme;
 use crate::config::{self, AppConfig};
@@ -325,7 +325,7 @@ pub fn view<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
         true => answers(Target::All),
         false => act("Clear all", theme::destructive, app.any_stored().then_some(Edit::AskClear(Target::All))),
     };
-    let title = text("Data & Storage").size(16).line_height(LABEL).style(theme::accent).width(Fill);
+    let title = text("Stored by baxter").size(16).line_height(LABEL).style(theme::accent).width(Fill);
     let question = asked.then(|| text(QUESTION).size(12).style(theme::danger));
     let header = Snapped(row![title, button].spacing(8).align_y(Center).into());
     let header = column![Element::new(header)].push(question).spacing(8);
@@ -336,9 +336,9 @@ pub fn view<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
         path(config::short(&app.config.output_path())),
     ];
     let limit = typed(form, Field::CoverCache, "Cover cache limit", "Most space for covers on disk, in MiB; 0 keeps none", "");
-    let reset = container(stored(app, Item::Settings)).padding(12).width(Fill).style(theme::danger_zone);
+    let reset = container(stored(app, Item::Settings)).padding(18).width(Fill).style(theme::danger_zone);
     let lines = [comics.spacing(3).into(), limit].into_iter().chain(Item::swept().map(|item| stored(app, item)));
-    card_with(header.into(), lines.chain([reset.into()]))
+    column![card_with(header.into(), lines), reset].spacing(GAP).into()
 }
 
 fn path<'a>(path: String) -> Element<'a, Action> {

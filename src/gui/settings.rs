@@ -8,8 +8,9 @@ use super::{browse, focus, theme};
 use crate::archive::Extractor;
 use crate::config::{self, AppConfig, Kept, NotifyMode, PageFormat, ThemeName, ViewMode};
 use crate::{download, notify, rsync};
+use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::{button, column, container, grid, pick_list, responsive, row, scrollable, space, text, text_input, toggler};
-use iced::{Center, Element, Fill, Font, Shrink, Task, system};
+use iced::{Center, Element, Fill, Font, Shrink, Task, padding, system};
 use reqwest::Url;
 use std::fmt::{self, Display};
 use std::ops::RangeInclusive;
@@ -24,10 +25,12 @@ const NOTE_TIME: Duration = Duration::from_secs(4);
 const LOOK_TIME: Duration = Duration::from_secs(5);
 /// 1 TiB
 const MAX_COVER_CACHE_MB: u64 = 1024 * 1024;
-/// From this width on, the cards are in two columns
-const WIDE: f32 = 960.0;
+/// Below this width, the bar at the bottom has no room for all, as in Browse
+const NARROW: f32 = 960.0;
+/// The most width of the cards
+const COLUMN: f32 = 760.0;
 /// Between two cards
-const GAP: f32 = 14.0;
+pub(super) const GAP: f32 = 14.0;
 /// The comic that the preview is about, what ComicVine would say of its series, and how a server
 /// may name it: as an archive of its own, and as a zip of pages
 const SAMPLE: (&str, (&str, u32), [&str; 2]) = (
@@ -35,6 +38,28 @@ const SAMPLE: (&str, (&str, u32), [&str; 2]) = (
     ("Saga", 2012),
     ["Saga 001 (2012) (Digital) (Zone-Empire).cbr", "Saga 001 (2012) (Digital) (Zone-Empire).zip"],
 );
+
+/// A part of the settings, of which one is shown
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Section {
+    Downloads,
+    Appearance,
+    Integrations,
+    Data,
+}
+
+impl Section {
+    const ALL: [Self; 4] = [Self::Downloads, Self::Appearance, Self::Integrations, Self::Data];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Downloads => "Downloads",
+            Self::Appearance => "Appearance",
+            Self::Integrations => "Integrations",
+            Self::Data => "Data & Storage",
+        }
+    }
+}
 
 /// A setting that is typed
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -76,6 +101,16 @@ impl Field {
 
     /// Those that name a folder, if what is typed is one of this machine
     const FOLDERS: [Self; 3] = [Self::OutputDir, Self::StagingDir, Self::Destination];
+
+    /// Where it is shown
+    fn section(self) -> Section {
+        match self {
+            Self::OutputDir | Self::StagingDir | Self::Concurrent | Self::Dimension | Self::Quality => Section::Downloads,
+            Self::Year | Self::MinIssue | Self::MaxIssue => Section::Appearance,
+            Self::VineKey | Self::KomgaUrl | Self::KomgaKey | Self::Destination | Self::ExtraArgs => Section::Integrations,
+            Self::CoverCache => Section::Data,
+        }
+    }
 
     /// Whether it is short, and so typed beside its label
     fn is_number(self) -> bool {
@@ -514,20 +549,29 @@ impl App {
     }
 }
 
+impl App {
+    /// Show this part of the settings. What was edited stays, also in the others.
+    pub fn show_section(&mut self, section: Section) -> Task<Message> {
+        self.settings.leave();
+        self.storage.asking = None;
+        self.section = section;
+        operation::scroll_to(focus::SETTINGS, AbsoluteOffset { x: 0.0, y: 0.0 })
+    }
+}
+
 pub fn view(app: &App) -> Element<'_, Action> {
     responsive(|size| {
         let form = &app.settings;
-        let (downloads, appearance) = (downloads(app, form), appearance(app, form));
-        let (integrations, data) = (integrations(form, app.has_rsync), storage::view(app, form));
-        let (cards, most) = if size.width < WIDE {
-            (column![downloads, appearance, integrations, data], 920)
-        } else {
-            // About as high as each other. Tab goes down the left one, then down the right one.
-            let left = column![downloads, data].spacing(GAP);
-            let right = column![appearance, integrations].spacing(GAP);
-            (column![row![left, right].spacing(GAP)], 1400)
+        let cards = match app.section {
+            Section::Downloads => downloads(app, form),
+            Section::Appearance => appearance(app, form),
+            Section::Integrations => integrations(form, app.has_rsync),
+            Section::Data => storage::view(app, form),
         };
-        let cards = container(cards.spacing(GAP).max_width(most)).center_x(Fill).padding([14, 20]);
+        // As wide as the cards, so that both start at the same edge
+        let centered = |content| container(container(content).max_width(COLUMN)).center_x(Fill);
+        let tabs = centered(sections(app.section, form)).padding([12, 20]);
+        let cards = centered(cards).padding(padding::horizontal(20).bottom(14));
         let cards = scrollable(cards).id(focus::SETTINGS).width(Fill).height(Fill);
         // Always there, as the cards would lose their scroll position if they changed places
         let note = match &form.note {
@@ -535,9 +579,21 @@ pub fn view(app: &App) -> Element<'_, Action> {
             Some((_, Err(why))) => container(text(why).size(14)).padding([8, 20]).style(theme::error_bar),
             None => container(space()),
         };
-        column![cards, note.width(Fill), status(app, size.width < WIDE)].into()
+        column![tabs, cards, note.width(Fill), status(app, size.width < NARROW)].into()
     })
     .into()
+}
+
+/// The parts of the settings, like the feeds of Browse. Those with a mistake are marked, as it
+/// keeps all from being saved.
+fn sections(shown: Section, form: &SettingsForm) -> Element<'_, Action> {
+    let tabs = Section::ALL.map(|section| {
+        let wrong = form.errors.iter().filter(|(field, _)| field.section() == section).count();
+        let mark = (wrong > 0).then(|| container(text(wrong).size(12)).padding([1, 7]).style(theme::mistakes));
+        let label = row![text(section.label()).size(14)].push(mark).spacing(7).align_y(Center);
+        button(label).padding([6, 12]).style(theme::tab(section == shown)).on_press(Action::Section(section)).into()
+    });
+    row(tabs).spacing(4).width(Fill).into()
 }
 
 /// The version, whether all is saved, and what to do if not. It is like the one of Browse.
@@ -585,16 +641,26 @@ fn downloads<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
         true => "Save to Title (Year); goes before the next one",
         false => "Save to Title (Year). Does nothing until ComicVine is on, with a key",
     };
-    card(
-        "Downloads & Pipeline",
+    let notifications = || {
+        choice(
+            "Notifications",
+            "Say when downloads are done",
+            NOTIFY.map(|(label, mode, pick)| (label, mode == draft.notifications.then_some(draft.notify_mode), pick)),
+        )
+    };
+    let folders = card(
+        "Folders",
         [
             typed(form, Field::OutputDir, "Download directory", "Blank is ~/Downloads/Comics", ""),
+            typed(form, Field::StagingDir, "Staging directory", "Blank is in the cache directory", ""),
             switch("Local staging", "Work in the staging directory, then move the result", draft.use_local_staging, |c| {
                 c.use_local_staging ^= true;
             }),
-            typed(form, Field::StagingDir, "Staging directory", "Blank is in the cache directory", ""),
-            typed(form, Field::Concurrent, "Parallel downloads", "From 1 to 5; the others wait", ""),
-            section("Names & folders"),
+        ],
+    );
+    let pipeline = card(
+        "Pipeline",
+        [
             switch("Clean file names", "Remove release tags such as (Digital)", draft.clean_filenames, |c| {
                 c.clean_filenames ^= true
             }),
@@ -607,7 +673,11 @@ fn downloads<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
                 c.group_by_series ^= true;
             }),
             preview(&form.whole, app.extractor, has_vine),
-            section("Checks & pages"),
+        ],
+    );
+    let checks = card(
+        "Checks & pages",
+        [
             switch(
                 "Verify archives",
                 "Decode every page. A bad comic fails, or is named if others of its pack are good",
@@ -619,7 +689,20 @@ fn downloads<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
             }),
             optimize(form),
         ],
-    )
+    );
+    let queue = card(
+        "Queue",
+        [typed(form, Field::Concurrent, "Parallel downloads", "From 1 to 5; the others wait", "")]
+            .into_iter()
+            .chain(notify::SUPPORTED.then(notifications))
+            .chain([switch(
+                "Confirm before closing",
+                "Ask before closing during active downloads or sync",
+                draft.confirm_close_active,
+                |c| c.confirm_close_active ^= true,
+            )]),
+    );
+    column![folders, pipeline, checks, queue].spacing(GAP).into()
 }
 
 fn optimize(form: &SettingsForm) -> Element<'_, Action> {
@@ -665,28 +748,16 @@ fn appearance<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
         let pick = Action::Settings(Edit::Theme(name));
         button(swatch).width(Fill).padding([9, 10]).style(theme::card(false, name == draft.theme)).on_press(pick).into()
     });
-    let notifications = || {
-        choice(
-            "Notifications",
-            "Say when downloads are done",
-            NOTIFY.map(|(label, mode, pick)| (label, mode == draft.notifications.then_some(draft.notify_mode), pick)),
-        )
-    };
-    card(
-        "Appearance",
+    let themes = card(
+        "Theme",
         [
             text("Shown at once, kept once saved. System follows the desktop").size(12).style(theme::muted).into(),
-            grid(swatches).columns(3).spacing(8).height(Shrink).into(),
-            section("Browse"),
-            choice(
-                "Default view",
-                "How results are shown at first",
-                [
-                    ("Scroll", draft.view == ViewMode::Scroll, |c| c.view = ViewMode::Scroll),
-                    ("Grid", draft.view == ViewMode::Grid, |c| c.view = ViewMode::Grid),
-                    ("List", draft.view == ViewMode::List, |c| c.view = ViewMode::List),
-                ],
-            ),
+            grid(swatches).columns(4).spacing(8).height(Shrink).into(),
+        ],
+    );
+    let covers = card(
+        "Browse grid",
+        [
             limit(
                 "Max columns",
                 "Of covers. Auto fills the width. Saved at once",
@@ -701,20 +772,26 @@ fn appearance<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
                 draft.grid_visible_rows,
                 Edit::Rows,
             ),
+        ],
+    );
+    let start = card(
+        "Browse at the start",
+        [
+            choice(
+                "Default view",
+                "How results are shown at first",
+                [
+                    ("Scroll", draft.view == ViewMode::Scroll, |c| c.view = ViewMode::Scroll),
+                    ("Grid", draft.view == ViewMode::Grid, |c| c.view = ViewMode::Grid),
+                    ("List", draft.view == ViewMode::List, |c| c.view = ViewMode::List),
+                ],
+            ),
             typed(form, Field::Year, "Filter: from year", "Only comics from this year on", "Any"),
             typed(form, Field::MinIssue, "Filter: lowest issue", "Only issues from this number on", "Any"),
             typed(form, Field::MaxIssue, "Filter: highest issue", "Only issues up to this number", "Any"),
-            section("Notices"),
-        ]
-        .into_iter()
-        .chain(notify::SUPPORTED.then(notifications))
-        .chain([switch(
-            "Confirm before closing",
-            "Ask before closing during active downloads or sync",
-            draft.confirm_close_active,
-            |c| c.confirm_close_active ^= true,
-        )]),
-    )
+        ],
+    );
+    column![themes, covers, start].spacing(GAP).into()
 }
 
 fn integrations(form: &SettingsForm, has_rsync: bool) -> Element<'_, Action> {
@@ -723,25 +800,26 @@ fn integrations(form: &SettingsForm, has_rsync: bool) -> Element<'_, Action> {
         true => "Where Sync sends downloads; blank is off",
         false => "Needs rsync, which was not found when baxter started",
     };
-    let saved = container(text("Saved in config.toml").size(11)).padding([1, 7]).style(theme::count(false));
-    let komga = column![
-        row![text("Komga").size(14).width(Fill), saved].spacing(8).align_y(Center),
-        typed(form, Field::KomgaUrl, "Address", "Its books are marked as owned. Needs a key too", "http://nas:25600"),
-        typed(form, Field::KomgaKey, "API key", "From the account settings of Komga", ""),
-    ];
-    let key = "Saved in config.toml. Blank uses COMICVINE_API_KEY from the environment";
-    card(
-        "Integrations",
+    let vine = card_with(
+        in_file("ComicVine"),
         [
-            switch("ComicVine", "Experimental: look comics up. Needs an API key", draft.comicvine_enabled, |c| {
-                c.comicvine_enabled ^= true;
-            }),
-            typed(form, Field::VineKey, "ComicVine API key", key, ""),
+            switch("Look comics up", "Experimental. Needs an API key", draft.comicvine_enabled, |c| c.comicvine_enabled ^= true),
+            typed(form, Field::VineKey, "API key", "Blank uses COMICVINE_API_KEY from the environment", ""),
             switch("Embed ComicInfo.xml", "Tag .cbz files that have none. Needs ComicVine", draft.embed_comicinfo_xml, |c| {
                 c.embed_comicinfo_xml ^= true;
             }),
-            container(komga.spacing(14)).padding(12).width(Fill).style(theme::group).into(),
-            section("Rsync"),
+        ],
+    );
+    let komga = card_with(
+        in_file("Komga"),
+        [
+            typed(form, Field::KomgaUrl, "Address", "Its books are marked as owned. Needs a key too", "http://nas:25600"),
+            typed(form, Field::KomgaKey, "API key", "From the account settings of Komga", ""),
+        ],
+    );
+    let rsync = card(
+        "Rsync",
+        [
             typed(form, Field::Destination, "Destination", destination, "host:path or /directory"),
             switch("Sync by itself", "Send each download as it completes", draft.rsync_auto_sync, |c| c.rsync_auto_sync ^= true),
             line(
@@ -754,7 +832,14 @@ fn integrations(form: &SettingsForm, has_rsync: bool) -> Element<'_, Action> {
             ),
             typed(form, Field::ExtraArgs, "Extra arguments", "For rsync, quoted as for a shell", "--bwlimit=2000"),
         ],
-    )
+    );
+    column![vine, komga, rsync].spacing(GAP).into()
+}
+
+/// The title of a card whose key is written to the file
+fn in_file<'a>(title: &'a str) -> Element<'a, Action> {
+    let saved = container(text("Saved in config.toml").size(11)).padding([1, 7]).style(theme::count(false));
+    row![text(title).size(16).style(theme::accent).width(Fill), saved].spacing(8).align_y(Center).into()
 }
 
 fn card<'a>(title: &'a str, lines: impl IntoIterator<Item = Element<'a, Action>>) -> Element<'a, Action> {
@@ -767,11 +852,6 @@ pub(super) fn card_with<'a>(
     lines: impl IntoIterator<Item = Element<'a, Action>>,
 ) -> Element<'a, Action> {
     container(column![header, column(lines).spacing(16)].spacing(16)).padding(18).width(Fill).style(theme::panel).into()
-}
-
-/// Starts a part of a card
-fn section<'a>(label: &'a str) -> Element<'a, Action> {
-    column![theme::line(), text(label).size(13).style(theme::accent)].spacing(12).into()
 }
 
 fn about<'a>(label: &'a str, hint: &'a str, ink: theme::Ink) -> Element<'a, Action> {
