@@ -25,6 +25,8 @@ pub struct AppConfig {
     pub use_local_staging: bool,
     /// How many comics download at once
     pub max_concurrent_downloads: usize,
+    /// How fast all downloads together may be, in KiB per second; 0 is no limit
+    pub speed_limit_kib: u64,
     /// Decode every page of a downloaded `.cbz`, check that a `.cbr` or `.cb7` is
     /// whole, and fail the download on a bad one, or on a pack of only such. Off, a comic archive is still
     /// renamed after its contents, but a damaged or unknown one is kept.
@@ -94,6 +96,7 @@ impl Default for AppConfig {
             organize_series_folders: true,
             use_local_staging: true,
             max_concurrent_downloads: 2,
+            speed_limit_kib: 0,
             verify_archives: true,
             strip_junk_files: true,
             optimize_images: false,
@@ -291,6 +294,11 @@ impl AppConfig {
     }
 
     /// The page size limit, within bounds whatever the file says
+    /// In bytes per second; 0 is no limit
+    pub fn speed_limit(&self) -> u64 {
+        self.speed_limit_kib.saturating_mul(1024)
+    }
+
     pub fn max_dimension(&self) -> u32 {
         self.optimize_max_dimension.clamp(MIN_DIMENSION, MAX_DIMENSION)
     }
@@ -598,6 +606,7 @@ pub mod tests {
             organize_series_folders: false,
             use_local_staging: false,
             max_concurrent_downloads: 4,
+            speed_limit_kib: 512,
             verify_archives: false,
             strip_junk_files: false,
             optimize_images: true,

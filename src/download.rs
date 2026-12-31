@@ -18,9 +18,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 const USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -31,7 +32,8 @@ const SITE_REFERER: &str = "https://getcomics.org/";
 const COMIC_EXTENSIONS: [&str; 6] = ["cb7", "cbr", "cbz", "pdf", "zip", "rar"];
 /// How many leading bytes are kept to detect HTML
 const SNIFF_LEN: usize = 512;
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// Each report draws the window anew
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// Progress is reported this often while nothing comes in, so that a stall shows
 const IDLE_INTERVAL: Duration = Duration::from_secs(1);
 /// How much may be written before it is made sure that it is on disk
@@ -42,6 +44,8 @@ const RATE_WINDOW: f64 = 4.0;
 const RATE_WARM_UP: Duration = Duration::from_secs(2);
 /// Without data for this long, a download has no speed
 const STALLED: Duration = Duration::from_secs(3);
+/// How many lines the log of a download has at most
+const MAX_LOG: usize = 100;
 /// A longer time left is no estimate
 const MAX_ETA: f64 = 24.0 * 60.0 * 60.0;
 
@@ -78,6 +82,49 @@ impl std::fmt::Display for DownloadStatus {
     }
 }
 
+/// What is done to a download once all of it is there, in this order. Not every download
+/// needs all of them.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub enum Step {
+    /// Unpacking or converting it to a `.cbz`
+    Packing,
+    /// Stripping junk, making pages smaller and checking them
+    Checking,
+    /// Writing `ComicInfo.xml`
+    Tagging,
+    /// Out of staging, to where it is to be
+    Moving,
+}
+
+/// How much all downloads that share it may take in, together
+#[derive(Debug, Default)]
+pub struct SpeedLimit {
+    /// In bytes per second; 0 is no limit
+    rate: AtomicU64,
+    /// When what was taken in so far is paid off
+    free: Mutex<Option<Instant>>,
+}
+
+impl SpeedLimit {
+    /// Also for downloads that run
+    pub fn set(&self, rate: u64) {
+        self.rate.store(rate, Ordering::Relaxed);
+        *self.free.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// How long to wait after `bytes` came in `now`
+    fn take(&self, bytes: usize, now: Instant) -> Duration {
+        let rate = self.rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return Duration::ZERO;
+        }
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        let until = free.map_or(now, |free| free.max(now)) + Duration::from_secs_f64(bytes as f64 / rate as f64);
+        *free = Some(until);
+        until - now
+    }
+}
+
 /// The settings a download was queued with; later changes do not reach it
 #[derive(Debug, Clone, Default)]
 pub struct DownloadOptions {
@@ -100,6 +147,7 @@ pub struct DownloadOptions {
     /// Set when the app quits or the user pauses it: a cancelled download then leaves its
     /// partial file
     pub keep_partial: Arc<AtomicBool>,
+    pub limit: Arc<SpeedLimit>,
 }
 
 impl DownloadOptions {
@@ -315,6 +363,12 @@ pub struct DownloadTask {
     pub sync: SyncState,
     pub options: DownloadOptions,
     pub meta: Metadata,
+    /// The address of its cover
+    pub cover: Option<String>,
+    /// What is done to it now that all of it is there
+    pub step: Option<Step>,
+    /// What happened to it in this session, and when
+    pub log: Vec<(Instant, String)>,
 }
 
 impl DownloadTask {
@@ -335,6 +389,9 @@ impl DownloadTask {
             sync: SyncState::None,
             options: DownloadOptions::default(),
             meta: Metadata::default(),
+            cover: None,
+            step: None,
+            log: Vec::new(),
         }
     }
 
@@ -345,6 +402,10 @@ impl DownloadTask {
         task
     }
 
+    pub fn with_cover(self, cover: Option<String>) -> Self {
+        Self { cover, ..self }
+    }
+
     /// Take in what the running download reports. Returns whether it went well, once
     /// it ended by itself.
     pub fn apply(&mut self, event: DownloadEvent) -> Option<bool> {
@@ -353,6 +414,13 @@ impl DownloadTask {
 
     fn apply_at(&mut self, event: DownloadEvent, now: Instant) -> Option<bool> {
         let mut ended = None;
+        if let Some(line) = self.log_line(&event) {
+            // Not for ever, if it is tried again and again
+            if self.log.len() >= MAX_LOG {
+                self.log.remove(0);
+            }
+            self.log.push((now, line));
+        }
         match (&event, &mut self.rate) {
             (DownloadEvent::Progress { downloaded, .. }, Some(rate)) => rate.add(now, *downloaded),
             (DownloadEvent::Started { offset, .. }, rate) => *rate = Some(Rate::new(now, *offset)),
@@ -380,6 +448,7 @@ impl DownloadTask {
                     }
                     self.bytes_downloaded = 0;
                     self.total_bytes = 0;
+                    self.step = None;
                 }
                 if let MirrorState::Failed(reason) = &state {
                     let next = self.mirrors.iter().skip(index + 1).find(|(_, s)| *s == MirrorState::Untried);
@@ -403,6 +472,7 @@ impl DownloadTask {
             DownloadEvent::Matched(found) => {
                 self.meta = Metadata { issue_id: found.issue_id.or(self.meta.issue_id), ..found };
             }
+            DownloadEvent::Step(step) => self.step = Some(step),
             DownloadEvent::Extracting { size } => {
                 // It may have been cancelled while this was on its way
                 if self.status == DownloadStatus::Downloading {
@@ -465,6 +535,38 @@ impl DownloadTask {
             }
         }
         ended
+    }
+
+    /// What the log says of an event, unless it is only progress
+    fn log_line(&self, event: &DownloadEvent) -> Option<String> {
+        let label = |index: usize| self.mirrors.get(index).map_or("a mirror", |(m, _)| m.label.as_str());
+        Some(match event {
+            DownloadEvent::Progress { .. }
+            | DownloadEvent::Mirror { state: MirrorState::Untried | MirrorState::External, .. } => {
+                return None;
+            }
+            DownloadEvent::Mirrors(mirrors) => format!("Mirrors found: {}", mirrors.len()),
+            DownloadEvent::Mirror { index, state: MirrorState::Trying } => format!("Trying {}", label(*index)),
+            DownloadEvent::Mirror { index, state: MirrorState::Succeeded } => format!("{} worked", label(*index)),
+            DownloadEvent::Mirror { index, state: MirrorState::Failed(why) } => format!("{} failed: {why}", label(*index)),
+            DownloadEvent::Started { resume, offset } if *offset == resume.total && *offset > 0 => {
+                format!("All {} are there", size(*offset))
+            }
+            DownloadEvent::Started { offset: 0, .. } => "Transfer started".into(),
+            DownloadEvent::Started { offset, .. } => format!("Transfer goes on from {}", size(*offset)),
+            DownloadEvent::Matched(found) => format!("ComicVine: {}", found.series.as_deref().unwrap_or("found")),
+            DownloadEvent::Extracting { size: bytes } => format!("Downloaded {}", size(*bytes)),
+            DownloadEvent::Step(Step::Packing) => "Preparing the archive".into(),
+            DownloadEvent::Step(Step::Checking) => "Checking the pages".into(),
+            DownloadEvent::Step(Step::Tagging) => "Writing ComicInfo.xml".into(),
+            DownloadEvent::Step(Step::Moving) => "Moving it to its folder".into(),
+            DownloadEvent::Finished(Ok(Outcome::Saved(saved))) => format!("Saved to {}", config::short(&saved.folder)),
+            DownloadEvent::Finished(Ok(Outcome::LinksSaved(_))) => "Saved links for a browser".into(),
+            DownloadEvent::Finished(Ok(Outcome::Choose(groups))) => format!("Books to choose from: {}", groups.len()),
+            DownloadEvent::Finished(Ok(Outcome::Cancelled)) if self.status == DownloadStatus::Paused => "Paused".into(),
+            DownloadEvent::Finished(Ok(Outcome::Cancelled)) => "Cancelled".into(),
+            DownloadEvent::Finished(Err(e)) => format!("Failed: {e:#}"),
+        })
     }
 
     /// Once the partial file is gone, its directory is not ours to remove either: it may
@@ -546,6 +648,8 @@ pub enum DownloadEvent {
     Extracting {
         size: u64,
     },
+    /// What is now done to it
+    Step(Step),
     Finished(Result<Outcome>),
 }
 
@@ -1055,7 +1159,7 @@ async fn try_mirror(
     let total = if whole { offset } else { response.content_length().map_or(0, |length| offset + length) };
     let from = Resume { part: temp_path.clone(), url: url.into(), total };
     report(DownloadEvent::Started { resume: from.clone(), offset });
-    let written = match write_body(response, &temp_path, offset, cancel, report).await {
+    let written = match write_body(response, &temp_path, offset, &options.limit, cancel, report).await {
         Ok(Some(size)) => tokio::fs::rename(&temp_path, &dest).await.map(|()| Some(size)).context("Failed to finalize download"),
         stopped => stopped,
     };
@@ -1118,7 +1222,7 @@ async fn try_mirror(
             if checked || (config.auto_unzip && archive::is_zip(&dest)) || (config.convert_cbr && is_cbr) {
                 report(DownloadEvent::Extracting { size });
             }
-            match place(dest, title, options, staging, xml, cancel).await? {
+            match place(dest, title, options, staging, xml, cancel, report).await? {
                 Ok(archive::Placed { folder, extracted, note, files, .. }) => {
                     let paths = files.iter().map(|f| folder.join(f)).collect();
                     let note = note.or(warning);
@@ -1149,6 +1253,7 @@ async fn place(
     staging: Staging,
     xml: Option<String>,
     cancel: &mut oneshot::Receiver<()>,
+    report: &(impl Fn(DownloadEvent) + Sync),
 ) -> Result<Result<archive::Placed, archive::Failure>> {
     let config = &options.config;
     let rules = Rules {
@@ -1164,21 +1269,20 @@ async fn place(
     let config = config.clone();
     let cancelled = Arc::new(AtomicBool::new(is_cancelled(cancel)));
     let flag = cancelled.clone();
+    let (steps, mut taken) = mpsc::unbounded_channel();
     let mut task = tokio::task::spawn_blocking(move || {
         let is_cancelled = || flag.load(Ordering::Relaxed);
-        put_away(&file, &config, (&folder, &stem), rules, staging, xml.as_deref(), is_cancelled)
+        // Fails only if nobody waits for the download any more
+        let step = |step| _ = steps.send(step);
+        put_away(&file, &config, (&folder, &stem), rules, staging, xml.as_deref(), is_cancelled, step)
     });
-    // Once cancelled, `cancel` must not be polled again
-    let placed = if cancelled.load(Ordering::Relaxed) {
-        task.await
-    } else {
+    let placed = loop {
         tokio::select! {
             biased;
-            _ = &mut *cancel => {
-                cancelled.store(true, Ordering::Relaxed);
-                task.await
-            }
-            placed = &mut task => placed,
+            // Once cancelled, `cancel` must not be polled again
+            _ = &mut *cancel, if !cancelled.load(Ordering::Relaxed) => cancelled.store(true, Ordering::Relaxed),
+            Some(step) = taken.recv() => report(DownloadEvent::Step(step)),
+            placed = &mut task => break placed,
         }
     };
     Ok(match placed.context("Unpacking crashed")? {
@@ -1192,6 +1296,7 @@ async fn place(
 /// the output directory itself if `folder` is empty, by way of `staging`. A
 /// download that cannot be placed is kept, and the error says where. The original
 /// stays whole until all is done, the move out of staging too, for when the app quits meanwhile.
+#[allow(clippy::too_many_arguments)]
 fn put_away(
     file: &Path,
     config: &AppConfig,
@@ -1200,7 +1305,9 @@ fn put_away(
     mut staging: Staging,
     xml: Option<&str>,
     cancelled: impl Fn() -> bool,
+    step: impl Fn(Step),
 ) -> Result<archive::Placed, archive::Failure> {
+    step(Step::Packing);
     let output = config.output_path();
     let target = if folder.is_empty() { output.clone() } else { output.join(folder) };
     // In staging always a folder of its own: the staging directory itself is private
@@ -1214,6 +1321,9 @@ fn put_away(
         .and_then(|()| archive::place(file, &staging.path.join(inner), stem, Rules { spare: Some(&part), ..rules }, &cancelled));
     // Checked and tagged while still in staging, which is removed if a check fails
     placed = placed.and_then(|mut placed| {
+        if placed.files.iter().any(|name| has_extension(name, &["cbz"])) {
+            step(Step::Checking);
+        }
         for name in &placed.files {
             if has_extension(name, &["cbz"]) && placed.damaged.iter().all(|(known, _)| known != name) {
                 let book = placed.folder.join(name);
@@ -1250,10 +1360,11 @@ fn put_away(
     }
     if let (Ok(placed), Some(xml)) = (&mut placed, xml) {
         let book = placed.book.as_ref().map(|name| placed.folder.join(name));
-        if let Some(book) = book.filter(|b| has_extension(b, &["cbz"]))
-            && let Err(e) = comicinfo::inject(&book, xml, Some(part.as_path()).filter(|part| !part.exists()))
-        {
-            placed.note = Some(format!("no ComicInfo.xml: {e:#}"));
+        if let Some(book) = book.filter(|b| has_extension(b, &["cbz"])) {
+            step(Step::Tagging);
+            if let Err(e) = comicinfo::inject(&book, xml, Some(part.as_path()).filter(|part| !part.exists())) {
+                placed.note = Some(format!("no ComicInfo.xml: {e:#}"));
+            }
         }
     }
     let kept = |path: &Path| format!("Kept {}", path.display());
@@ -1261,6 +1372,7 @@ fn put_away(
     let quitting = || quit.load(Ordering::Relaxed);
     match placed {
         Ok(placed) => {
+            step(Step::Moving);
             // A comic that nothing was changed in is itself the original. It may be at `part`
             // already, if it could not be tagged and then not be moved back either.
             let book = placed.book.as_ref().map(|name| placed.folder.join(name));
@@ -1458,6 +1570,7 @@ async fn write_body(
     response: Response,
     path: &Path,
     offset: u64,
+    limit: &SpeedLimit,
     cancel: &mut oneshot::Receiver<()>,
     report: &(impl Fn(DownloadEvent) + Sync),
 ) -> Result<Option<u64>> {
@@ -1522,6 +1635,16 @@ async fn write_body(
             if last_report.elapsed() >= PROGRESS_INTERVAL {
                 last_report = Instant::now();
                 report(DownloadEvent::Progress { downloaded, total });
+            }
+            let wait = limit.take(chunk.len(), Instant::now());
+            if !wait.is_zero() {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    _ = &mut *cancel => {
+                        sync_written(&mut file).await?;
+                        return Ok(None);
+                    }
+                }
             }
         }
         sync_written(&mut file).await?;
@@ -1629,7 +1752,74 @@ pub mod tests {
     use super::*;
     use crate::archive::tests::{files_in, zip_of};
     use std::net::SocketAddr;
-    use std::sync::Mutex;
+
+    #[test]
+    fn downloads_share_the_speed_limit() {
+        let (limit, now) = (SpeedLimit::default(), Instant::now());
+        assert_eq!(limit.take(1 << 30, now), Duration::ZERO);
+        limit.set(1000);
+        assert_eq!(limit.take(500, now), Duration::from_millis(500));
+        // Another download waits for the first one too
+        assert_eq!(limit.take(500, now), Duration::from_secs(1));
+        // What was not used is not saved up
+        assert_eq!(limit.take(500, now + Duration::from_secs(60)), Duration::from_millis(500));
+        limit.set(0);
+        assert_eq!(limit.take(500, now), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn a_limited_download_is_slow_and_can_be_cancelled() {
+        let dir = temp_dir();
+        let page = crate::cbz::tests::page(64, 64, image::ImageFormat::Jpeg);
+        let body = zip_of(&[("1.jpg", &page)]);
+        let options = into_dir(&dir);
+        options.limit.set(body.len() as u64 * 2);
+        let start = Instant::now();
+        assert!(matches!(download_with("a.cbz", &body, &options).await, Ok(Outcome::Saved(_))));
+        assert!(start.elapsed() >= Duration::from_millis(450), "{:?}", start.elapsed());
+
+        // It would take minutes. Quitting or a pause keeps what came in, unlike a cancel.
+        options.limit.set(1);
+        std::fs::remove_dir_all(&dir).unwrap();
+        for keep in [false, true] {
+            options.keep_partial.store(keep, Ordering::Relaxed);
+            let file = attachment("b.cbz", &body);
+            let base = serve_routes(&[("/", detail_page(&TWO_MIRRORS[..1]).into_bytes()), ("/one", file)], None).await.0;
+            let (cancel, cancelled) = oneshot::channel();
+            let client = http_client().unwrap();
+            let stop = async {
+                while !dir.exists() || files_in(&dir).iter().all(|(_, bytes)| bytes.is_empty()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                drop(cancel);
+            };
+            let run = async { tokio::join!(download_comic(&client, &base, "B", &options, cancelled, &|_| {}), stop).0 };
+            let ended = tokio::time::timeout(Duration::from_secs(5), run).await.expect("it did not stop");
+            assert!(matches!(ended, Ok(Outcome::Cancelled)));
+            let left = files_in(&dir);
+            assert_eq!(left.len(), usize::from(keep));
+            assert!(left.iter().all(|(name, bytes)| name.ends_with(".part") && !bytes.is_empty() && body.starts_with(bytes)));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_steps_after_the_transfer_are_reported_in_order() {
+        let dir = temp_dir();
+        let page = crate::cbz::tests::page(64, 64, image::ImageFormat::Jpeg);
+        let file = attachment("a.cbz", &zip_of(&[("1.jpg", &page)]));
+        let base = serve_routes(&[("/", detail_page(&TWO_MIRRORS[..1]).into_bytes()), ("/one", file)], None).await.0;
+        let steps = Mutex::new(Vec::new());
+        let report = |event| {
+            if let DownloadEvent::Step(step) = event {
+                steps.lock().unwrap().push(step);
+            }
+        };
+        let (_cancel, cancelled) = oneshot::channel();
+        download_comic(&http_client().unwrap(), &base, "A", &into_dir(&dir), cancelled, &report).await.unwrap();
+        assert_eq!(*steps.lock().unwrap(), [Step::Packing, Step::Checking, Step::Moving]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn sizes_have_few_digits() {
@@ -2251,6 +2441,32 @@ pub mod tests {
         }
     }
 
+    /// Once the work on the file has begun, a cancel may come too late, but nothing is lost
+    #[tokio::test]
+    async fn quitting_after_processing_began_loses_nothing() {
+        let page = crate::cbz::tests::page(64, 64, image::ImageFormat::Jpeg);
+        let body = zip_of(&[("1.jpg", &page)]);
+        let file = attachment("a.cbz", &body);
+        let (url, _) = serve_routes(&[("/", detail_page(&TWO_MIRRORS[..1]).into_bytes()), ("/one", file)], None).await;
+        for _ in 0..10 {
+            let dir = temp_dir();
+            let options = into_dir(&dir);
+            let (cancel, cancelled) = oneshot::channel();
+            let cancel = Mutex::new(Some(cancel));
+            let report = |event| {
+                if let DownloadEvent::Step(Step::Packing) = event {
+                    options.keep_partial.store(true, Ordering::Relaxed);
+                    drop(cancel.lock().unwrap().take());
+                }
+            };
+            let ended = download_comic(&http_client().unwrap(), &url, "A", &options, cancelled, &report).await.unwrap();
+            assert!(matches!(ended, Outcome::Cancelled | Outcome::Saved(_)), "{ended:?}");
+            let left = files_in(&dir);
+            assert!(left.len() == 1 && left[0].1 == body, "{ended:?}: {} files", left.len());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// As above, but only once the original has been replaced by what was made of it
     #[test]
     fn quitting_late_in_processing_keeps_the_original() {
@@ -2268,7 +2484,7 @@ pub mod tests {
                 let rules = Rules { unzip: true, convert_cbr: true, extractor: None, clean: true, verify: true, spare: None };
                 let seen = AtomicBool::new(false);
                 let cancelled = || seen.fetch_or(part.exists(), Ordering::Relaxed) || part.exists();
-                let result = put_away(&file, &options.config, ("a", "a"), rules, staging, None, cancelled);
+                let result = put_away(&file, &options.config, ("a", "a"), rules, staging, None, cancelled, |_| {});
                 assert!(matches!(result, Err(archive::Failure::Cancelled)), "{name}: {result:?}");
                 assert!(seen.into_inner(), "{name}");
                 if quit {
@@ -2365,7 +2581,7 @@ pub mod tests {
             seen.fetch_add(1, Ordering::Relaxed);
         };
         archive::tests::OTHER_DEVICE.set(Some((root.join("out"), Box::new(copied))));
-        let result = put_away(&file, &config, ("a", "a"), rules, staging, None, || false);
+        let result = put_away(&file, &config, ("a", "a"), rules, staging, None, || false, |_| {});
         archive::tests::OTHER_DEVICE.set(None);
         assert!(matches!(result, Err(archive::Failure::Local(_))), "{result:?}");
         assert_eq!(copies.load(Ordering::Relaxed), 1);
@@ -2408,7 +2624,7 @@ pub mod tests {
                     }
                 };
                 archive::tests::OTHER_DEVICE.set(Some((root.join("out"), Box::new(copied))));
-                let result = put_away(&file, &options.config, ("a", "a"), rules, staging, xml, || false);
+                let result = put_away(&file, &options.config, ("a", "a"), rules, staging, xml, || false, |_| {});
                 archive::tests::OTHER_DEVICE.set(None);
                 let comics = if name == "a.zip" { 2 } else { 1 };
                 let out = || files_in(&root.join("out"));

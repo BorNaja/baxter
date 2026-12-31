@@ -85,6 +85,8 @@ pub struct Entry {
     pub paused: bool,
     pub sync: SyncState,
     pub error: Option<String>,
+    /// The address of its cover
+    pub cover: Option<String>,
     pub created_at: u64,
     pub completed_at: Option<u64>,
     pub synced_at: Option<u64>,
@@ -128,6 +130,7 @@ impl Entry {
         self.total_bytes = partial.map_or(task.total_bytes, |r| r.total);
         self.sync.clone_from(&task.sync);
         self.error.clone_from(&task.error);
+        self.cover.clone_from(&task.cover);
         if self.state == State::Finished {
             self.completed_at.get_or_insert(now);
         }
@@ -164,6 +167,7 @@ impl Entry {
         task.total_bytes = self.total_bytes;
         task.sync = self.sync.clone();
         task.error.clone_from(&self.error);
+        task.cover.clone_from(&self.cover);
         task
     }
 
@@ -209,7 +213,7 @@ pub fn path() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("baxter/history.json"))
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
@@ -296,6 +300,15 @@ impl History {
             if let Some(entries) = entries {
                 download::sweep(&config, &entries);
             }
+        }
+    }
+
+    /// Let the downloads with these ids change places. Written with the next `record`.
+    pub fn swap(&mut self, a: u64, b: u64) {
+        let at = |id| self.entries.iter().position(|e| e.id == id);
+        if let (Some(a), Some(b)) = (at(a), at(b)) {
+            self.entries.swap(a, b);
+            self.unwritten = true;
         }
     }
 

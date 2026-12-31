@@ -735,6 +735,8 @@ impl App {
     /// Look up anew which comics are owned
     pub fn mark_owned(&mut self) {
         self.browse.owned = self.browse.comics.iter().map(|c| self.owned(&c.title, &c.page_url)).collect();
+        let finished = self.downloads.iter().filter(|t| t.is_finished());
+        self.dashboard.shelved = finished.filter_map(|t| Some((t.id, self.in_komga(&t.title)?.reason))).collect();
         let open = self.detail.as_ref().map(|d| self.owned(&d.comic.title, &d.comic.page_url));
         if let (Some(detail), Some(owned)) = (&mut self.detail, open) {
             detail.owned = owned;

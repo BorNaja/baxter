@@ -335,6 +335,11 @@ impl SettingsForm {
         }
     }
 
+    /// The picked speed limit in KiB per second, 0 for none
+    pub fn speed_limit(&self) -> u64 {
+        self.draft.speed_limit_kib
+    }
+
     /// The folders of this machine that are typed
     pub(super) fn folders(&self) -> Vec<(Field, String)> {
         let typed = Field::FOLDERS.map(|field| (field, self.typed[field as usize].trim().to_string()));
@@ -523,6 +528,30 @@ impl App {
                     self.tell_saved(kept, "Grid limits saved")
                 }
                 Err(why) => self.tell(Err(why)),
+            }
+        };
+        self.settings.check(&self.config);
+        told
+    }
+
+    /// Go on with this limit, and save it without what else was edited. If the file could not be read
+    /// or written, it is an unsaved change like any other.
+    pub fn save_speed_limit(&mut self, kib: u64) -> Task<Message> {
+        self.settings.draft.speed_limit_kib = kib;
+        self.speed_limit.set(self.settings.draft.speed_limit());
+        let config = AppConfig { speed_limit_kib: kib, ..self.config.clone() };
+        let told = if self.config_warning.is_some() || config == self.config {
+            Task::none()
+        } else {
+            match self.write_settings(&config) {
+                Ok(kept) => {
+                    self.config = config;
+                    self.tell_saved(kept, "Speed limit saved")
+                }
+                Err(why) => {
+                    self.error = Some(why);
+                    Task::none()
+                }
             }
         };
         self.settings.check(&self.config);

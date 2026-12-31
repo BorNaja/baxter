@@ -60,6 +60,7 @@ iced = { version = "0.14", default-features = false, features = [
     "wgpu",
     "x11",
 ] }
+fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
 
 # The icon and the details of the .exe
 [target.'cfg(windows)'.build-dependencies]

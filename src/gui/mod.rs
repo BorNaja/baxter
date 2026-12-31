@@ -1,6 +1,7 @@
 //! The desktop GUI, on top of the engine. Only [`run`] opens a window.
 
 mod browse;
+mod dashboard;
 mod detail;
 mod downloads;
 mod focus;
@@ -12,6 +13,7 @@ mod notice;
 mod peek;
 mod quit;
 mod settings;
+mod sparkline;
 mod state;
 mod storage;
 #[cfg(test)]
@@ -140,6 +142,9 @@ fn subscription(app: &App) -> Subscription<Message> {
             _ => None,
         }));
     }
+    if !app.active.is_empty() {
+        all.push(iced::time::every(dashboard::SAMPLE).map(|_| Message::Sample));
+    }
     if app.settings.theme() == ThemeName::System {
         all.push(system::theme_changes().map(Message::SystemTheme));
     }
@@ -153,7 +158,7 @@ fn view(app: &App) -> Element<'_, Message> {
     }
     let page = match app.view {
         View::Browse => browse::view(app),
-        View::Downloads => downloads::view(app),
+        View::Downloads => dashboard::view(app),
         View::Settings => settings::view(app),
     };
     let config_warning = app.config_warning.as_ref().map(|why| text(why).size(14).into());

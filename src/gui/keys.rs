@@ -20,6 +20,8 @@ pub enum Shortcut {
     SelectAll,
     /// Open the selected comic
     OpenSelected,
+    /// Pause or resume the selected download
+    TogglePause,
     /// Close what is on top, or else select nothing
     Dismiss,
 }
@@ -59,6 +61,7 @@ pub fn shortcut(key: &Key, physical: Physical, modifiers: Modifiers) -> Option<S
 fn when_not_typing(key: &Key, physical: Physical, modifiers: Modifiers) -> Option<Shortcut> {
     match key {
         Key::Named(Named::Enter) if modifiers.is_empty() => Some(Shortcut::OpenSelected),
+        Key::Named(Named::Space) if modifiers.is_empty() => Some(Shortcut::TogglePause),
         _ if modifiers == Modifiers::COMMAND && key.to_latin(physical)?.eq_ignore_ascii_case(&'a') => Some(Shortcut::SelectAll),
         _ => None,
     }
@@ -155,8 +158,18 @@ impl App {
                 None => return Task::none(),
             },
             Shortcut::Dismiss if self.view == View::Browse => Action::ClearSelection,
+            Shortcut::Dismiss if self.view == View::Downloads => Action::SelectDownload(None),
+            Shortcut::TogglePause if self.view == View::Downloads => match self.dashboard.selected {
+                Some(id) => Action::TogglePause(id),
+                None => return Task::none(),
+            },
             Shortcut::SaveSettings if self.view == View::Settings && self.settings.can_save() => Action::Settings(Edit::Save),
-            Shortcut::Refresh | Shortcut::SaveSettings | Shortcut::SelectAll | Shortcut::OpenSelected | Shortcut::Dismiss => {
+            Shortcut::Refresh
+            | Shortcut::SaveSettings
+            | Shortcut::SelectAll
+            | Shortcut::OpenSelected
+            | Shortcut::TogglePause
+            | Shortcut::Dismiss => {
                 return Task::none();
             }
         };

@@ -44,6 +44,7 @@ pub async fn fetch(url: &str, key: &str) -> Result<Library, String> {
             title: text(&b["metadata"]["title"]),
             number: text(&b["metadata"]["number"]),
             year: year(&b["metadata"]["releaseDate"]),
+            read: b["readProgress"]["completed"].as_bool(),
         }),
     ))
 }

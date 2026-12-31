@@ -47,7 +47,7 @@ pub fn split(page: &DownloadTask, books: Vec<String>, last_id: &mut u64) -> Vec<
         // The settings it was queued with, but cancelled and resumed on its own
         let options =
             DownloadOptions { book: Some(book.clone()), keep_partial: Arc::default(), resume: None, ..page.options.clone() };
-        DownloadTask::queued(id, book, page.url.clone(), options)
+        DownloadTask::queued(id, book, page.url.clone(), options).with_cover(page.cover.clone())
     };
     books.into_iter().enumerate().map(task).collect()
 }

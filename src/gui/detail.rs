@@ -248,9 +248,9 @@ impl App {
     }
 
     fn new_download(&mut self, comic: ComicResult) -> DownloadTask {
-        let (id, ComicResult { title, page_url, .. }) = (self.next_id(), comic);
+        let (id, ComicResult { title, page_url, thumbnail_url, .. }) = (self.next_id(), comic);
         let options = self.options_for(&page_url, self.config.output_dir.clone(), None);
-        DownloadTask::queued(id, title, page_url, options)
+        DownloadTask::queued(id, title, page_url, options).with_cover(thumbnail_url)
     }
 
     /// Queue the open comic, or its ticked books. In Browse it stays open, with nothing ticked.
@@ -277,7 +277,8 @@ impl App {
             None => {
                 // Its flag may still be set, if it was paused as it found the books
                 let options = DownloadOptions { keep_partial: Arc::default(), ..page.options };
-                self.downloads.push(DownloadTask::queued(page.id, page.title, page.url, options));
+                let task = DownloadTask::queued(page.id, page.title, page.url, options);
+                self.downloads.push(task.with_cover(page.cover));
             }
         }
         if self.view == View::Browse {
@@ -293,7 +294,7 @@ impl App {
 
     pub fn options_for(&self, url: &str, output_dir: String, folder: Option<String>) -> DownloadOptions {
         let options = DownloadOptions::new(&self.config, self.vine.clone(), self.extractor, url, output_dir, folder);
-        DownloadOptions { resumable: true, ..options }
+        DownloadOptions { resumable: true, limit: self.speed_limit.clone(), ..options }
     }
 }
 

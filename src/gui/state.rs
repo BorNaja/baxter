@@ -1,6 +1,7 @@
 //! What the GUI knows, and how it changes.
 
 use super::browse::{Browse, DOUBLE_CLICK};
+use super::dashboard::{Dashboard, Filter, Order, Place};
 use super::detail::Detail;
 use super::downloads::{Active, Found, Recovery, SHUTDOWN_TIMEOUT};
 use super::keys::Shortcut;
@@ -13,7 +14,7 @@ use crate::archive::Extractor;
 use crate::comicvine::ComicVine;
 use crate::config::{AppConfig, ViewMode};
 use crate::covers::Covers;
-use crate::download::{DownloadEvent, DownloadTask};
+use crate::download::{DownloadEvent, DownloadTask, SpeedLimit};
 use crate::history::History;
 use crate::info::VineAnswer;
 use crate::komga;
@@ -32,6 +33,7 @@ use iced::{Point, Task, Theme, system, task, window};
 use reqwest::Client;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::task::spawn_blocking;
 
@@ -114,6 +116,24 @@ pub enum Action {
     /// Take an ended download off the list
     Dismiss(u64),
     ClearFinished,
+    /// Try all that failed again
+    RetryFailed,
+    /// Show this download beside the list, or none
+    SelectDownload(Option<u64>),
+    TogglePause(u64),
+    /// Change when a waiting download has its turn
+    Reorder(u64, Place),
+    ShowDownloads(Filter),
+    FindDownloads(String),
+    OrderDownloads(Order),
+    /// In KiB per second; 0 is no limit
+    LimitSpeed(u64),
+    /// Check the pages of this finished download again
+    Verify(u64),
+    /// Show what happened to the selected download, or hide it
+    ToggleLog,
+    /// Ask Komga anew what it has and what was read
+    RefreshKomga,
     /// Pick from the books that this download found on its page
     ChooseBooks(u64),
     /// Open the page of this download in the browser
@@ -183,6 +203,20 @@ pub enum Message {
     },
     /// Whether a page or folder could be opened
     Opened(Result<(), String>),
+    /// Time to note how fast the downloads are
+    Sample,
+    /// The small cover of a download
+    Thumb {
+        url: String,
+        result: Result<image::Handle>,
+    },
+    /// What a check of the pages of this download found
+    Verified {
+        id: u64,
+        result: Result<String, String>,
+    },
+    /// How many bytes are free where comics are saved, if that is known
+    Free(Option<u64>),
     /// The downloads that have pages to look at
     Peekable(HashSet<u64>),
     /// Which files of the download are there, for the viewer
@@ -301,7 +335,10 @@ pub struct App {
     /// Decoded, by URL
     images: HashMap<String, Cover>,
 
+    pub dashboard: Dashboard,
     pub downloads: Vec<DownloadTask>,
+    /// Shared by all downloads
+    pub speed_limit: Arc<SpeedLimit>,
     pub active: Vec<Active>,
     /// Set until the downloads of earlier sessions can go on
     pub recovery: Option<Recovery>,
@@ -365,7 +402,9 @@ impl App {
             config_warning: warning,
             covers,
             images: HashMap::new(),
+            dashboard: Dashboard::default(),
             downloads: Vec::new(),
+            speed_limit: Arc::default(),
             active: Vec::new(),
             recovery: None,
             syncing: None,
@@ -386,6 +425,7 @@ impl App {
             config,
             client,
         };
+        app.speed_limit.set(app.config.speed_limit());
         app.recover_downloads(has_settings);
         let feed = app.open_feed(FeedSource::Latest);
         let system = system::theme().map(Message::SystemTheme);
@@ -405,11 +445,13 @@ impl App {
             // Nothing is left to ask about
             self.quitting = None;
         }
+        // What is listed may have changed
+        let thumbs = if self.files_changed && self.view == View::Downloads { self.load_thumbs() } else { Task::none() };
         let look = self.find_peekable();
         let notices = self.take_notices().into_iter();
         // Nothing to do if there is no notifier
         let notices = notices.map(|notice| Task::future(async move { notify::run(notify::desktop(&notice)).await }).discard());
-        Task::batch([task, look].into_iter().chain(notices))
+        Task::batch([task, thumbs, look].into_iter().chain(notices))
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
@@ -452,6 +494,19 @@ impl App {
                 if let Err(why) = result {
                     self.error = Some(why);
                 }
+                Task::none()
+            }
+            Message::Sample => self.sample(),
+            Message::Thumb { url, result } => {
+                self.dashboard.thumbs.insert(url, result.map_or(Cover::Failed, Cover::Ready));
+                Task::none()
+            }
+            Message::Verified { id, result } => {
+                self.dashboard.checks.insert(id, Some(result));
+                Task::none()
+            }
+            Message::Free(free) => {
+                (self.dashboard.free, self.dashboard.asking) = (free, false);
                 Task::none()
             }
             Message::Peekable(found) => {
@@ -521,12 +576,15 @@ impl App {
                     self.detail = None;
                 }
                 self.view = view;
+                if view != View::Downloads {
+                    self.dashboard.thumbs.clear();
+                }
                 return match view {
                     View::Browse => self.browse.scroll_back(),
                     View::Downloads => {
                         // Files may have been moved since
                         self.files_changed = true;
-                        Task::none()
+                        self.look_at_disk()
                     }
                     View::Settings => Task::batch([self.measure_storage(), self.look_at_folders()]),
                 };
@@ -592,6 +650,29 @@ impl App {
             Action::Retry(id) => return self.retry(id),
             Action::Dismiss(id) => self.clear(|t| t.id == id),
             Action::ClearFinished => self.clear(DownloadTask::is_finished),
+            Action::RetryFailed => return self.retry_failed(),
+            Action::SelectDownload(id) => {
+                self.dashboard.selected = id;
+                return self.load_thumbs();
+            }
+            Action::TogglePause(id) => return self.toggle_pause(id),
+            Action::Reorder(id, place) => self.reorder(id, place),
+            Action::ShowDownloads(filter) => {
+                self.dashboard.filter = filter;
+                return self.load_thumbs();
+            }
+            Action::FindDownloads(query) => {
+                self.dashboard.query = query;
+                return self.load_thumbs();
+            }
+            Action::OrderDownloads(order) => {
+                self.dashboard.order = order;
+                return self.load_thumbs();
+            }
+            Action::LimitSpeed(kib) => return self.save_speed_limit(kib),
+            Action::Verify(id) => return self.verify(id),
+            Action::ToggleLog => self.dashboard.log_open = !self.dashboard.log_open,
+            Action::RefreshKomga => return self.list_komga(),
             Action::ChooseBooks(id) => return self.choose_books(id),
             Action::OpenPage(id) => return self.open_page(id),
             Action::ShowFolder(id) => return self.show_folder(id),
@@ -662,6 +743,11 @@ impl App {
         self.files_changed = true;
     }
 
+    /// Which book of the Komga library this is
+    pub fn in_komga(&self, title: &str) -> Option<Owned> {
+        self.library.find(title)
+    }
+
     /// Komga says before the history
     pub fn owned(&self, title: &str, url: &str) -> Option<Owned> {
         self.library.find(title).or_else(|| self.ledger.find(title, url))
@@ -680,6 +766,7 @@ impl App {
     pub fn reload(&mut self, config: AppConfig) -> Task<Message> {
         let old = std::mem::replace(&mut self.config, config);
         self.vine = self.comicvine.enabled(&self.config);
+        self.speed_limit.set(self.config.speed_limit());
         if self.config.max_cover_cache_mb != old.max_cover_cache_mb {
             self.covers.limit_disk(self.config.cover_cache_bytes());
         }

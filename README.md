@@ -84,6 +84,8 @@ Data & Storage, in the Settings tab, shows what baxter stores and clears it: the
 
 `touchpad_scroll_speed` (0.5 to 4, 1.6 by default, or 1 on macOS) is how fast a touchpad scrolls. In Settings, under Appearance, it is tried out at once and kept once saved. The wheel of a mouse stays as it is. On Windows and X11 touchpads count as one.
 
+`speed_limit_kib` is how fast all downloads together may be, in KiB per second; `0`, the default, is no limit. It is picked in the Downloads tab, and applies and is saved at once.
+
 `convert_cbr` needs `unrar`, `7z` or `bsdtar`. RustComic's [CONFIGURATION.md](https://github.com/BorNaja/RustComic/blob/main/CONFIGURATION.md) describes the shared settings.
 
 ## Keyboard
@@ -97,10 +99,13 @@ Data & Storage, in the Settings tab, shows what baxter stores and clears it: the
 | `Ctrl+A` | Select all results, or those of the page in Grid and List |
 | `Enter` | Open the selected comic, if it is the only one |
 | `Tab`, `Shift+Tab` | Next or previous text input |
+| `Space` | In Downloads, pause or resume the selected download |
 | `Esc` | Close what is on top, or clear the selection |
 | `Ctrl+Q`, `Alt+F4` | Quit |
 
 In Browse, a click opens a comic beside the results: what its page says, its books, and the first pages once it is downloaded. The box in the corner of a comic selects it, as `Ctrl`+click does, and `Shift`+click selects all from the last one clicked. A drag draws a box that selects what it touches: `Shift` adds that to the selection, and `Ctrl` toggles it. A click between the comics clears the selection, and a right click opens a menu. The bar at the bottom queues what is selected. `Activity`, or what that bar says of the queue, opens the downloads below the results. `Filters` also has the order of what is loaded so far: by year or file size.
+
+In Downloads, a click on a download opens its inspector: how fast it was in the last minute, which step it is at, its mirrors, and what happened to it in this session. The arrows move a waiting download in the queue, and `▶` puts it first; this order is kept. `Force verify` reads every page of a finished `.cbz` again. With a Komga server set up, `Refresh Komga` below `Completed` asks it anew which comics it has and which were read; nothing is changed there.
 
 On macOS it is `Cmd` instead of `Ctrl`. Quitting during a download or sync asks first, unless that is turned off in the settings.
 

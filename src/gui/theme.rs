@@ -35,6 +35,9 @@ struct Palette {
     on_error_bar: Color,
     local: Color,
     komga: Color,
+    /// What is done to a download once it is there: its label, and its bar
+    processing: Color,
+    processing_bar: Color,
     /// A button that does nothing now: dim, but legible
     disabled: Color,
     on_disabled: Color,
@@ -43,22 +46,22 @@ struct Palette {
     selection: Color,
 }
 
-/// Slate surfaces, and one accent for what is active
+/// Charcoal surfaces, and one accent for what is active
 const DARK: Palette = Palette {
-    window: color!(0x13161b),
-    surface: color!(0x1b1f26),
-    card: color!(0x1b1f26),
-    elevated: color!(0x1b1f26),
-    raised: color!(0x252b35),
-    border: color!(0x303845),
-    text: color!(0xe6e9ef),
-    text_secondary: color!(0x98a2b3),
-    text_muted: color!(0x98a2b3),
-    accent: color!(0xf5b13d),
-    accent_hover: color!(0xffc865),
+    window: color!(0x101012),
+    surface: color!(0x16161a),
+    card: color!(0x16161a),
+    elevated: color!(0x1c1c21),
+    raised: color!(0x25252b),
+    border: color!(0x28282e),
+    text: color!(0xececf0),
+    text_secondary: color!(0x9c9ca8),
+    text_muted: color!(0x9c9ca8),
+    accent: color!(0xffb800),
+    accent_hover: color!(0xffca45),
     on_accent: color!(0x1a1408),
     success: color!(0x5cc98b),
-    warning: color!(0xf5b13d),
+    warning: color!(0xffb800),
     danger: color!(0xf07178),
     success_bar: color!(0x1b3328),
     on_success_bar: color!(0xb9ecd0),
@@ -66,10 +69,12 @@ const DARK: Palette = Palette {
     on_error_bar: color!(0xffc9cd),
     local: color!(0x5cc98b),
     komga: color!(0x6fb3f2),
-    disabled: color!(0x13161b),
-    on_disabled: color!(0x737e90),
-    scrollbar: color!(0x4a5363),
-    selection: color!(0xf5b13d, 0.35),
+    processing: color!(0xb794f6),
+    processing_bar: color!(0x2fb8b0),
+    disabled: color!(0x101012),
+    on_disabled: color!(0x77777f),
+    scrollbar: color!(0x4e4e58),
+    selection: color!(0xffb800, 0.35),
 };
 
 /// The same on white. The accent is darker, to be read as text too.
@@ -95,6 +100,8 @@ const LIGHT: Palette = Palette {
     on_error_bar: color!(0x851c26),
     local: color!(0x1b7543),
     komga: color!(0x1c5fa5),
+    processing: color!(0x6a3fb0),
+    processing_bar: color!(0x0f7a74),
     disabled: color!(0xeef1f5),
     on_disabled: color!(0x6a7484),
     scrollbar: color!(0x838d9e),
@@ -142,6 +149,8 @@ const fn ported(p: Preset) -> Palette {
         // As its badges are
         local: p.accent_alt,
         komga: p.accent,
+        processing: p.accent_alt,
+        processing_bar: p.accent_alt,
         disabled: p.window,
         on_disabled: mix(p.muted, p.window, 0.85),
         scrollbar: mix(p.muted, p.border, 0.5),
@@ -556,7 +565,7 @@ pub fn elevated(theme: &Theme) -> container::Style {
 /// Where something is still to appear, on a card or dialog. It does not move, so waiting costs no frames.
 pub fn skeleton(theme: &Theme) -> container::Style {
     let p = colors(theme);
-    let line = border::rounded(6).width(1).color(mix(p.border, p.card, 0.7));
+    let line = border::rounded(6).width(1).color(mix(p.scrollbar, p.card, 0.6));
     container::Style::default().background(p.raised).border(line)
 }
 
@@ -706,6 +715,88 @@ pub fn progress(theme: &Theme) -> progress_bar::Style {
 
 pub fn paused_progress(theme: &Theme) -> progress_bar::Style {
     progress_bar::Style { bar: colors(theme).text_muted.into(), ..progress(theme) }
+}
+
+/// The bar of a download that is all there, but not in its folder yet
+pub fn processing(theme: &Theme) -> progress_bar::Style {
+    progress_bar::Style { bar: colors(theme).processing_bar.into(), ..progress(theme) }
+}
+
+/// What the color of a status says
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tone {
+    Accent,
+    Running,
+    Processing,
+    Waiting,
+    Good,
+    Bad,
+}
+
+fn tone(p: &Palette, tone: Tone) -> Color {
+    match tone {
+        Tone::Accent => p.accent,
+        Tone::Running => p.komga,
+        Tone::Processing => p.processing,
+        Tone::Waiting => p.warning,
+        Tone::Good => p.success,
+        Tone::Bad => p.danger,
+    }
+}
+
+/// The status of a download as a label
+pub fn pill(of: Tone) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let p = colors(theme);
+        let color = tone(p, of);
+        // Of the color alone, the text would be too faint on its own tint in some themes
+        let style = container::Style::default().background(mix(color, p.card, TINT)).color(mix(color, p.text, 0.6));
+        style.border(border::rounded(11).width(1).color(mix(color, p.card, 0.5)))
+    }
+}
+
+/// The same as a dot
+pub fn signal(of: Tone) -> impl Fn(&Theme) -> container::Style {
+    move |theme| container::Style::default().background(tone(colors(theme), of)).border(border::rounded(4))
+}
+
+/// The box before a step of a download
+pub fn step(done: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let p = colors(theme);
+        let line = border::rounded(3).width(1);
+        match done {
+            true => container::Style::default().background(p.success).color(p.window).border(line.color(p.success)),
+            false => container::Style::default().border(line.color(p.text_muted)),
+        }
+    }
+}
+
+/// A card with a number, which can be pressed
+pub fn tile(theme: &Theme, status: button::Status) -> button::Style {
+    let p = colors(theme);
+    match status {
+        button::Status::Hovered | button::Status::Pressed => filled(p.card, p.text, p.text_muted),
+        button::Status::Active | button::Status::Disabled => filled(p.card, p.text, p.border),
+    }
+}
+
+/// A row of the downloads. Its ground stays when hovered, or the buttons in it would not be seen.
+pub fn download(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| if selected { card(true, false)(theme, status) } else { tile(theme, status) }
+}
+
+/// A part of a drawn sign, in the color of text
+pub fn ink(theme: &Theme) -> container::Style {
+    container::Style::default().background(colors(theme).text)
+}
+
+pub fn accent_color(theme: &Theme) -> Color {
+    colors(theme).accent
+}
+
+pub fn success_color(theme: &Theme) -> Color {
+    colors(theme).success
 }
 
 #[cfg(test)]
@@ -873,6 +964,18 @@ mod tests {
                 let Some(iced::Background::Color(fill)) = style.background else { panic!("{name}: no fill") };
                 let contrast = style.text_color.unwrap().relative_contrast(fill);
                 assert!(contrast >= 4.5, "{name}: the status has {contrast}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_status_of_a_download_is_legible_in_every_theme() {
+        for name in ThemeName::ALL {
+            for of in [Tone::Accent, Tone::Running, Tone::Processing, Tone::Waiting, Tone::Good, Tone::Bad] {
+                let style = pill(of)(&theme(name));
+                let Some(iced::Background::Color(fill)) = style.background else { panic!("{name}: no fill") };
+                let contrast = style.text_color.unwrap().relative_contrast(fill);
+                assert!(contrast >= 4.5, "{name}: {of:?} has {contrast}");
             }
         }
     }

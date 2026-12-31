@@ -104,9 +104,16 @@ pub struct Book {
     pub title: String,
     pub number: String,
     pub year: Option<u32>,
+    /// Whether it was read to its end, once it was opened
+    pub read: Option<bool>,
 }
 
 impl Book {
+    /// How far it was read, for the end of a match reason
+    fn progress(&self) -> &'static str {
+        self.read.map_or("", |all| if all { ", read" } else { ", being read" })
+    }
+
     /// Such as "Venom Vol. 1", which is numbered 1 without being issue 1
     fn collected(&self) -> bool {
         let texts = [&self.name, &self.title];
@@ -177,7 +184,10 @@ impl Library {
         let shelves = self.shelves.get(&wanted.series)?;
         let is_issue = |b: &&Book| number(&b.number) == issue && !b.collected();
         let book = |shelf: &Shelf| shelf.books.iter().position(|b| is_issue(&b));
-        let reason = |shelf: &Shelf| format!("{} #{issue}", shelf.title);
+        let reason = |shelf: &Shelf| {
+            let read = book(shelf).map_or("", |at| shelf.books[at].progress());
+            format!("{} #{issue}{read}", shelf.title)
+        };
         let Some(year) = wanted.year else {
             // Nothing tells reboots apart
             let [only] = &shelves[..] else { return None };
@@ -214,7 +224,7 @@ impl Library {
                     (None, _) => true,
                 };
                 if (named || filed) && years {
-                    return Some(format!("{}: {}", shelf.title, book.title));
+                    return Some(format!("{}: {}{}", shelf.title, book.title, book.progress()));
                 }
             }
         }
@@ -313,6 +323,7 @@ mod tests {
                 title: title.to_string(),
                 number: number.to_string(),
                 year: *year,
+                read: None,
             })
         });
         Library::new(series, books)

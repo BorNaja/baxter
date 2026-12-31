@@ -1,11 +1,12 @@
 //! The Downloads view, and the queue behind it: which downloads and syncs run,
 //! and what of them outlives the session.
 
+use super::dashboard::Place;
 use super::state::{Action, App, Message, View};
 use super::storage::Item;
 use super::theme;
 use super::title::title;
-use crate::config::{self, AppConfig, NotifyMode};
+use crate::config::{AppConfig, NotifyMode};
 use crate::download::{self, DownloadEvent, DownloadOptions, DownloadStatus, DownloadTask, Outcome, Resume};
 use crate::history::{Entry, State};
 use crate::notify::{self, Notice};
@@ -107,12 +108,12 @@ impl DownloadTask {
         self.status == DownloadStatus::Completed
     }
 
-    fn can_retry(&self) -> bool {
+    pub(super) fn can_retry(&self) -> bool {
         use DownloadStatus::{Cancelled, Failed, LinksSaved};
         matches!(self.status, Failed | Cancelled | LinksSaved)
     }
 
-    fn can_sync(&self) -> bool {
+    pub(super) fn can_sync(&self) -> bool {
         self.status == DownloadStatus::Completed && matches!(self.sync, SyncState::None | SyncState::Failed(_))
     }
 }
@@ -217,7 +218,7 @@ impl App {
     }
 
     /// Whether it is of an earlier session, and its files may still be cleaned up
-    fn is_held(&self, id: u64) -> bool {
+    pub(super) fn is_held(&self, id: u64) -> bool {
         self.recovery.as_ref().is_some_and(|r| r.held.contains(&id))
     }
 
@@ -317,8 +318,14 @@ impl App {
         }
         let auto_sync = self.syncs_itself();
         let Some(task) = self.downloads.iter_mut().find(|t| t.id == id) else { return self.start_downloads() };
-        let progress = matches!(event, DownloadEvent::Progress { .. });
+        let progress = matches!(event, DownloadEvent::Progress { .. } | DownloadEvent::Step(_));
+        // A new attempt starts from what is there, which did not come in now
+        let restarts = matches!(event, DownloadEvent::Started { .. });
+        let before = task.bytes_downloaded;
         let ended = task.apply(event);
+        if !restarts {
+            self.dashboard.received += task.bytes_downloaded.saturating_sub(before);
+        }
         if progress {
             return Task::none();
         }
@@ -408,11 +415,11 @@ impl App {
 
     /// Whether it has ended for good: one that was cancelled may still save its file, or
     /// leave a partial one to remove
-    fn has_stopped(&self, task: &DownloadTask) -> bool {
+    pub(super) fn has_stopped(&self, task: &DownloadTask) -> bool {
         !task.is_unfinished() && !self.active.iter().any(|a| a.id == task.id) && !self.is_held(task.id)
     }
 
-    fn can_clear(&self, task: &DownloadTask) -> bool {
+    pub(super) fn can_clear(&self, task: &DownloadTask) -> bool {
         self.has_stopped(task) && !matches!(task.sync, SyncState::Queued | SyncState::Syncing)
     }
 
@@ -474,7 +481,7 @@ impl App {
     }
 
     /// Those that go on, and the ended ones that are listed, each from the last on
-    fn listed(&self) -> impl Iterator<Item = &DownloadTask> {
+    pub(super) fn listed(&self) -> impl Iterator<Item = &DownloadTask> {
         let newest = || self.downloads.iter().rev();
         newest().filter(|t| t.is_unfinished()).chain(newest().filter(|t| !t.is_unfinished()).take(RECENT))
     }
@@ -489,7 +496,7 @@ impl App {
     }
 
     /// What can be done with all downloads at once, unless it cannot now
-    fn queue_actions(&self) -> Vec<(&'static str, Option<Action>)> {
+    pub(super) fn queue_actions(&self) -> Vec<(&'static str, Option<Action>)> {
         let any = |which: &dyn Fn(&DownloadTask) -> bool| self.downloads.iter().any(which);
         let mut actions = Vec::new();
         if any(&DownloadTask::can_pause) {
@@ -597,6 +604,47 @@ impl App {
         self.record(&[]);
     }
 
+    pub fn retry_failed(&mut self) -> Task<Message> {
+        let failed: Vec<u64> = self.downloads.iter().filter(|t| t.status == DownloadStatus::Failed).map(|t| t.id).collect();
+        Task::batch(failed.into_iter().map(|id| self.retry(id)).collect::<Vec<_>>())
+    }
+
+    pub fn toggle_pause(&mut self, id: u64) -> Task<Message> {
+        if self.downloads.iter().any(|t| t.id == id && t.is_paused()) {
+            return self.resume(|t| t.id == id);
+        }
+        self.pause(|t| t.id == id);
+        Task::none()
+    }
+
+    /// The next download in this direction that this one could change places with: both wait for
+    /// their turn, or are paused and will
+    fn neighbor(&self, id: u64, place: Place) -> Option<(usize, usize)> {
+        let waits = |t: &DownloadTask| matches!(t.status, DownloadStatus::Pending | DownloadStatus::Paused);
+        let at = self.downloads.iter().position(|t| t.id == id && waits(t))?;
+        let other = match place {
+            Place::First | Place::Earlier => self.downloads[..at].iter().rposition(waits)?,
+            Place::Later => at + 1 + self.downloads[at + 1..].iter().position(waits)?,
+        };
+        Some((at, other))
+    }
+
+    pub(super) fn can_reorder(&self, id: u64, place: Place) -> bool {
+        self.neighbor(id, place).is_some()
+    }
+
+    /// The history has the same order, so that it outlasts the session
+    pub fn reorder(&mut self, id: u64, place: Place) {
+        while let Some((at, other)) = self.neighbor(id, place) {
+            self.history.swap(self.downloads[at].id, self.downloads[other].id);
+            self.downloads.swap(at, other);
+            if place != Place::First {
+                break;
+            }
+        }
+        self.record(&[]);
+    }
+
     /// Stop the downloads because the app quits: they leave their partial files,
     /// unless the user cancelled them before
     pub fn stop_downloads(&mut self) {
@@ -625,38 +673,6 @@ impl App {
     }
 }
 
-pub fn view(app: &App) -> Element<'_, Action> {
-    let mut bar = row![text("Downloads").size(18).width(Fill)].spacing(12).align_y(Center);
-    for (label, action) in app.queue_actions() {
-        bar = bar.push(button(text(label).size(14)).padding([7, 16]).style(theme::secondary).on_press_maybe(action));
-    }
-    if app.can_rsync() {
-        let waiting = app.downloads.iter().filter(|t| t.can_sync()).count();
-        let label = match (waiting, &app.syncing) {
-            (0, Some(_)) => "Syncing...".to_string(),
-            (0, None) => "All synced".to_string(),
-            (n, _) => format!("Sync ({n})"),
-        };
-        let sync = (waiting > 0).then_some(Action::Sync);
-        bar = bar.push(button(text(label).size(14)).padding([7, 16]).style(theme::primary).on_press_maybe(sync));
-    }
-    // On a line of its own, as the buttons fill a narrow window
-    let unrecorded = (!app.history.is_recorded()).then(|| text("Not recorded in the history").size(13).style(theme::danger));
-    // The drive they are on may take a while to answer
-    let looking = app.recovery.as_ref().filter(|r| !r.held.is_empty());
-    let looking = looking.map(|_| text("Looking at what earlier downloads left...").size(13).style(theme::muted));
-    let bar = container(column![bar].push(unrecorded).push(looking).spacing(6)).padding([12, 20]);
-    if app.downloads.is_empty() {
-        return column![bar, center(text("No downloads yet").style(theme::muted))].into();
-    }
-    let hidden = app.downloads.len() - app.listed().count();
-    let mut list = column(app.listed().map(|t| entry(app, t, false))).spacing(10);
-    if hidden > 0 {
-        list = list.push(text(format!("{hidden} older downloads are not shown")).size(13).style(theme::muted));
-    }
-    column![bar, scrollable(container(list).padding([4, 20])).width(Fill).height(Fill)].into()
-}
-
 /// The downloads below the results in Browse, `height` high
 pub fn activity(app: &App, height: f32) -> Element<'_, Action> {
     let small = |label| button(text(label).size(12)).padding([4, 10]).style(theme::secondary);
@@ -668,7 +684,7 @@ pub fn activity(app: &App, height: f32) -> Element<'_, Action> {
     let list: Element<'_, Action> = match app.downloads.is_empty() {
         true => center(text("No downloads yet").size(13).style(theme::muted)).into(),
         false => {
-            let list = column(app.by_turn().into_iter().map(|t| entry(app, t, true)));
+            let list = column(app.by_turn().into_iter().map(|t| entry(app, t)));
             scrollable(list.spacing(6).padding([8, 20])).width(Fill).into()
         }
     };
@@ -676,7 +692,7 @@ pub fn activity(app: &App, height: f32) -> Element<'_, Action> {
 }
 
 /// Rounded up, as "27s", "4m 12s" or "1h 04m"
-fn duration(time: Duration) -> String {
+pub(super) fn duration(time: Duration) -> String {
     let seconds = time.as_secs_f64().ceil() as u64;
     match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
         (0, 0, s) => format!("{s}s"),
@@ -685,8 +701,8 @@ fn duration(time: Duration) -> String {
     }
 }
 
-/// A download, in less space if it is `compact`
-fn entry<'a>(app: &App, task: &'a DownloadTask, compact: bool) -> Element<'a, Action> {
+/// A download, in little space
+fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
     let ink: theme::Ink = match task.status {
         DownloadStatus::Completed => theme::success,
         DownloadStatus::Failed => theme::danger,
@@ -721,13 +737,11 @@ fn entry<'a>(app: &App, task: &'a DownloadTask, compact: bool) -> Element<'a, Ac
     };
     status = status.push(sync.map(|(line, ink)| small(line, ink)));
 
-    let name = if compact { title(&task.title, 1) } else { text(&task.title).size(15).into() };
-    let (gap, girth, padding) = if compact { (3, 4, [7, 12]) } else { (6, 8, [14, 14]) };
-    let mut lines = column![name, status].spacing(gap).width(Fill);
+    let mut lines = column![title(&task.title, 1), status].spacing(3).width(Fill);
     if running {
-        lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(girth).style(theme::progress));
+        lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(4).style(theme::progress));
     } else if task.is_paused() && task.bytes_downloaded > 0 {
-        lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(girth).style(theme::paused_progress));
+        lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(4).style(theme::paused_progress));
     }
     if let Some(error) = &task.error {
         let ink: theme::Ink = match task.status {
@@ -737,9 +751,6 @@ fn entry<'a>(app: &App, task: &'a DownloadTask, compact: bool) -> Element<'a, Ac
             _ => theme::muted,
         };
         lines = lines.push(small(error.clone(), ink));
-    }
-    if let Some(saved) = task.saved.as_ref().filter(|_| !compact) {
-        lines = lines.push(small(config::short(&saved.folder), theme::muted));
     }
 
     let act = |label, action| button(text(label).size(13)).padding([5, 12]).style(theme::secondary).on_press(action);
@@ -771,7 +782,7 @@ fn entry<'a>(app: &App, task: &'a DownloadTask, compact: bool) -> Element<'a, Ac
     if app.can_clear(task) {
         entry = entry.push(act("Dismiss", Action::Dismiss(task.id)));
     }
-    container(entry).padding(padding).width(Fill).style(theme::panel).into()
+    container(entry).padding([7, 12]).width(Fill).style(theme::panel).into()
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! The app without its window: messages go in, and the state is looked at. What the
 //! tasks would do is fed in by hand, or by running the events of a download.
 
+use super::dashboard::{Filter, Mark, Order, Place, steps};
 use super::downloads::events;
 use super::keys::{self, Shortcut};
 use super::marquee::Drag;
@@ -16,13 +17,13 @@ use crate::config::{self, AppConfig, NotifyMode, ThemeName, ViewMode};
 use crate::covers::Covers;
 use crate::diskcache::DiskCache;
 use crate::download::tests::{gated_server, into_dir, serve_routes, temp_dir, wait_for_parts};
-use crate::download::{DownloadEvent, DownloadStatus, MirrorState, Outcome, Resume, Saved, http_client};
+use crate::download::{DownloadEvent, DownloadStatus, MirrorState, Outcome, Resume, Saved, Step, http_client};
 use crate::history::{History, State};
 use crate::info::VineAnswer;
 use crate::notify::Notice;
 use crate::peek::Peek;
 use crate::rsync::SyncState;
-use crate::scraper::{Batch, ComicDetails, ComicResult, DownloadGroup, FeedSource};
+use crate::scraper::{Batch, ComicDetails, ComicResult, DownloadGroup, DownloadMirror, FeedSource, SourceType};
 use crate::sort::SortBy;
 use crate::storage::{Store, Usage};
 use futures_util::{Stream, StreamExt};
@@ -1414,6 +1415,8 @@ fn keys_are_read_as_shortcuts() {
     }
     // It leaves the text input first
     assert_eq!(read(Modifiers::empty(), ESCAPE, Captured, false), None);
+    let space = |status| read(Modifiers::empty(), Key::Named(key::Named::Space), status, false);
+    assert_eq!((space(Ignored), space(Captured)), (Some(Shortcut::TogglePause), None));
 }
 
 #[test]
@@ -3282,6 +3285,161 @@ fn a_copied_link_is_said_until_the_last_one_was_long_enough() {
     let last = a.browse.copied.unwrap();
     let _ = a.update(Message::CopiedNoteOver(last));
     assert_eq!(a.browse.copied, None);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn waiting_downloads_change_places_for_good() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    bring(&mut a, 0..5, 2, true);
+    queue(&mut a, &[0, 1, 2, 3, 4]);
+    let ids: Vec<u64> = a.downloads.iter().map(|t| t.id).collect();
+    let order = |a: &App| a.downloads.iter().map(|t| ids.iter().position(|id| *id == t.id).unwrap()).collect::<Vec<_>>();
+    act(&mut a, Action::Reorder(ids[3], Place::Earlier));
+    assert_eq!(order(&a), [0, 1, 3, 2, 4]);
+    // Neither before what runs, nor past the end
+    act(&mut a, Action::Reorder(ids[1], Place::Earlier));
+    act(&mut a, Action::Reorder(ids[4], Place::Later));
+    act(&mut a, Action::Reorder(ids[0], Place::Later));
+    assert_eq!(order(&a), [0, 1, 3, 2, 4]);
+    assert!(!a.can_reorder(ids[0], Place::Later) && !a.can_reorder(ids[1], Place::Earlier));
+    // A paused one keeps its place among them
+    act(&mut a, Action::Pause(ids[1]));
+    act(&mut a, Action::Reorder(ids[4], Place::First));
+    assert_eq!(order(&a), [0, 4, 1, 3, 2]);
+    drop(a);
+    let a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    assert_eq!(order(&a), [0, 4, 1, 3, 2]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn downloads_are_filtered_searched_and_sorted() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    bring(&mut a, 0..5, 2, true);
+    queue(&mut a, &[0, 1, 2, 3, 4]);
+    a.downloads[2].status = DownloadStatus::Completed;
+    a.downloads[3].status = DownloadStatus::Failed;
+    a.downloads[4].total_bytes = 9;
+    let rows = |a: &App| a.rows().iter().map(|t| t.url.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>();
+    for (filter, expected) in [
+        (Filter::Active, vec!["0"]),
+        (Filter::Queued, vec!["1", "4"]),
+        (Filter::Completed, vec!["2"]),
+        (Filter::Failed, vec!["3"]),
+        (Filter::All, vec!["0", "1", "4", "3", "2"]),
+    ] {
+        act(&mut a, Action::ShowDownloads(filter));
+        assert_eq!(rows(&a), expected, "{filter:?}");
+    }
+    // A paused one stays at its place in the queue
+    let paused = a.downloads[1].id;
+    act(&mut a, Action::Pause(paused));
+    assert_eq!(rows(&a), ["0", "1", "4", "3", "2"]);
+    act(&mut a, Action::OrderDownloads(Order::Newest));
+    assert_eq!(rows(&a), ["4", "3", "2", "1", "0"]);
+    act(&mut a, Action::OrderDownloads(Order::Size));
+    assert_eq!(rows(&a)[0], "4");
+    act(&mut a, Action::FindDownloads(" sAgA #3".into()));
+    assert_eq!(rows(&a), ["3"]);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn space_pauses_and_resumes_the_selected_download() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 1, ..AppConfig::default() });
+    bring(&mut a, 0..2, 2, true);
+    queue(&mut a, &[0, 1]);
+    let space = |a: &mut App| press(a, Modifiers::empty(), Key::Named(key::Named::Space));
+    let id = a.downloads[1].id;
+    act(&mut a, Action::Show(View::Downloads));
+    space(&mut a);
+    assert_eq!(a.downloads[1].status, DownloadStatus::Pending);
+    act(&mut a, Action::SelectDownload(Some(id)));
+    for expected in [DownloadStatus::Paused, DownloadStatus::Pending] {
+        space(&mut a);
+        assert_eq!(a.downloads[1].status, expected);
+    }
+    // Only where the selection is seen
+    act(&mut a, Action::Show(View::Browse));
+    space(&mut a);
+    assert_eq!(a.downloads[1].status, DownloadStatus::Pending);
+    act(&mut a, Action::Show(View::Downloads));
+    press(&mut a, Modifiers::empty(), ESCAPE);
+    assert_eq!(a.dashboard.selected, None);
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_speed_limit_is_saved_at_once_and_alone() {
+    let dir = temp_dir();
+    let saved = || config::load(&dir.join("config.toml")).unwrap().map(|c| (c.speed_limit_kib, c.convert_cbr));
+    let mut a = app(&dir, AppConfig::default());
+    edit(&mut a, Edit::Set(|c| c.convert_cbr = true));
+    act(&mut a, Action::LimitSpeed(512));
+    assert_eq!((saved(), a.settings.speed_limit(), a.settings.is_dirty()), (Some((512, false)), 512, true));
+    act(&mut a, Action::LimitSpeed(0));
+    assert_eq!((saved(), a.config.speed_limit()), (Some((0, false)), 0));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_steps_of_a_download_follow_its_events() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..1, 2, true);
+    queue(&mut a, &[0]);
+    let id = a.downloads[0].id;
+    let marks = |a: &App| steps(&a.downloads[0], false, false).into_iter().map(|(mark, _)| mark).collect::<Vec<_>>();
+    use Mark::{Done, Now, Off, Todo};
+    assert_eq!(marks(&a), [Now, Todo, Todo, Todo, Off, Todo, Off]);
+    let mirror = DownloadMirror { label: "Main".into(), url: "u".into(), source_type: SourceType::Direct };
+    let send = |a: &mut App, event| _ = a.update(Message::Download { id, event });
+    send(&mut a, DownloadEvent::Mirrors(vec![mirror]));
+    send(&mut a, DownloadEvent::Mirror { index: 0, state: MirrorState::Trying });
+    assert_eq!(marks(&a), [Done, Now, Todo, Todo, Off, Todo, Off]);
+    // What an earlier session left did not come in now
+    let resume = Resume { part: dir.join("a.part"), url: "u".into(), total: 100 };
+    send(&mut a, DownloadEvent::Started { resume, offset: 40 });
+    send(&mut a, DownloadEvent::Progress { downloaded: 70, total: 100 });
+    send(&mut a, DownloadEvent::Extracting { size: 100 });
+    assert_eq!(a.dashboard.received, 60);
+    send(&mut a, DownloadEvent::Step(Step::Checking));
+    assert_eq!(marks(&a), [Done, Done, Done, Now, Off, Todo, Off]);
+    // The next mirror starts over
+    send(&mut a, DownloadEvent::Mirror { index: 0, state: MirrorState::Trying });
+    assert_eq!(marks(&a), [Done, Now, Todo, Todo, Off, Todo, Off]);
+    send(&mut a, saved(&dir));
+    assert_eq!(marks(&a), [Done, Done, Done, Done, Off, Done, Off]);
+    assert!(a.downloads[0].log.iter().any(|(_, line)| line == "Trying Main"));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_cover_of_a_download_outlasts_the_session() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    let comics = vec![ComicResult { thumbnail_url: Some("http://127.0.0.1:1/c.jpg".into()), ..comic(1) }];
+    let _ = a.update(Message::Feed { id: a.last_id, result: Ok(Batch { comics, next: 2, end: true }) });
+    queue(&mut a, &[0]);
+    drop(a);
+    let mut a = app(&dir, AppConfig::default());
+    assert_eq!(a.downloads[0].cover.as_deref(), Some("http://127.0.0.1:1/c.jpg"));
+    // Covers take memory only while they are shown
+    assert!(a.dashboard.thumbs.is_empty());
+    act(&mut a, Action::Show(View::Downloads));
+    assert_eq!(a.dashboard.thumbs.len(), 1);
+    act(&mut a, Action::Show(View::Browse));
+    assert!(a.dashboard.thumbs.is_empty());
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
