@@ -6,9 +6,9 @@ use super::storage::{self, Target};
 use super::{browse, focus, theme};
 use crate::archive::Extractor;
 use crate::config::{self, AppConfig, NotifyMode, PageFormat, ThemeName, ViewMode};
-use crate::{notify, rsync};
-use iced::widget::{button, column, container, pick_list, responsive, row, scrollable, space, text, text_input, toggler};
-use iced::{Center, Element, Fill, FillPortion, Task, system};
+use crate::{download, notify, rsync};
+use iced::widget::{button, column, container, grid, responsive, row, scrollable, space, text, text_input, toggler};
+use iced::{Center, Element, Fill, Font, Shrink, Task, system};
 use reqwest::Url;
 use std::fmt::{self, Display};
 use std::ops::RangeInclusive;
@@ -24,9 +24,16 @@ const LOOK_TIME: Duration = Duration::from_secs(5);
 /// 1 TiB
 const MAX_COVER_CACHE_MB: u64 = 1024 * 1024;
 /// From this width on, the cards are in two columns
-const WIDE: f32 = 1120.0;
+const WIDE: f32 = 960.0;
 /// Between two cards
 const GAP: f32 = 14.0;
+/// The comic that the preview is about, what ComicVine would say of its series, and how a server
+/// may name it: as an archive of its own, and as a zip of pages
+const SAMPLE: (&str, (&str, u32), [&str; 2]) = (
+    "Saga #1 (2012)",
+    ("Saga", 2012),
+    ["Saga 001 (2012) (Digital) (Zone-Empire).cbr", "Saga 001 (2012) (Digital) (Zone-Empire).zip"],
+);
 
 /// A setting that is typed
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,6 +75,12 @@ impl Field {
 
     /// Those that name a folder, if what is typed is one of this machine
     const FOLDERS: [Self; 3] = [Self::OutputDir, Self::StagingDir, Self::Destination];
+
+    /// Whether it is short, and so typed beside its label
+    fn is_number(self) -> bool {
+        use Field::{Concurrent, CoverCache, Dimension, MaxIssue, MinIssue, Quality, Year};
+        matches!(self, Concurrent | CoverCache | Year | MinIssue | MaxIssue | Dimension | Quality)
+    }
 
     fn is_secret(self) -> bool {
         matches!(self, Self::VineKey | Self::KomgaKey)
@@ -212,12 +225,10 @@ pub enum Edit {
     Reveal(Field),
     Save,
     Discard,
-    AskReset,
-    /// The answer to that, or to the next one
-    KeepAll,
-    Reset,
-    /// Ask whether to clear something stored
+    /// Ask whether to clear something stored, or to reset the settings
     AskClear(Target),
+    /// The answer that nothing is to be cleared
+    KeepAll,
     Clear(Target),
 }
 
@@ -240,8 +251,6 @@ pub struct SettingsForm {
     wrong: Vec<(Field, String)>,
     dirty: bool,
     revealed: Vec<Field>,
-    /// The user is asked whether to reset everything
-    pub asking: bool,
     /// How saving went, with an id
     pub note: Option<(u64, Result<String, String>)>,
 }
@@ -256,7 +265,6 @@ impl SettingsForm {
             wrong: Vec::new(),
             dirty: false,
             revealed: Vec::new(),
-            asking: false,
             note: None,
         };
         form.check(config);
@@ -313,7 +321,6 @@ impl SettingsForm {
     /// The view is left: what was typed stays, but no secret is on screen on the way back
     pub fn leave(&mut self) {
         self.revealed.clear();
-        self.asking = false;
     }
 
     pub fn end_note(&mut self, id: u64) {
@@ -328,7 +335,7 @@ impl App {
         let mut look = false;
         let mut asked = None;
         if !matches!(edit, Edit::Reveal(_)) {
-            (form.asking, form.note) = (false, None);
+            form.note = None;
             self.folders.saving = false;
             asked = self.storage.asking.take();
         }
@@ -349,7 +356,6 @@ impl App {
             Edit::Reveal(field) => form.revealed.retain(|f| *f != field),
             Edit::Save => return self.save_settings(),
             Edit::Discard => (*form, look) = (SettingsForm::new(&self.config), true),
-            Edit::AskReset => form.asking = true,
             Edit::KeepAll => {}
             Edit::AskClear(target) => self.storage.asking = Some((target, Instant::now())),
             Edit::Clear(target) => match asked {
@@ -358,8 +364,6 @@ impl App {
                 Some((of, _)) if of == target => return self.clear_target(target),
                 _ => {}
             },
-            // The file and the running app change only on the next save
-            Edit::Reset => (*form, look) = (SettingsForm::new(&AppConfig::default()), true),
         }
         self.settings.check(&self.config);
         let look = if look || self.settings.folders() != folders { self.look_at_folders() } else { Task::none() };
@@ -465,39 +469,156 @@ impl App {
 }
 
 pub fn view(app: &App) -> Element<'_, Action> {
-    let form = &app.settings;
-    // Always there, as the cards would lose their scroll position if they moved up
-    let note = match &form.note {
-        Some((_, Ok(note))) => container(text(note).size(14)).padding([8, 20]).style(theme::success_bar),
-        Some((_, Err(why))) => container(text(why).size(14)).padding([8, 20]).style(theme::error_bar),
-        None => container(space()),
-    };
-    let cards = responsive(|size| {
+    responsive(|size| {
+        let form = &app.settings;
+        let (downloads, appearance) = (downloads(app, form), appearance(app, form));
+        let (integrations, data) = (integrations(form, app.has_rsync), storage::view(app, form));
         let (cards, most) = if size.width < WIDE {
-            (column![general(form), archives(form, app.extractor), services(form), sync(form, app.has_rsync)], 920)
+            (column![downloads, appearance, integrations, data], 920)
         } else {
             // About as high as each other. Tab goes down the left one, then down the right one.
-            let left = column![general(form), services(form)].spacing(GAP);
-            let right = column![archives(form, app.extractor), sync(form, app.has_rsync)].spacing(GAP);
+            let left = column![downloads, data].spacing(GAP);
+            let right = column![appearance, integrations].spacing(GAP);
             (column![row![left, right].spacing(GAP)], 1400)
         };
-        let cards = cards.push(storage::view(app)).spacing(GAP).max_width(most);
-        let cards = container(cards).center_x(Fill).padding([4, 20]);
-        scrollable(cards).id(focus::SETTINGS).width(Fill).height(Fill).into()
-    });
-    let version = text(super::NAME_AND_VERSION).size(12).style(theme::muted);
-    // Below the list and not in it, to be in view however far that is scrolled
-    let footer = container(version).center_x(Fill).padding([6, 20]);
-    column![bar(form, app.folders.saving), note.width(Fill), cards, footer].into()
+        let cards = container(cards.spacing(GAP).max_width(most)).center_x(Fill).padding([14, 20]);
+        let cards = scrollable(cards).id(focus::SETTINGS).width(Fill).height(Fill);
+        // Always there, as the cards would lose their scroll position if they changed places
+        let note = match &form.note {
+            Some((_, Ok(note))) => container(text(note).size(14)).padding([8, 20]).style(theme::success_bar),
+            Some((_, Err(why))) => container(text(why).size(14)).padding([8, 20]).style(theme::error_bar),
+            None => container(space()),
+        };
+        column![cards, note.width(Fill), status(app, size.width < WIDE)].into()
+    })
+    .into()
 }
 
-fn general(form: &SettingsForm) -> Element<'_, Action> {
+/// The version, whether all is saved, and what to do if not. It is like the one of Browse.
+fn status(app: &App, narrow: bool) -> Element<'_, Action> {
+    let form = &app.settings;
+    let small = |label, style: fn(&iced::Theme, button::Status) -> button::Style| {
+        button(text(label).size(13)).padding([5, 12]).style(style)
+    };
+    let (state, ink): (String, theme::Ink) = match form.errors.len() {
+        0 if app.folders.saving => ("Checking the folders...".into(), text::default),
+        0 if form.dirty && narrow => ("Unsaved changes".into(), text::default),
+        0 if form.dirty => ("Unsaved changes. Queued downloads keep their settings.".into(), text::default),
+        0 if app.config_warning.is_some() => ("Default settings in use".into(), theme::warning),
+        0 => ("No unsaved changes".into(), theme::muted),
+        1 => ("1 setting has to be corrected".into(), theme::danger),
+        n => (format!("{n} settings have to be corrected"), theme::danger),
+    };
+    let state = text(state).size(13).wrapping(text::Wrapping::None).style(ink);
+    let version = text(super::NAME_AND_VERSION).size(13).wrapping(text::Wrapping::None).style(theme::on_card(form.dirty));
+    let folder = app.config_path.as_ref().and_then(|path| path.parent());
+    let bar = row![]
+        // Where there is no room for all
+        .push((!(narrow && form.dirty)).then_some(version))
+        .push(container(state).center_x(Fill).clip(true))
+        .push(form.dirty.then(|| small("Discard", theme::secondary).on_press(Action::Settings(Edit::Discard))))
+        .push(
+            form.dirty
+                .then(|| small("Save", theme::primary).on_press_maybe(form.can_save().then_some(Action::Settings(Edit::Save)))),
+        )
+        .push(folder.map(|folder| small("Open config folder", theme::secondary).on_press(Action::OpenFolder(folder.into()))));
+    let bar = container(bar.spacing(12).height(30).align_y(Center)).padding([5, 20]).style(theme::dock(form.dirty));
+    column![theme::line(), bar].into()
+}
+
+fn downloads<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
     let draft = &form.draft;
-    let themes = pick_list(ThemeName::ALL, Some(draft.theme), |theme| Action::Settings(Edit::Theme(theme)))
-        .style(theme::picker)
-        .padding([6, 10])
-        .text_size(14)
-        .width(200);
+    let converts = match app.extractor {
+        Some(Extractor::Unrar) => "With unrar, which is installed",
+        Some(Extractor::SevenZip) => "With 7z, which is installed",
+        Some(Extractor::Bsdtar) => "With bsdtar, which is installed",
+        None => "Needs unrar, 7z or bsdtar. None was found when baxter started",
+    };
+    let has_vine = app.comicvine.enabled(&form.whole).is_some();
+    let series = match has_vine {
+        true => "Save to Title (Year); goes before the next one",
+        false => "Save to Title (Year). Does nothing until ComicVine is on, with a key",
+    };
+    card(
+        "Downloads & Pipeline",
+        [
+            typed(form, Field::OutputDir, "Download directory", "Blank is ~/Downloads/Comics", ""),
+            switch("Local staging", "Work in the staging directory, then move the result", draft.use_local_staging, |c| {
+                c.use_local_staging ^= true;
+            }),
+            typed(form, Field::StagingDir, "Staging directory", "Blank is in the cache directory", ""),
+            typed(form, Field::Concurrent, "Parallel downloads", "From 1 to 5; the others wait", ""),
+            section("Names & folders"),
+            switch("Clean file names", "Remove release tags such as (Digital)", draft.clean_filenames, |c| {
+                c.clean_filenames ^= true
+            }),
+            switch("Unpack .zip packs", "A .zip of pages becomes a .cbz. Off keeps every .zip", draft.auto_unzip, |c| {
+                c.auto_unzip ^= true
+            }),
+            switch("Convert .cbr to .cbz", converts, draft.convert_cbr, |c| c.convert_cbr ^= true),
+            switch("Series folders from ComicVine", series, draft.organize_series_folders, |c| c.organize_series_folders ^= true),
+            switch("Group by series", "Save to a folder named after the series in the title", draft.group_by_series, |c| {
+                c.group_by_series ^= true;
+            }),
+            preview(&form.whole, app.extractor, has_vine),
+            section("Checks & pages"),
+            switch(
+                "Verify archives",
+                "Decode every page. A bad comic fails, or is named if others of its pack are good",
+                draft.verify_archives,
+                |c| c.verify_archives ^= true,
+            ),
+            switch("Strip junk files", "Remove __MACOSX, Thumbs.db and the like from .cbz files", draft.strip_junk_files, |c| {
+                c.strip_junk_files ^= true;
+            }),
+            optimize(form),
+        ],
+    )
+}
+
+fn optimize(form: &SettingsForm) -> Element<'_, Action> {
+    let draft = &form.draft;
+    with_parts(
+        switch("Optimize images", "Scale down and re-encode the pages of .cbz files", draft.optimize_images, |c| {
+            c.optimize_images ^= true;
+        }),
+        draft.optimize_images,
+        [
+            choice(
+                "Page format",
+                "For optimized pages",
+                [
+                    ("JPEG", draft.optimize_format == PageFormat::Jpeg, |c| c.optimize_format = PageFormat::Jpeg),
+                    ("WebP", draft.optimize_format == PageFormat::Webp, |c| c.optimize_format = PageFormat::Webp),
+                ],
+            ),
+            typed(form, Field::Dimension, "Longest side", "Of optimized pages, in pixels, from 512 to 8192", ""),
+            typed(form, Field::Quality, "Quality", "Of optimized pages, from 50 to 98", ""),
+        ],
+    )
+}
+
+/// Where the sample would be saved with the settings as they are being edited
+fn preview<'a>(config: &AppConfig, extractor: Option<Extractor>, has_vine: bool) -> Element<'a, Action> {
+    let (title, found, names) = SAMPLE;
+    let found = has_vine.then_some(found);
+    let mono = |line: String| text(line).size(12).font(Font::MONOSPACE).wrapping(text::Wrapping::WordOrGlyph);
+    let lines = names.map(|name| {
+        let path = config::short(&download::preview(config, extractor, found, title, name));
+        column![mono(name.into()).style(theme::muted), mono(path).style(theme::accent)].spacing(2).into()
+    });
+    let label = text("Example: what a server calls a file, and where it is saved").size(12).style(theme::muted);
+    container(column![label].extend(lines).spacing(8)).padding(12).width(Fill).style(theme::inset).into()
+}
+
+fn appearance<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
+    let draft = &form.draft;
+    let swatches = ThemeName::ALL.map(|name| {
+        let label = text(name.label()).size(13).wrapping(text::Wrapping::None);
+        let swatch = column![label, theme::dots(theme::resolve(name, app.system))].spacing(8);
+        let pick = Action::Settings(Edit::Theme(name));
+        button(swatch).width(Fill).padding([9, 10]).style(theme::card(false, name == draft.theme)).on_press(pick).into()
+    });
     let notifications = || {
         choice(
             "Notifications",
@@ -506,11 +627,11 @@ fn general(form: &SettingsForm) -> Element<'_, Action> {
         )
     };
     card(
-        "General & Browse",
+        "Appearance",
         [
-            line("Theme", "Shown at once, kept once saved. System follows the desktop", theme::muted, themes.into()),
-            typed(form, Field::OutputDir, "Download directory", "Blank is ~/Downloads/Comics", ""),
-            typed(form, Field::Concurrent, "Parallel downloads", "From 1 to 5; the others wait", ""),
+            text("Shown at once, kept once saved. System follows the desktop").size(12).style(theme::muted).into(),
+            grid(swatches).columns(3).spacing(8).height(Shrink).into(),
+            section("Browse"),
             choice(
                 "Default view",
                 "How results are shown at first",
@@ -523,112 +644,44 @@ fn general(form: &SettingsForm) -> Element<'_, Action> {
             typed(form, Field::Year, "Filter: from year", "Only comics from this year on", "Any"),
             typed(form, Field::MinIssue, "Filter: lowest issue", "Only issues from this number on", "Any"),
             typed(form, Field::MaxIssue, "Filter: highest issue", "Only issues up to this number", "Any"),
+            section("Notices"),
         ]
         .into_iter()
         .chain(notify::SUPPORTED.then(notifications))
-        .chain([
-            switch(
-                "Confirm before closing",
-                "Ask before closing during active downloads or sync",
-                draft.confirm_close_active,
-                |c| c.confirm_close_active ^= true,
-            ),
-            typed(form, Field::CoverCache, "Cover cache", "Most space for covers on disk, in MiB; 0 keeps none", ""),
-        ]),
+        .chain([switch(
+            "Confirm before closing",
+            "Ask before closing during active downloads or sync",
+            draft.confirm_close_active,
+            |c| c.confirm_close_active ^= true,
+        )]),
     )
 }
 
-fn archives(form: &SettingsForm, extractor: Option<Extractor>) -> Element<'_, Action> {
-    let draft = &form.draft;
-    let converts = match extractor {
-        Some(Extractor::Unrar) => "With unrar, which is installed",
-        Some(Extractor::SevenZip) => "With 7z, which is installed",
-        Some(Extractor::Bsdtar) => "With bsdtar, which is installed",
-        None => "Needs unrar, 7z or bsdtar. None was found when baxter started",
-    };
-    card(
-        "Archives & Post-processing",
-        [
-            switch(
-                "Verify archives",
-                "Decode every page. A bad comic fails, or is named if others of its pack are good",
-                draft.verify_archives,
-                |c| {
-                    c.verify_archives ^= true;
-                },
-            ),
-            switch("Unpack .zip packs", "A .zip of pages becomes a .cbz. Off keeps every .zip", draft.auto_unzip, |c| {
-                c.auto_unzip ^= true
-            }),
-            switch("Convert .cbr to .cbz", converts, draft.convert_cbr, |c| c.convert_cbr ^= true),
-            switch("Strip junk files", "Remove __MACOSX, Thumbs.db and the like from .cbz files", draft.strip_junk_files, |c| {
-                c.strip_junk_files ^= true;
-            }),
-            switch("Clean file names", "Remove release tags such as (Digital)", draft.clean_filenames, |c| {
-                c.clean_filenames ^= true
-            }),
-            switch(
-                "Series folders from ComicVine",
-                "Save to Title (Year); goes before the next one",
-                draft.organize_series_folders,
-                |c| c.organize_series_folders ^= true,
-            ),
-            switch("Group by series", "Save to a folder named after the series in the title", draft.group_by_series, |c| {
-                c.group_by_series ^= true;
-            }),
-            with_parts(
-                switch("Optimize images", "Scale down and re-encode the pages of .cbz files", draft.optimize_images, |c| {
-                    c.optimize_images ^= true;
-                }),
-                draft.optimize_images,
-                [
-                    choice(
-                        "Page format",
-                        "For optimized pages",
-                        [
-                            ("JPEG", draft.optimize_format == PageFormat::Jpeg, |c| c.optimize_format = PageFormat::Jpeg),
-                            ("WebP", draft.optimize_format == PageFormat::Webp, |c| c.optimize_format = PageFormat::Webp),
-                        ],
-                    ),
-                    typed(form, Field::Dimension, "Longest side", "Of optimized pages, in pixels, from 512 to 8192", ""),
-                    typed(form, Field::Quality, "Quality", "Of optimized pages, from 50 to 98", ""),
-                ],
-            ),
-            switch("Local staging", "Work in the staging directory, then move the result", draft.use_local_staging, |c| {
-                c.use_local_staging ^= true;
-            }),
-            typed(form, Field::StagingDir, "Staging directory", "Blank is in the cache directory", ""),
-        ],
-    )
-}
-
-fn services(form: &SettingsForm) -> Element<'_, Action> {
-    let draft = &form.draft;
-    card(
-        "ComicVine & Komga",
-        [
-            switch("ComicVine", "Experimental: look comics up. Needs an API key", draft.comicvine_enabled, |c| {
-                c.comicvine_enabled ^= true;
-            }),
-            typed(form, Field::VineKey, "ComicVine API key", "Blank uses COMICVINE_API_KEY from the environment", ""),
-            switch("Embed ComicInfo.xml", "Tag .cbz files that have none. Needs ComicVine", draft.embed_comicinfo_xml, |c| {
-                c.embed_comicinfo_xml ^= true;
-            }),
-            typed(form, Field::KomgaUrl, "Komga address", "Its books are marked as owned. Needs a key too", "http://nas:25600"),
-            typed(form, Field::KomgaKey, "Komga API key", "From the account settings of Komga", ""),
-        ],
-    )
-}
-
-fn sync(form: &SettingsForm, has_rsync: bool) -> Element<'_, Action> {
+fn integrations(form: &SettingsForm, has_rsync: bool) -> Element<'_, Action> {
     let draft = &form.draft;
     let destination = match has_rsync {
         true => "Where Sync sends downloads; blank is off",
         false => "Needs rsync, which was not found when baxter started",
     };
+    let saved = container(text("Saved in config.toml").size(11)).padding([1, 7]).style(theme::count(false));
+    let komga = column![
+        row![text("Komga").size(14).width(Fill), saved].spacing(8).align_y(Center),
+        typed(form, Field::KomgaUrl, "Address", "Its books are marked as owned. Needs a key too", "http://nas:25600"),
+        typed(form, Field::KomgaKey, "API key", "From the account settings of Komga", ""),
+    ];
+    let key = "Saved in config.toml. Blank uses COMICVINE_API_KEY from the environment";
     card(
-        "Rsync",
+        "Integrations",
         [
+            switch("ComicVine", "Experimental: look comics up. Needs an API key", draft.comicvine_enabled, |c| {
+                c.comicvine_enabled ^= true;
+            }),
+            typed(form, Field::VineKey, "ComicVine API key", key, ""),
+            switch("Embed ComicInfo.xml", "Tag .cbz files that have none. Needs ComicVine", draft.embed_comicinfo_xml, |c| {
+                c.embed_comicinfo_xml ^= true;
+            }),
+            container(komga.spacing(14)).padding(12).width(Fill).style(theme::group).into(),
+            section("Rsync"),
             typed(form, Field::Destination, "Destination", destination, "host:path or /directory"),
             switch("Sync by itself", "Send each download as it completes", draft.rsync_auto_sync, |c| c.rsync_auto_sync ^= true),
             line(
@@ -644,37 +697,7 @@ fn sync(form: &SettingsForm, has_rsync: bool) -> Element<'_, Action> {
     )
 }
 
-fn bar(form: &SettingsForm, saving: bool) -> Element<'_, Action> {
-    let act = |label, style: fn(&iced::Theme, button::Status) -> button::Style, edit: Option<Edit>| {
-        button(text(label).size(14)).padding([7, 16]).style(style).on_press_maybe(edit.map(Action::Settings))
-    };
-    let bar = if form.asking {
-        let question = "Set everything to its default, API keys too? Nothing is written until you save.";
-        row![
-            text(question).size(14).style(theme::warning).width(Fill),
-            act("Keep", theme::secondary, Some(Edit::KeepAll)),
-            act("Reset all", theme::primary, Some(Edit::Reset)),
-        ]
-    } else {
-        let (state, ink): (String, theme::Ink) = match form.errors.len() {
-            0 if saving => ("Checking the folders...".to_string(), theme::muted),
-            0 if form.dirty => ("Unsaved changes. Queued downloads keep their settings.".to_string(), theme::muted),
-            0 => (String::new(), theme::muted),
-            1 => ("1 setting has to be corrected".to_string(), theme::danger),
-            n => (format!("{n} settings have to be corrected"), theme::danger),
-        };
-        row![
-            text("Settings").size(18),
-            text(state).size(13).style(ink).width(Fill),
-            act("Reset to defaults", theme::secondary, Some(Edit::AskReset)),
-            act("Discard", theme::secondary, form.dirty.then_some(Edit::Discard)),
-            act("Save", theme::primary, form.can_save().then_some(Edit::Save)),
-        ]
-    };
-    container(bar.spacing(12).align_y(Center)).padding([12, 20]).into()
-}
-
-pub(super) fn card<'a>(title: &'a str, lines: impl IntoIterator<Item = Element<'a, Action>>) -> Element<'a, Action> {
+fn card<'a>(title: &'a str, lines: impl IntoIterator<Item = Element<'a, Action>>) -> Element<'a, Action> {
     card_with(text(title).size(16).style(theme::accent).into(), lines)
 }
 
@@ -686,11 +709,18 @@ pub(super) fn card_with<'a>(
     container(column![header, column(lines).spacing(16)].spacing(16)).padding(18).width(Fill).style(theme::panel).into()
 }
 
+/// Starts a part of a card
+fn section<'a>(label: &'a str) -> Element<'a, Action> {
+    column![theme::line(), text(label).size(13).style(theme::accent)].spacing(12).into()
+}
+
+fn about<'a>(label: &'a str, hint: &'a str, ink: theme::Ink) -> Element<'a, Action> {
+    column![text(label).size(14), text(hint).size(12).style(ink)].spacing(3).width(Fill).into()
+}
+
 /// What a setting is, and what changes it
-pub(super) fn line<'a>(label: &'a str, hint: &'a str, ink: theme::Ink, control: Element<'a, Action>) -> Element<'a, Action> {
-    let hint = (!hint.is_empty()).then(|| text(hint).size(12).style(ink));
-    let about = column![text(label).size(14)].push(hint).spacing(3).width(FillPortion(1));
-    row![about, container(control).width(FillPortion(1))].spacing(20).align_y(Center).into()
+fn line<'a>(label: &'a str, hint: &'a str, ink: theme::Ink, control: Element<'a, Action>) -> Element<'a, Action> {
+    row![about(label, hint, ink), control].spacing(20).align_y(Center).into()
 }
 
 fn switch<'a>(label: &'a str, hint: &'a str, on: bool, flip: Set) -> Element<'a, Action> {
@@ -712,21 +742,37 @@ fn choice<'a, const N: usize>(label: &'a str, hint: &'a str, options: [(&'a str,
     line(label, hint, theme::muted, row(options).spacing(2).into())
 }
 
-fn typed<'a>(form: &'a SettingsForm, field: Field, label: &'a str, hint: &'a str, example: &str) -> Element<'a, Action> {
+pub(super) fn typed<'a>(
+    form: &'a SettingsForm,
+    field: Field,
+    label: &'a str,
+    hint: &'a str,
+    example: &str,
+) -> Element<'a, Action> {
     let masked = form.is_masked(field);
+    let error = form.errors.iter().find(|(f, _)| *f == field).map(|(_, why)| text(why).size(12).style(theme::danger));
     let input = text_input(example, &form.typed[field as usize])
         .on_input(move |value| Action::Settings(Edit::Type(field, value)))
         .secure(masked)
         .style(theme::input)
         .padding([6, 10])
         .size(14);
-    let reveal = field.is_secret().then(|| {
-        let label = text(if masked { "Show" } else { "Hide" }).size(13);
-        button(label).padding([6, 12]).style(theme::secondary).on_press(Action::Settings(Edit::Reveal(field)))
-    });
-    let error = form.errors.iter().find(|(f, _)| *f == field).map(|(_, why)| text(why).size(12).style(theme::danger));
-    let control = column![row![input].push(reveal).spacing(8).align_y(Center)].push(error).spacing(4);
-    line(label, hint, theme::muted, control.into())
+    if field.is_number() {
+        let line = line(label, hint, theme::muted, input.width(100).into());
+        return column![line].push(error).spacing(4).into();
+    }
+    let input = if Field::FOLDERS.contains(&field) { input.font(Font::MONOSPACE).size(13) } else { input };
+    let beside = |label, action| button(text(label).size(13)).padding([6, 12]).style(theme::secondary).on_press_maybe(action);
+    let reveal =
+        field.is_secret().then(|| beside(if masked { "Show" } else { "Hide" }, Some(Action::Settings(Edit::Reveal(field)))));
+    let folder = match field {
+        Field::OutputDir => Some(form.whole.output_path()),
+        Field::StagingDir => Some(form.whole.staging_root()),
+        _ => None,
+    };
+    let open = folder.map(|folder| beside("Open", error.is_none().then_some(Action::OpenFolder(folder))));
+    let input = row![input].push(reveal).push(open).spacing(8).align_y(Center);
+    column![about(label, hint, theme::muted), input].push(error).spacing(6).into()
 }
 
 #[cfg(test)]
@@ -746,7 +792,7 @@ mod tests {
     fn parts_of_a_switch_show_only_while_it_is_on() {
         let form = |optimize_images| SettingsForm::new(&AppConfig { optimize_images, ..AppConfig::default() });
         let (off, on) = (form(false), form(true));
-        assert!(widgets(archives(&off, None)) < widgets(archives(&on, None)));
+        assert!(widgets(optimize(&off)) < widgets(optimize(&on)));
         for field in Field::ALL {
             assert_eq!(field.is_hidden(&off.draft), matches!(field, Field::Dimension | Field::Quality), "{field:?}");
             assert!(!field.is_hidden(&on.draft), "{field:?}");

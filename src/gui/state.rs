@@ -129,6 +129,8 @@ pub enum Action {
     Fit(Fit),
     Zoom(Zoom),
     Settings(Edit),
+    /// Show a folder that a setting names, or the one of the settings
+    OpenFolder(PathBuf),
     /// Answers to whether to close while something still runs
     KeepOpen,
     CloseAnyway,
@@ -584,6 +586,9 @@ impl App {
             Action::Fit(fit) => self.fit(fit),
             Action::Zoom(zoom) => self.zoom(zoom),
             Action::Settings(edit) => return self.edit_settings(edit),
+            Action::OpenFolder(folder) => {
+                return Task::future(async move { Message::Opened(process::open_folder(folder).await) });
+            }
             Action::KeepOpen => self.quitting = None,
             Action::CloseAnyway => return self.close_anyway(),
             Action::DontAskAgain(tick) => self.quitting = self.quitting.map(|_| tick),

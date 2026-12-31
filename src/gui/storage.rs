@@ -1,7 +1,7 @@
 //! The part of the settings that says what baxter stores, and clears it. Each is asked about
 //! first, and looked at in the background: a drive that sleeps must not hold up the window.
 
-use super::settings::{Edit, card_with, line};
+use super::settings::{Edit, Field, SettingsForm, card_with, typed};
 use super::state::{Action, App, Message};
 use super::theme;
 use crate::config::{self, AppConfig};
@@ -9,11 +9,15 @@ use crate::download::size;
 use crate::storage::{Store, Usage};
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer};
-use iced::widget::{button, column, row, text};
-use iced::{Alignment, Center, Element, Event, Fill, Length, Pixels, Rectangle, Renderer, Size, Task, Theme, Vector};
+use iced::widget::{button, column, container, row, text};
+use iced::{Alignment, Center, Element, Event, Fill, Font, Length, Pixels, Rectangle, Renderer, Size, Task, Theme, Vector};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Instant;
 use tokio::task::spawn_blocking;
+
+/// Shown until the background knows how much there is
+const CALCULATING: &str = "Calculating…";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Item {
@@ -41,7 +45,7 @@ impl Item {
             Self::History => "Download history",
             Self::Leftovers => "Leftover staging folders",
             Self::Backups => "Old settings and history files",
-            Self::Settings => "All settings",
+            Self::Settings => "Reset settings to defaults",
         }
     }
 
@@ -52,7 +56,7 @@ impl Item {
             Self::History => "Ended downloads, which also mark comics as owned",
             Self::Leftovers => "Of downloads that were broken off and are not gone on with",
             Self::Backups => "Copies of broken or replaced files. They may hold API keys",
-            Self::Settings => "Back to the defaults at once, API keys and servers too",
+            Self::Settings => "At once, API keys and servers too. Downloads and comics stay untouched",
         }
     }
 
@@ -63,7 +67,7 @@ impl Item {
             Self::History => "Forget them? The comics stay, but can no longer be synced from here.",
             Self::Leftovers => "Delete them? No download needs them.",
             Self::Backups => "Delete them for good?",
-            Self::Settings => "Reset them now? This cannot be undone.",
+            Self::Settings => "Reset them now? This cannot be undone. Downloads and comics stay untouched.",
         }
     }
 }
@@ -150,14 +154,19 @@ impl App {
             self.storage.usage[item as usize] = None;
             return Task::none();
         }
-        let Some(store) = self.store(item) else {
-            self.storage.usage[item as usize] = Some(Usage::default());
-            return Task::none();
+        let history = self.history.path().filter(|_| item == Item::History).map(PathBuf::from);
+        let look: Box<dyn FnOnce() -> Usage + Send> = match (history, self.store(item)) {
+            (Some(file), _) => Box::new(move || Usage { count: 1, bytes: file.metadata().map_or(0, |m| m.len()) }),
+            (None, Some(store)) => Box::new(move || store.usage()),
+            (None, None) => {
+                self.storage.usage[item as usize] = Some(Usage::default());
+                return Task::none();
+            }
         };
         let id = self.next_id();
         (self.storage.requests[item as usize], self.storage.usage[item as usize]) = (id, None);
         Task::future(async move {
-            let usage = spawn_blocking(move || store.usage()).await.unwrap_or_default();
+            let usage = spawn_blocking(look).await.unwrap_or_default();
             Message::Measured { item, id, usage }
         })
     }
@@ -181,14 +190,20 @@ impl App {
                 let ended = self.ended().len();
                 let kept = self.history.entries.len() - ended;
                 let kept = if kept > 0 { format!(", {kept} still needed") } else { String::new() };
-                (ended > 0, if ended > 0 { format!("{ended} ended{kept}") } else { format!("Empty{kept}") })
+                let entries = if ended > 0 { format!("{ended} ended{kept}") } else { format!("Empty{kept}") };
+                let stored = match self.storage.usage[item as usize] {
+                    None => format!("{entries}, {CALCULATING}"),
+                    Some(Usage { bytes: 0, .. }) => entries,
+                    Some(Usage { bytes, .. }) => format!("{entries}, {}", size(bytes)),
+                };
+                (ended > 0, stored)
             }
             Item::Settings => {
                 let changed = self.config != AppConfig::default() || self.settings.is_dirty() || self.config_warning.is_some();
                 (changed, if changed { "Changed" } else { "The defaults" }.into())
             }
             _ => match self.storage.usage[item as usize] {
-                None => (false, "Looking...".into()),
+                None => (false, CALCULATING.into()),
                 Some(Usage { count: 0, .. }) => (false, "Empty".into()),
                 Some(Usage { count, bytes }) => {
                     let what = if item == Item::Leftovers { "folder" } else { "file" };
@@ -251,7 +266,7 @@ impl App {
         match item {
             Item::History => {
                 let note = self.forget_ended().map(|()| "Download history cleared".into());
-                self.tell(note)
+                Task::batch([self.tell(note), self.measure(item)])
             }
             Item::Settings => {
                 let reset = self.use_settings(AppConfig::default(), "Settings reset");
@@ -283,53 +298,76 @@ impl App {
 /// How high the line of the title and of the buttons is. With whole pixels they have the same center.
 const LABEL: Pixels = Pixels(16.0);
 
+/// How wide the amount and the button beside it are, which aligns them in all lines
+const CONTROL: f32 = 170.0;
+
 /// Before everything is cleared
 const QUESTION: &str = "Clear both caches, ended downloads, leftover staging folders and old settings and history files? \
     Ended downloads can then no longer be synced from here. \
     Your comics, settings, kept-* folders, and downloads that are active or can be resumed are not touched.";
 
-pub fn view(app: &App) -> Element<'_, Action> {
-    let act = |label, style: fn(&iced::Theme, button::Status) -> button::Style, edit: Option<Edit>| {
-        let label = text(label).size(13).line_height(LABEL);
-        button(label).padding([6, 12]).style(style).on_press_maybe(edit.map(Action::Settings))
-    };
-    // Where the button was that asks, so that the pointer is there already
-    let answers = |target, confirm| {
-        row![act("Cancel", theme::secondary, Some(Edit::KeepAll)), act("Confirm", confirm, Some(Edit::Clear(target))),].spacing(8)
-    };
-    let asking = app.storage.asking.map(|(target, _)| target);
-    let small = |line| text(line).size(13).wrapping(text::Wrapping::WordOrGlyph);
+type ButtonStyle = fn(&Theme, button::Status) -> button::Style;
 
-    let asked = asking == Some(Target::All);
-    let button = if asked {
-        answers(Target::All, theme::destructive)
-    } else {
-        row![act("Clear all", theme::destructive, app.any_stored().then_some(Edit::AskClear(Target::All)))]
+fn act<'a>(label: &'a str, style: ButtonStyle, edit: Option<Edit>) -> Element<'a, Action> {
+    let label = text(label).size(13).line_height(LABEL);
+    button(label).padding([6, 12]).style(style).on_press_maybe(edit.map(Action::Settings)).into()
+}
+
+/// "Confirm" is where the button was that asks, so that the pointer is there already
+fn answers<'a>(target: Target) -> Element<'a, Action> {
+    let confirm = act("Confirm", theme::destructive, Some(Edit::Clear(target)));
+    row![act("Cancel", theme::secondary, Some(Edit::KeepAll)), confirm].spacing(8).into()
+}
+
+pub fn view<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
+    let asked = app.storage.asking.is_some_and(|(target, _)| target == Target::All);
+    let button = match asked {
+        true => answers(Target::All),
+        false => act("Clear all", theme::destructive, app.any_stored().then_some(Edit::AskClear(Target::All))),
     };
-    let title = text("Storage").size(16).line_height(LABEL).style(theme::accent).width(Fill);
-    let question = asked.then(|| text(QUESTION).size(12).style(theme::warning));
+    let title = text("Data & Storage").size(16).line_height(LABEL).style(theme::accent).width(Fill);
+    let question = asked.then(|| text(QUESTION).size(12).style(theme::danger));
     let header = Snapped(row![title, button].spacing(8).align_y(Center).into());
     let header = column![Element::new(header)].push(question).spacing(8);
 
-    let comics = small(config::short(&app.config.output_path())).into();
-    let comics = line("Comics", "Where downloads go. Never cleared from here", theme::muted, comics);
-    let items = Item::ALL.map(|item| {
-        let (any, stored) = app.stored(item);
-        let target = Target::One(item);
-        let (hint, ink, buttons): (_, theme::Ink, _) = if asking == Some(target) {
-            (item.question(), theme::warning, answers(target, theme::primary))
-        } else {
-            let label = if item == Item::Settings { "Reset" } else { "Clear" };
-            (item.hint(), theme::muted, row![act(label, theme::secondary, any.then_some(Edit::AskClear(target)))])
-        };
-        let place = app.place(item);
-        // The path may wrap more beside two buttons, which must not move them from under the pointer
-        let align = if place.is_some() { Alignment::Start } else { Center };
-        let about = column![].push(place.map(small)).push(small(stored).style(theme::muted));
-        let control = row![about.spacing(3).width(Fill), buttons].spacing(8).align_y(align);
-        line(item.label(), hint, ink, control.into())
-    });
-    card_with(header.into(), std::iter::once(comics).chain(items))
+    let comics = column![
+        text("Comics").size(14),
+        text("Where downloads go. Never cleared from here").size(12).style(theme::muted),
+        path(config::short(&app.config.output_path())),
+    ];
+    let limit = typed(form, Field::CoverCache, "Cover cache limit", "Most space for covers on disk, in MiB; 0 keeps none", "");
+    let reset = container(stored(app, Item::Settings)).padding(12).width(Fill).style(theme::danger_zone);
+    let lines = [comics.spacing(3).into(), limit].into_iter().chain(Item::swept().map(|item| stored(app, item)));
+    card_with(header.into(), lines.chain([reset.into()]))
+}
+
+fn path<'a>(path: String) -> Element<'a, Action> {
+    text(path).size(12).font(Font::MONOSPACE).wrapping(text::Wrapping::WordOrGlyph).into()
+}
+
+/// What an item is and where, how much there is of it, and the button that clears it
+fn stored(app: &App, item: Item) -> Element<'_, Action> {
+    let (any, amount) = app.stored(item);
+    let target = Target::One(item);
+    let asked = app.storage.asking.is_some_and(|(asking, _)| asking == target);
+    let reset = item == Item::Settings;
+    let (hint, ink): (_, theme::Ink) = match asked {
+        true => (item.question(), theme::danger),
+        false => (item.hint(), theme::on_card(reset)),
+    };
+    let about = column![text(item.label()).size(14), text(hint).size(12).style(ink)];
+    // The question is in the place of the amount too, as there may be no room for both
+    let control = if asked {
+        answers(target)
+    } else {
+        let amount = text(amount).size(12).align_x(Alignment::End).width(Fill).style(theme::on_card(reset));
+        let label = if reset { "Reset" } else { "Clear" };
+        let clear = act(label, theme::secondary, any.then_some(Edit::AskClear(target)));
+        row![amount, clear].spacing(10).align_y(Center).width(CONTROL).into()
+    };
+    // At the top, as another hint may take more lines and must not move the buttons from under the pointer
+    let line = row![about.spacing(3).width(Fill), control].spacing(12).align_y(Alignment::Start);
+    column![line].push(app.place(item).map(path)).spacing(3).into()
 }
 
 /// Draws its content at whole pixels. Between two of them, iced moves a button to the nearest one

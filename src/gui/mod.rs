@@ -32,7 +32,7 @@ use std::path::Path;
 use std::sync::Once;
 use std::time::Duration;
 
-/// The title of the main window, also shown below the settings
+/// The title of the main window, also in the status bar of the settings
 const NAME_AND_VERSION: &str = concat!("baxter ", env!("BAXTER_VERSION"));
 
 /// Open the window, and return once it is closed

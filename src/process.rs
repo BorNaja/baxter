@@ -66,7 +66,10 @@ pub async fn open_folder(folder: PathBuf) -> Result<(), String> {
     // The drive may sleep
     let there = tokio::task::spawn_blocking(move || path.is_dir()).await.unwrap_or(false);
     if !there {
-        return Err(format!("{} is no longer here (moved, or deleted after a sync)", config::short(&folder)));
+        return Err(format!(
+            "{} is no longer here (moved, or deleted after a sync), or was not made yet",
+            config::short(&folder)
+        ));
     }
     open(opener(folder.as_os_str())).await
 }

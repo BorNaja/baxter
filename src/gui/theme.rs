@@ -5,7 +5,7 @@ use crate::config::ThemeName;
 use iced::overlay::menu;
 use iced::theme::palette::{Extended, Pair};
 use iced::theme::{self, Base, Mode};
-use iced::widget::{Container, button, checkbox, container, pick_list, progress_bar, space, text, text_input};
+use iced::widget::{Container, Row, button, checkbox, container, pick_list, progress_bar, row, space, text, text_input};
 use iced::{Border, Color, Fill, Shadow, Theme, border, color};
 use std::sync::LazyLock;
 
@@ -516,6 +516,37 @@ pub fn panel(theme: &Theme) -> container::Style {
     container::Style::default().background(p.card).border(outline(p.border))
 }
 
+/// What is only shown, on a card
+pub fn inset(theme: &Theme) -> container::Style {
+    let p = colors(theme);
+    container::Style::default().background(p.window).border(outline(p.border))
+}
+
+/// Around what throws something away, on a card. Its texts are not muted, as those would be too faint on the tint.
+pub fn danger_zone(theme: &Theme) -> container::Style {
+    let p = colors(theme);
+    let line = outline(mix(p.danger, p.card, 0.6));
+    container::Style::default().background(mix(p.danger, p.card, TINT)).color(p.text).border(line)
+}
+
+/// What stands for a theme that can be picked: its background, surface, border and accent
+fn swatch(name: ThemeName) -> [Color; 4] {
+    let p = palette(name);
+    [p.window, p.surface, p.border, p.accent]
+}
+
+/// The [`swatch`] of a theme, whatever the one is that it is drawn with
+pub fn dots<'a, Message: 'a>(name: ThemeName) -> Row<'a, Message> {
+    let dot = |color: Color| {
+        container(space()).width(14).height(14).style(move |theme| {
+            // Framed, as some are as dark or light as what is behind them
+            container::Style::default().background(color).border(border::rounded(7).width(1).color(colors(theme).text_muted))
+        })
+    };
+    let [window, surface, line, accent] = swatch(name).map(dot);
+    row![window, surface, line, accent].spacing(5)
+}
+
 /// A dialog or tooltip, above the rest
 pub fn elevated(theme: &Theme) -> container::Style {
     let p = colors(theme);
@@ -720,6 +751,27 @@ mod tests {
                 assert!(contrast >= 4.5, "{name}: {status:?} has {contrast}");
             }
         }
+    }
+
+    #[test]
+    fn the_danger_zone_is_seen_and_legible_in_every_theme() {
+        for name in ThemeName::ALL {
+            let (style, p) = (danger_zone(&theme(name)), palette(name));
+            let Some(iced::Background::Color(fill)) = style.background else { panic!("{name}: no fill") };
+            assert_ne!(fill, p.card, "{name}");
+            for (what, color, least) in
+                [("text", p.text, 4.5), ("the question", p.danger, 3.0), ("its frame", style.border.color, 1.4)]
+            {
+                let contrast = color.relative_contrast(fill);
+                assert!(contrast >= least, "{name}: {what} has {contrast}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_theme_has_its_own_swatch() {
+        let all: Vec<_> = ThemeName::ALL.into_iter().filter(|name| *name != ThemeName::System).map(swatch).collect();
+        assert!(all.iter().enumerate().all(|(i, one)| !all[..i].contains(one)));
     }
 
     #[test]

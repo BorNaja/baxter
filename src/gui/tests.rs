@@ -861,20 +861,7 @@ fn edits_wait_for_save_and_can_be_taken_back() {
     type_in(&mut a, Field::Quality, "7");
     edit(&mut a, Edit::Discard);
     assert!(!a.settings.is_dirty() && a.settings.errors.is_empty());
-
-    // Resetting is asked about first, and does not reach the file by itself
-    edit(&mut a, Edit::AskReset);
-    assert!(a.settings.asking && !a.settings.is_dirty());
-    edit(&mut a, Edit::KeepAll);
-    assert!(!a.settings.asking && !a.settings.is_dirty());
-    edit(&mut a, Edit::AskReset);
-    edit(&mut a, Edit::Reset);
-    assert!(!a.settings.asking && a.settings.is_dirty() && a.config == before && !dir.join("config.toml").exists());
-    edit(&mut a, Edit::Discard);
-    assert!(!a.settings.is_dirty() && a.config == before);
-    edit(&mut a, Edit::Reset);
-    edit(&mut a, Edit::Save);
-    assert_eq!((config::load(&dir.join("config.toml")).unwrap(), &a.config), (Some(AppConfig::default()), &AppConfig::default()));
+    assert!(a.config == before && !dir.join("config.toml").exists());
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1005,11 +992,6 @@ fn a_theme_shows_at_once_but_is_kept_only_once_saved() {
     assert!(a.config.theme == ThemeName::Nord && !path.exists());
     edit(&mut a, Edit::Discard);
     assert!(shown(&a, ThemeName::Nord) && !a.settings.is_dirty());
-
-    edit(&mut a, Edit::Reset);
-    assert!(shown(&a, ThemeName::Dark) && a.settings.is_dirty());
-    edit(&mut a, Edit::Discard);
-    assert!(shown(&a, ThemeName::Nord) && !path.exists());
 
     edit(&mut a, Edit::Theme(ThemeName::Dracula));
     edit(&mut a, Edit::Save);
@@ -1390,11 +1372,11 @@ fn escape_closes_the_topmost_first() {
     open(&mut a, &["Saga"]);
     act(&mut a, Action::Download);
     act(&mut a, Action::Show(View::Settings));
-    edit(&mut a, Edit::AskReset);
+    edit(&mut a, Edit::AskClear(Target::One(Item::Settings)));
     act(&mut a, Action::Open(0));
     act(&mut a, Action::Peek(done));
     let _ = a.update(Message::RequestQuit);
-    let up = |a: &App| [a.quitting.is_some(), a.peek.is_some(), a.detail.is_some(), a.settings.asking];
+    let up = |a: &App| [a.quitting.is_some(), a.peek.is_some(), a.detail.is_some(), a.storage.asking.is_some()];
     assert_eq!(up(&a), [true; 4]);
     // The question is answered before anything else happens
     press(&mut a, Modifiers::COMMAND, letter("1"));
@@ -1762,6 +1744,14 @@ fn a_reset_of_the_settings_is_written_at_once() {
     let path = dir.join("config.toml");
     let mut a = app(&dir, config::tests::changed());
     type_in(&mut a, Field::Quality, "7");
+    // Neither Esc nor another tab leaves the question, or resets anything
+    ask(&mut a, Target::One(Item::Settings));
+    press(&mut a, Modifiers::empty(), ESCAPE);
+    assert_eq!(a.storage.asking, None);
+    ask(&mut a, Target::One(Item::Settings));
+    act(&mut a, Action::Show(View::Browse));
+    act(&mut a, Action::Show(View::Settings));
+    assert_eq!(a.storage.asking, None);
     ask(&mut a, Target::One(Item::Settings));
     assert!(!path.exists() && a.settings.is_dirty());
     edit(&mut a, Edit::Clear(Target::One(Item::Settings)));
@@ -1769,6 +1759,26 @@ fn a_reset_of_the_settings_is_written_at_once() {
     assert!(a.config == AppConfig::default() && !a.settings.is_dirty() && a.settings.errors.is_empty());
     assert!(a.vine.is_none() && a.config.komga().is_none());
     assert_eq!(a.settings.note.as_ref().unwrap().1.as_deref(), Ok("Settings reset"));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_size_of_the_history_is_shown_once_it_is_known() {
+    let dir = temp_dir();
+    let mut a = downloading(&dir, AppConfig::default());
+    let id = a.downloads[0].id;
+    let _ = a.update(Message::Download { id, event: saved(&dir) });
+    let measured = |a: &mut App| {
+        assert_eq!(a.stored(Item::History).1.split(", ").last(), Some("Calculating…"));
+        let _ = a.update(Message::Measured { item: Item::History, id: a.last_id, usage: Usage { count: 1, bytes: 7 } });
+        a.stored(Item::History)
+    };
+    let _ = a.measure(Item::History);
+    assert_eq!(measured(&mut a), (true, "1 ended, 7 B".into()));
+    // It is another size once some are forgotten
+    clear_item(&mut a, Item::History);
+    assert_eq!(measured(&mut a), (false, "Empty, 7 B".into()));
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1782,12 +1792,12 @@ fn only_the_last_look_at_what_is_stored_counts() {
     act(&mut a, Action::Show(View::Settings));
     let item = Item::Backups;
     let _ = a.update(Message::Measured { item, id: id - 1, usage: usage(1) });
-    assert_eq!(a.stored(item), (false, "Looking...".into()));
+    assert_eq!(a.stored(item), (false, "Calculating…".into()));
     let _ = a.update(Message::Measured { item, id: a.last_id, usage: usage(2) });
     assert_eq!(a.stored(item), (true, "2 files, 1 B".into()));
     // Looked at anew, and until then not to be cleared again
     clear_item(&mut a, item);
-    assert_eq!(a.stored(item), (false, "Looking...".into()));
+    assert_eq!(a.stored(item), (false, "Calculating…".into()));
     let _ = a.update(Message::Cleared { item, result: Err("cannot delete x".into()) });
     assert!(a.settings.note.as_ref().is_some_and(|(_, note)| note.is_err()));
     let _ = a.update(Message::Measured { item, id: a.last_id, usage: Usage::default() });
@@ -2871,7 +2881,7 @@ fn storage_does_not_look_at_the_staging_directories_while_they_are_cleaned_up() 
     let mut a = starting(&dir, AppConfig::default(), None);
     act(&mut a, Action::Show(View::Settings));
     assert!(!a.sweep().stores.iter().any(|(item, _)| *item == Item::Leftovers));
-    assert_eq!(a.stored(Item::Leftovers), (false, "Looking...".into()));
+    assert_eq!(a.stored(Item::Leftovers), (false, "Calculating…".into()));
     look_at_earlier(&mut a);
     assert_eq!((std::fs::read(&part).unwrap(), a.downloads[0].bytes_downloaded), (b"123456789".to_vec(), 9));
     assert!(a.sweep().stores.iter().any(|(item, _)| *item == Item::Leftovers));

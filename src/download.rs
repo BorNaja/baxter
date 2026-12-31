@@ -1045,9 +1045,7 @@ async fn try_mirror(
     let whole = response.status() == StatusCode::RANGE_NOT_SATISFIABLE;
     let known = resumed.as_ref().filter(|_| whole).and_then(|r| r.part.file_stem()?.to_str());
     let mut name = given.unwrap_or_else(|| format!("{}.cbz", known.map_or_else(|| safe_filename(title), String::from)));
-    if config.clean_filenames {
-        name = naming::clean_name(&name);
-    }
+    name = saved_name(config, name);
     let dest = dir.join(name);
 
     // Download to a temp file, so that a finished name means a finished file
@@ -1162,8 +1160,7 @@ async fn place(
         spare: None,
     };
     let stem = folder_name(&file);
-    let series = config.group_by_series.then(|| naming::series_name(title)).flatten();
-    let folder = options.folder.clone().or(series).unwrap_or_else(|| stem.clone());
+    let folder = folder_for(config, options.folder.clone(), title, &stem);
     let config = config.clone();
     let cancelled = Arc::new(AtomicBool::new(is_cancelled(cancel)));
     let flag = cancelled.clone();
@@ -1323,6 +1320,30 @@ fn report_damaged(mut placed: archive::Placed) -> Result<archive::Placed, archiv
         None => warning,
     });
     Ok(placed)
+}
+
+/// The name to save a file under that a server calls `name`
+fn saved_name(config: &AppConfig, name: String) -> String {
+    if config.clean_filenames { naming::clean_name(&name) } else { name }
+}
+
+/// The folder in the output directory: the `given` one, or that of the series, or else one of its own
+fn folder_for(config: &AppConfig, given: Option<String>, title: &str, stem: &str) -> String {
+    let series = || config.group_by_series.then(|| naming::series_name(title)).flatten();
+    given.or_else(series).unwrap_or_else(|| stem.to_string())
+}
+
+/// Where the comic `title` would be saved. `name` is what the server calls its file: a whole `.cbr`
+/// or a `.zip` of pages. `found` is what ComicVine would say of its series, if it is asked.
+pub fn preview(config: &AppConfig, extractor: Option<Extractor>, found: Option<(&str, u32)>, title: &str, name: &str) -> PathBuf {
+    let name = PathBuf::from(saved_name(config, name.into()));
+    let found = found.filter(|_| config.organize_series_folders);
+    let given = found.and_then(|(series, year)| naming::series_folder(series, Some(year)));
+    let folder = folder_for(config, given, title, &folder_name(&name));
+    let unpacked = config.auto_unzip && archive::is_zip(&name);
+    let converted = config.convert_cbr && extractor.is_some() && has_extension(&name, &["cbr"]);
+    let name = if unpacked || converted { name.with_extension("cbz") } else { name };
+    config.output_path().join(folder).join(name)
 }
 
 /// The folder for a downloaded file: its name without the extension
@@ -3090,6 +3111,39 @@ pub mod tests {
         let names: Vec<String> = files_in(&dir).into_iter().map(|(name, _)| name).collect();
         assert_eq!(names, ["Pack/Pack.zip", "Saga 003 (Digital)/Saga 003 (Digital).cbz", "Saga/Saga 002.cbz"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_preview_says_where_a_download_goes() {
+        let cbr = "Saga 001 (2012) (Digital) (x-Empire).cbr";
+        let zip = "Saga 002 (2012) (Digital) (x-Empire).zip";
+        for flags in 0..16 {
+            let on = |bit: u32| flags & (1 << bit) != 0;
+            let dir = temp_dir();
+            let mut options = into_dir(&dir);
+            let config = &mut options.config;
+            (config.clean_filenames, config.auto_unzip, config.group_by_series) = (on(0), on(1), on(2));
+            // Without a program for it, a .cbr stays one
+            (config.convert_cbr, config.verify_archives) = (on(3), false);
+            let mut expected = Vec::new();
+            for (name, body) in [(cbr, b"Rar!\x1a\x07\x01\x00".to_vec()), (zip, zip_of(&[("1.jpg", b"1"), ("2.jpg", b"2")]))] {
+                download_with(name, &body, &options).await.unwrap();
+                // The title that `download_with` gives
+                let path = preview(&options.config, None, None, "Saga #2 (2012)", name);
+                expected.push(path.strip_prefix(&dir).unwrap().to_string_lossy().into_owned());
+            }
+            let mut names: Vec<String> = files_in(&dir).into_iter().map(|(name, _)| name).collect();
+            names.sort();
+            expected.sort();
+            assert_eq!(names, expected, "{flags:04b}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let config = AppConfig { output_dir: "/c".into(), convert_cbr: true, ..AppConfig::default() };
+        let of = |config: &AppConfig, found| preview(config, Some(Extractor::Unrar), found, "Saga #1", cbr);
+        assert_eq!(of(&config, Some(("Saga", 2012))), config.output_path().join("Saga (2012)/Saga 001 (2012).cbz"));
+        // As in `DownloadOptions::new`
+        let off = AppConfig { organize_series_folders: false, ..config.clone() };
+        assert_eq!(of(&off, Some(("Saga", 2012))), of(&config, None));
     }
 
     #[tokio::test]

@@ -136,7 +136,7 @@ impl App {
             }
             Shortcut::Dismiss if self.peek.is_some() => Action::ClosePeek,
             Shortcut::Dismiss if self.detail.is_some() => Action::CloseDetail,
-            Shortcut::Dismiss if self.settings.asking || self.storage.asking.is_some() => Action::Settings(Edit::KeepAll),
+            Shortcut::Dismiss if self.storage.asking.is_some() => Action::Settings(Edit::KeepAll),
             // The rest is for the view, not for what is under an overlay
             _ if covered => return Task::none(),
             Shortcut::NextInput => return operation::focus_next().chain(focus::reveal()),
