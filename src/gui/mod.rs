@@ -183,25 +183,28 @@ fn error_bar(line: Option<Element<'_, Action>>) -> Element<'_, Action> {
 }
 
 fn header(app: &App) -> Element<'_, Action> {
-    let tab = |label: String, view: View| {
-        // What is not saved yet is marked
-        let dot =
-            (view == View::Settings && app.settings.is_dirty()).then(|| container(space()).width(7).height(7).style(theme::dot));
-        let label = row![text(label).size(15)].push(dot).spacing(7).align_y(iced::Center);
+    let tab = |label: &'static str, view: View, mark: Option<Element<'static, Action>>| {
+        let label = row![text(label).size(15)].push(mark).spacing(7).align_y(iced::Center);
         button(label).padding([7, 14]).style(theme::nav(app.view == view)).on_press(Action::Show(view))
     };
-    let downloads = match app.unfinished() {
-        0 => "Downloads".to_string(),
-        n => format!("Downloads ({n})"),
-    };
+    let unfinished = app.unfinished();
+    let count = container(text(unfinished).size(12)).padding([1, 7]).style(theme::count(!app.active.is_empty()));
+    // What is not saved yet is marked
+    let dot = app.settings.is_dirty().then(|| container(space()).width(7).height(7).style(theme::dot).into());
+    // Downloads has all of it, and Settings its own bar at the bottom
+    let activity = (app.view == View::Browse).then(|| {
+        let style = theme::toggle(app.activity, !app.active.is_empty());
+        button(text("Activity").size(13)).padding([5, 12]).style(style).on_press(Action::ToggleActivity)
+    });
+    let note = text(app.komga_note.as_deref().unwrap_or_default()).size(12).style(theme::muted);
     let bar = row![
         text("baxter").size(20).style(theme::accent),
         space().width(12),
-        tab("Browse".into(), View::Browse),
-        tab(downloads, View::Downloads),
-        tab("Settings".into(), View::Settings),
-        space().width(Fill),
-        text(app.komga_note.as_deref().unwrap_or_default()).size(12).style(theme::muted),
-    ];
-    container(bar.spacing(6).align_y(iced::Center)).padding([10, 20]).width(Fill).style(theme::bar).into()
+        tab("Browse", View::Browse, None),
+        tab("Downloads", View::Downloads, (unfinished > 0).then(|| count.into())),
+        tab("Settings", View::Settings, dot),
+        container(note).align_right(Fill),
+    ]
+    .push(activity);
+    column![container(bar.spacing(6).align_y(iced::Center)).padding([8, 20]).width(Fill).style(theme::bar), theme::line()].into()
 }

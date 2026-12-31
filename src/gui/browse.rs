@@ -1,6 +1,7 @@
 //! The Browse view: feeds, search, filters and the results, as a list, pages of
 //! covers, or one grid that grows as it is scrolled.
 
+use super::downloads;
 use super::marquee::{Drag, Marquee};
 use super::menu::Menu;
 use super::state::{Action, App, Cover, Message, View};
@@ -34,6 +35,8 @@ pub const SEARCH: &str = "search";
 const NEAR_END: f32 = 500.0;
 /// Below this width the search gets a row of its own
 const NARROW: f32 = 960.0;
+/// How high the list of the downloads is at most
+const ACTIVITY: f32 = 240.0;
 /// How high a line of a title is
 const TITLE_LINE: f32 = 18.2;
 /// How high the content of a line of the list is, which its button needs
@@ -602,7 +605,9 @@ pub fn view(app: &App) -> Element<'_, Action> {
     responsive(|size| {
         let narrow = size.width < NARROW;
         let results = container(results(app)).height(Fill);
-        column![controls(&app.browse, narrow), results, status(app, narrow)].into()
+        // Always there, so that what follows keeps its place
+        let activity = container(app.activity.then(|| downloads::activity(app, (size.height * 0.4).min(ACTIVITY))));
+        column![controls(&app.browse, narrow), results, activity, status(app, narrow)].into()
     })
     .into()
 }
@@ -627,9 +632,9 @@ fn controls(browse: &Browse, narrow: bool) -> Element<'_, Action> {
         .on_press(Action::ToggleFilters);
     let views = [("Scroll", ViewMode::Scroll), ("Grid", ViewMode::Grid), ("List", ViewMode::List)].map(|(label, view)| {
         let style = theme::nav(browse.view == view);
-        button(text(label).size(13)).padding([6, 10]).style(style).on_press(Action::ViewAs(view)).into()
+        button(text(label).size(13)).padding([4, 10]).style(style).on_press(Action::ViewAs(view)).into()
     });
-    let (feeds, views) = (row(feeds).spacing(4), row(views).spacing(2));
+    let (feeds, views) = (row(feeds).spacing(4), container(row(views).spacing(2)).padding(2).style(theme::group));
     let mut controls = match narrow {
         false => column![row![feeds, search, toggle, views].spacing(14).align_y(Center)],
         true => {
@@ -896,7 +901,8 @@ pub fn badge(owned: &Owned) -> Element<'_, Action> {
     tooltip(badge, reason, tooltip::Position::Top).into()
 }
 
-/// What is shown, the buttons to turn pages, and what to do with the selected comics. It is as high
+/// The buttons to turn pages, what is shown, what to do with the selected comics, and what the queue
+/// does. It is as high
 /// with a selection as without, so that the results do not move below the mouse.
 fn status(app: &App, narrow: bool) -> Element<'_, Action> {
     let browse = &app.browse;
@@ -909,26 +915,29 @@ fn status(app: &App, narrow: bool) -> Element<'_, Action> {
         None => format!("{}, page {}", browse.feed.label(), browse.page),
     };
     let selected = browse.selection.len();
-    if selected > 0 {
-        let count = format!("{selected} selected");
-        shown = if narrow { count } else { format!("{count}  |  {shown}") };
+    // Where there is no room for all
+    let short = narrow && selected > 0;
+    if short {
+        shown = String::new();
     }
     if browse.copied.is_some() {
         shown = "Link copied".to_string();
     }
-    let shown = container(text(shown).size(13).style(theme::muted)).center_x(Fill);
+    let shown = container(text(shown).size(13).wrapping(text::Wrapping::None).style(theme::muted)).width(Fill).clip(true);
     let idle = browse.loading.is_none();
     let turn = |label, action, possible: bool| {
-        let turn = button(text(label).size(14)).padding([6, 16]).style(theme::secondary);
+        let turn = button(text(label).size(13)).padding([5, 14]).style(theme::secondary);
         (!scroll).then(|| turn.on_press_maybe((idle && possible).then_some(action)))
     };
+    let queue = button(text(app.queue_status()).size(13)).padding([5, 12]).style(theme::nav(app.activity));
+    let queue = queue.on_press(Action::ToggleActivity);
     let bar = row![]
         .push(turn("Prev", Action::PreviousPage, browse.page > 1))
+        .push(turn("Next", Action::NextPage, browse.has_next()))
         .push(shown)
         .push((selected > 0).then(|| selection_buttons(app)))
-        .push(turn("Next", Action::NextPage, browse.has_next()));
-    let padding = if scroll { [6, 20] } else { [10, 20] };
-    container(bar.spacing(12).height(30).align_y(Center)).padding(padding).style(theme::bar).into()
+        .push((!short).then_some(queue));
+    column![theme::line(), container(bar.spacing(12).height(30).align_y(Center)).padding([5, 20]).style(theme::bar)].into()
 }
 
 fn selection_buttons(app: &App) -> Element<'_, Action> {
@@ -940,7 +949,13 @@ fn selection_buttons(app: &App) -> Element<'_, Action> {
     };
     let download = small(label).style(theme::primary).on_press_maybe((queueable > 0).then_some(Action::QueueSelected));
     let details = app.browse.only_selected().map(|index| small("Details".into()).on_press(Action::Open(index)));
-    row![download].push(details).push(small("Clear".into()).on_press(Action::ClearSelection)).spacing(8).into()
+    let count = text(format!("{} selected", app.browse.selection.len())).size(13).style(theme::accent);
+    row![count, download]
+        .align_y(Center)
+        .push(details)
+        .push(small("Clear".into()).on_press(Action::ClearSelection))
+        .spacing(8)
+        .into()
 }
 
 #[cfg(test)]

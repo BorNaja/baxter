@@ -232,6 +232,25 @@ impl App {
         self.downloads.iter().filter(|t| t.is_unfinished()).count()
     }
 
+    /// What the queue does, in a line
+    pub fn queue_status(&self) -> String {
+        use DownloadStatus::{Choosing, Downloading, Extracting, Paused, Pending};
+        let count = |status| self.downloads.iter().filter(|t| t.status == status).count();
+        let states = [
+            (Downloading, "downloading"),
+            (Extracting, "processing"),
+            (Choosing, "to choose"),
+            (Pending, "queued"),
+            (Paused, "paused"),
+        ];
+        let counts = states.map(|(status, name)| (count(status), name)).into_iter().filter(|(n, _)| *n > 0);
+        let mut parts: Vec<String> = counts.map(|(n, name)| format!("{n} {name}")).collect();
+        if self.syncing.is_some() {
+            parts.push("syncing".into());
+        }
+        if parts.is_empty() { "Queue idle".into() } else { parts.join(" · ") }
+    }
+
     /// The downloads that are not over yet of the page at `url`
     pub fn unfinished_of(&self, url: &str) -> impl Iterator<Item = &DownloadTask> {
         self.downloads.iter().filter(move |t| t.is_unfinished() && t.url == url)
@@ -618,6 +637,15 @@ pub fn view(app: &App) -> Element<'_, Action> {
         list = list.push(text(format!("{hidden} older downloads are not shown")).size(13).style(theme::muted));
     }
     column![bar, scrollable(container(list).padding([4, 20])).width(Fill).height(Fill)].into()
+}
+
+/// The downloads below the results in Browse, `height` high
+pub fn activity(app: &App, height: f32) -> Element<'_, Action> {
+    let list: Element<'_, Action> = match app.downloads.is_empty() {
+        true => center(text("No downloads yet").size(13).style(theme::muted)).into(),
+        false => scrollable(column(app.listed().map(|t| entry(app, t))).spacing(8).padding([10, 20])).width(Fill).into(),
+    };
+    column![theme::line(), container(list).width(Fill).height(Fill)].height(height).into()
 }
 
 /// Rounded up, as "27s", "4m 12s" or "1h 04m"

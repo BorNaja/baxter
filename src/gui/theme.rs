@@ -5,8 +5,8 @@ use crate::config::ThemeName;
 use iced::overlay::menu;
 use iced::theme::palette::{Extended, Pair};
 use iced::theme::{self, Base, Mode};
-use iced::widget::{button, container, pick_list, progress_bar, text, text_input};
-use iced::{Border, Color, Shadow, Theme, border, color};
+use iced::widget::{Container, button, container, pick_list, progress_bar, space, text, text_input};
+use iced::{Border, Color, Fill, Shadow, Theme, border, color};
 use std::sync::LazyLock;
 
 struct Palette {
@@ -517,6 +517,26 @@ pub fn placeholder(theme: &Theme) -> container::Style {
 
 pub fn bar(theme: &Theme) -> container::Style {
     container::Style::default().background(colors(theme).surface)
+}
+
+/// Between a bar and what is beside it
+pub fn line<'a, Message: 'a>() -> Container<'a, Message> {
+    container(space()).width(Fill).height(1).style(|theme| container::Style::default().background(colors(theme).border))
+}
+
+/// Around buttons of which one is active
+pub fn group(theme: &Theme) -> container::Style {
+    let p = colors(theme);
+    container::Style::default().background(p.surface).border(border::rounded(10).width(1).color(p.border))
+}
+
+/// How many there are of what a label names. In the accent's color while something runs.
+pub fn count(running: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let p = colors(theme);
+        let (fill, text) = if running { (p.accent, p.on_accent) } else { (p.raised, p.text) };
+        container::Style::default().background(fill).color(text).border(outline(if running { p.accent } else { p.border }))
+    }
 }
 
 pub fn error_bar(theme: &Theme) -> container::Style {

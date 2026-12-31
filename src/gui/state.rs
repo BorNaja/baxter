@@ -59,6 +59,8 @@ pub enum Action {
     ApplyFilters,
     ClearFilters,
     ToggleFilters,
+    /// Open or close the list of the downloads below the results
+    ToggleActivity,
     Sort(SortBy),
     ViewAs(ViewMode),
     /// The results show from `y` on, `height` of all their `content`, in pixels
@@ -261,6 +263,8 @@ pub struct App {
     /// The keys that are held, as clicks do not tell
     pub modifiers: Modifiers,
     pub browse: Browse,
+    /// Whether Browse shows the downloads below the results
+    pub activity: bool,
     pub detail: Option<Detail>,
     pub peek: Option<Viewer>,
     pub error: Option<String>,
@@ -324,6 +328,7 @@ impl App {
             view: View::Browse,
             modifiers: Modifiers::empty(),
             browse: Browse::new(&config),
+            activity: false,
             detail: None,
             peek: None,
             error: unread,
@@ -487,6 +492,7 @@ impl App {
                 return self.apply_filters();
             }
             Action::ToggleFilters => self.browse.filters_open = !self.browse.filters_open,
+            Action::ToggleActivity => self.activity = !self.activity,
             Action::Sort(sort) => return self.sort_by(sort),
             Action::ViewAs(view) => return self.set_view(view),
             Action::Scrolled { y, height, content } => return self.scrolled(y, height, content),

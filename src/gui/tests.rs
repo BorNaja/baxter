@@ -2980,6 +2980,26 @@ fn a_menu_offers_what_the_downloads_of_the_comic_allow() {
 }
 
 #[test]
+fn the_status_bar_says_what_the_queue_does() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { max_concurrent_downloads: 2, ..AppConfig::default() });
+    bring(&mut a, 0..4, 2, true);
+    assert_eq!(a.queue_status(), "Queue idle");
+    queue(&mut a, &[0, 1, 2, 3]);
+    assert_eq!(a.queue_status(), "2 downloading · 2 queued");
+    a.downloads[0].status = DownloadStatus::Extracting;
+    let last = a.downloads[3].id;
+    act(&mut a, Action::Pause(last));
+    assert_eq!(a.queue_status(), "1 downloading · 1 processing · 1 queued · 1 paused");
+    // What is over does not count
+    act(&mut a, Action::PauseAll);
+    a.downloads[0].status = DownloadStatus::Completed;
+    assert_eq!(a.queue_status(), "3 paused");
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_copied_link_is_said_until_the_last_one_was_long_enough() {
     let dir = temp_dir();
     let mut a = app(&dir, AppConfig::default());
