@@ -86,7 +86,7 @@ Storage, at the end of the Settings tab, shows what baxter stores and clears it:
 |---|---|
 | `Ctrl+1`, `Ctrl+2`, `Ctrl+3` | Browse, Downloads, Settings (also `Ctrl+,`) |
 | `Ctrl+L` | Search |
-| `Ctrl+R`, `F5` | Refresh the results |
+| `Ctrl+R`, `F5` | Refresh the results, and the pages of comics opened before |
 | `Ctrl+S` | Save the settings |
 | `Ctrl+A` | Select all results, or those of the page in Grid and List |
 | `Enter` | Open the selected comic, if it is the only one |

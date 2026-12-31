@@ -275,6 +275,10 @@ pub struct App {
     /// Whether Browse shows the downloads below the results
     pub activity: bool,
     pub detail: Option<Detail>,
+    /// What the pages of opened comics said in this session, by their addresses, until a refresh
+    pub pages: HashMap<String, ComicDetails>,
+    /// The same of ComicVine, by address and title, as it is asked about both
+    pub vine_answers: HashMap<(String, String), VineAnswer>,
     pub peek: Option<Viewer>,
     pub error: Option<String>,
     /// Why the settings are the defaults, until some are saved
@@ -339,6 +343,8 @@ impl App {
             browse: Browse::new(&config),
             activity: false,
             detail: None,
+            pages: HashMap::new(),
+            vine_answers: HashMap::new(),
             peek: None,
             error: unread,
             config_warning: warning,
@@ -406,9 +412,7 @@ impl App {
             }
             Message::Details { id, result } => self.show_details(id, result),
             Message::Vine { id, result } => {
-                if let Some(detail) = &mut self.detail {
-                    detail.vine.finish(id, result);
-                }
+                self.show_vine(id, result);
                 Task::none()
             }
             Message::Komga { id, .. } if id != self.komga_request => Task::none(),
@@ -512,7 +516,11 @@ impl App {
             Action::Query(query) => self.browse.query = query,
             Action::Search => return self.search(),
             Action::Filter(index, value) => self.browse.type_filter(index, value),
-            Action::ApplyFilters => return self.apply_filters(),
+            Action::ApplyFilters => {
+                // A refresh, after which the pages may have changed too
+                self.pages.clear();
+                return self.apply_filters();
+            }
             Action::ClearFilters => {
                 self.browse.typed = Default::default();
                 self.reset_sort();

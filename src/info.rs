@@ -19,6 +19,7 @@ pub struct VineState {
     request: u64,
 }
 
+#[derive(Clone)]
 pub struct VineAnswer {
     pub matches: Vec<ComicVineMatch>,
     pub meta: Option<MergedMetadata>,
@@ -31,9 +32,14 @@ impl VineState {
         *self = Self { matches: std::mem::take(&mut self.matches), loading: true, request, ..Self::default() };
     }
 
+    /// Whether the answer to `request` is still to come
+    pub fn awaits(&self, request: u64) -> bool {
+        self.loading && self.request == request
+    }
+
     /// Take in the answer to `request`, unless another was started since
     pub fn finish(&mut self, request: u64, result: Result<VineAnswer>) {
-        if self.request != request {
+        if !self.awaits(request) {
             return;
         }
         self.loading = false;

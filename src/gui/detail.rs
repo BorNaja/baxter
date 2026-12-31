@@ -7,7 +7,7 @@ use super::theme;
 use crate::books::{self, BookPicker};
 use crate::comicvine::Confidence;
 use crate::download::{DownloadOptions, DownloadTask};
-use crate::info::{self, VineState};
+use crate::info::{self, VineAnswer, VineState};
 use crate::ownership::Owned;
 use crate::peek::{self, Peek};
 use crate::scraper::{self, ComicDetails, ComicResult};
@@ -81,6 +81,19 @@ impl Detail {
             _ => None,
         })
     }
+
+    fn show(&mut self, details: ComicDetails) {
+        if details.groups.len() > 1 {
+            let mut page = DownloadTask::new(0, self.comic.title.clone(), self.comic.page_url.clone());
+            page.groups.clone_from(&details.groups);
+            self.picker = Some(BookPicker::new(&page));
+        }
+        self.page = Page::Ready(details);
+    }
+
+    fn vine_key(comic: &ComicResult) -> (String, String) {
+        (comic.page_url.clone(), comic.title.clone())
+    }
 }
 
 impl App {
@@ -105,12 +118,18 @@ impl App {
         if let Some(client) = self.vine.clone() {
             let (id, comic) = (self.next_id(), comic.clone());
             vine.start(id);
-            let look = async move { Message::Vine { id, result: info::lookup(&client, &comic).await } };
-            let (task, look) = Task::future(look).abortable();
-            (lookup, handle) = (task, Some(look.abort_on_drop()));
+            if let Some(answer) = self.vine_answers.get(&Detail::vine_key(&comic)) {
+                vine.finish(id, Ok(answer.clone()));
+            } else {
+                let look = async move { Message::Vine { id, result: info::lookup(&client, &comic).await } };
+                let (task, look) = Task::future(look).abortable();
+                (lookup, handle) = (task, Some(look.abort_on_drop()));
+            }
         }
         let owned = self.owned(&comic.title, &comic.page_url);
-        self.detail = Some(Detail {
+        // A download that waits for a choice needs the books as they are now
+        let known = self.pages.get(&comic.page_url).filter(|_| waiting.is_none()).cloned();
+        let mut detail = Detail {
             comic,
             owned,
             page: Page::Loading,
@@ -121,8 +140,19 @@ impl App {
             strip: None,
             _lookup: handle,
             _fetch: None,
-        });
-        Task::batch([self.fetch_details(), lookup, self.load_strip()])
+        };
+        let page = match known {
+            Some(details) => {
+                detail.show(details);
+                self.detail = Some(detail);
+                self.load_covers()
+            }
+            None => {
+                self.detail = Some(detail);
+                self.fetch_details()
+            }
+        };
+        Task::batch([page, lookup, self.load_strip()])
     }
 
     /// Read the first pages of the open comic, if it was downloaded, unless they are there. Called
@@ -160,17 +190,22 @@ impl App {
         let Some(detail) = self.detail.as_mut().filter(|d| d.request == id) else { return Task::none() };
         match result {
             Ok(details) => {
-                if details.groups.len() > 1 {
-                    let mut page = DownloadTask::new(0, detail.comic.title.clone(), detail.comic.page_url.clone());
-                    page.groups.clone_from(&details.groups);
-                    detail.picker = Some(BookPicker::new(&page));
-                }
-                detail.page = Page::Ready(details);
+                self.pages.insert(detail.comic.page_url.clone(), details.clone());
+                detail.show(details);
             }
             Err(e) => detail.page = Page::Failed(format!("{e:#}")),
         }
         // Its page may name a cover that the listing did not
         self.load_covers()
+    }
+
+    /// Keep the answer for the session too, unless it is an error or for a comic opened before
+    pub fn show_vine(&mut self, id: u64, result: Result<VineAnswer>) {
+        let Some(detail) = self.detail.as_mut().filter(|d| d.vine.awaits(id)) else { return };
+        if let Ok(answer) = &result {
+            self.vine_answers.insert(Detail::vine_key(&detail.comic), answer.clone());
+        }
+        detail.vine.finish(id, result);
     }
 
     /// The ticked books that are not on their way already

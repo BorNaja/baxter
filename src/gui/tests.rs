@@ -18,6 +18,7 @@ use crate::diskcache::DiskCache;
 use crate::download::tests::{gated_server, into_dir, serve_routes, temp_dir, wait_for_parts};
 use crate::download::{DownloadEvent, DownloadStatus, MirrorState, Outcome, Resume, Saved, http_client};
 use crate::history::{History, State};
+use crate::info::VineAnswer;
 use crate::notify::Notice;
 use crate::peek::Peek;
 use crate::rsync::SyncState;
@@ -99,6 +100,8 @@ fn open(app: &mut App, groups: &[&str]) {
     if app.detail.is_some() {
         act(app, Action::CloseDetail);
     }
+    // Its page may have something else by now
+    app.pages.clear();
     act(app, Action::Open(0));
     let details = ComicDetails { title: "Saga".into(), groups: groups.iter().map(|g| group(g)).collect(), ..Default::default() };
     let _ = app.update(Message::Details { id: app.last_id, result: Ok(details) });
@@ -2346,6 +2349,81 @@ fn a_click_opens_a_comic_beside_the_results() {
     press(&mut a, Modifiers::empty(), ESCAPE);
     act(&mut a, Action::Click(1));
     assert_eq!(is_open(&a), Some(comic(1).page_url));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn what_was_said_of_a_comic_is_kept_for_the_session() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig { comicvine_enabled: true, comicvine_api_key: "k".into(), ..AppConfig::default() });
+    bring(&mut a, 0..3, 2, true);
+    // Open a comic, and say which requests that led to: of ComicVine and of its page
+    let go = |a: &mut App, index: usize| {
+        let last = a.last_id;
+        act(a, Action::Open(index));
+        (last + 1..=a.last_id).collect::<Vec<_>>()
+    };
+    let page = |a: &mut App, id, result: anyhow::Result<&[&str]>| {
+        let details = |groups: &[&str]| ComicDetails { groups: groups.iter().map(|g| group(g)).collect(), ..Default::default() };
+        let _ = a.update(Message::Details { id, result: result.map(details) });
+    };
+    let vine = |a: &mut App, id, result: anyhow::Result<()>| {
+        let _ = a.update(Message::Vine { id, result: result.map(|()| VineAnswer { matches: Vec::new(), meta: None }) });
+    };
+    let books = |a: &App| a.detail.as_ref().unwrap().picker.as_ref().map(|p| p.groups.len());
+    let note = |a: &App| a.detail.as_ref().unwrap().vine.note.clone();
+
+    // Clicking on through them, late answers are for no other comic, and are not kept
+    let first = go(&mut a, 0);
+    let second = go(&mut a, 1);
+    vine(&mut a, first[0], Ok(()));
+    page(&mut a, first[1], Ok(&["Book 1", "Book 2"]));
+    assert_eq!((books(&a), note(&a)), (None, None));
+    assert!(a.pages.is_empty() && a.vine_answers.is_empty());
+    // Nor are errors
+    vine(&mut a, second[0], Err(anyhow::anyhow!("offline")));
+    page(&mut a, second[1], Err(anyhow::anyhow!("offline")));
+    assert_eq!(note(&a).as_deref(), Some("offline"));
+    assert!(a.pages.is_empty() && a.vine_answers.is_empty());
+
+    let first = go(&mut a, 0);
+    vine(&mut a, first[0], Ok(()));
+    page(&mut a, first[1], Ok(&["Book 1", "Book 2"]));
+    act(&mut a, Action::Tick(0));
+    go(&mut a, 1);
+    // Back again, it is all there at once, with nothing ticked
+    let again = go(&mut a, 0);
+    assert_eq!((books(&a), note(&a).as_deref()), (Some(2), Some("No ComicVine match")));
+    assert!(a.detail.as_ref().unwrap().picker.as_ref().unwrap().chosen().is_empty());
+    assert_eq!(again.len(), 1, "the page is not asked for");
+    // One that came late does not replace it
+    page(&mut a, first[1], Ok(&["Book 1"]));
+    assert_eq!(books(&a), Some(2));
+
+    // A refresh asks the page again, but not ComicVine
+    act(&mut a, Action::CloseDetail);
+    act(&mut a, Action::ApplyFilters);
+    bring(&mut a, 0..3, 2, true);
+    assert_eq!(go(&mut a, 0).len(), 2);
+    assert_eq!((books(&a), note(&a).as_deref()), (None, Some("No ComicVine match")));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_choice_of_books_asks_the_page_anew() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..1, 2, true);
+    queue(&mut a, &[0]);
+    let id = a.downloads[0].id;
+    let groups = vec![group("Book 1"), group("Book 2")];
+    let _ = a.update(Message::Download { id, event: DownloadEvent::Finished(Ok(Outcome::Choose(groups))) });
+    open(&mut a, &["Book 1", "Book 2"]);
+    assert_eq!(a.pages.len(), 1);
+    act(&mut a, Action::ChooseBooks(id));
+    assert!(a.detail.as_ref().unwrap().picker.is_none(), "it is on its way");
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
