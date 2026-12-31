@@ -21,6 +21,7 @@ use iced::widget::{
     responsive, row, scrollable, sensor, space, stack, text, text_input, tooltip,
 };
 use iced::{Center, ContentFit, Element, Fill, FillPortion, Padding, Size, Task, Theme, padding, task};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt::{self, Display};
 use std::ops::Range;
@@ -250,8 +251,9 @@ pub struct Browse {
     /// The load that last brought comics
     grown: u64,
     pub loading: Option<Load>,
-    /// How far down the results are scrolled, in pixels
-    offset: f32,
+    /// How far down the results are scrolled, in pixels. The view notes it in every frame, as a message
+    /// for that would build all of it anew.
+    offset: Cell<f32>,
     /// The first comic on screen
     top: usize,
     /// The comics on screen and around it, whose covers are loaded
@@ -289,7 +291,7 @@ impl Browse {
             page: 0,
             grown: 0,
             loading: None,
-            offset: 0.0,
+            offset: Cell::new(0.0),
             top: 0,
             near: 0..0,
             query: String::new(),
@@ -336,17 +338,17 @@ impl Browse {
     /// None if nothing moved.
     fn reflowed(&self, height: f32, content: f32, laid_out: (usize, f32)) -> Option<f32> {
         let old = self.laid_out.filter(|old| *old != laid_out)?;
-        let (shown, _) = self.drawn();
+        let ((shown, _), offset) = (self.drawn(), self.offset.get());
         let row =
             |index: usize, (columns, pitch): (usize, f32)| EDGE + (index.saturating_sub(shown.start) / columns) as f32 * pitch;
         let clicked = self.selection.anchor.as_ref().and_then(|url| self.comics.iter().position(|c| c.page_url == *url));
         let on_screen = |index: &usize| {
             let middle = row(*index, old) + (old.1 - GAP) / 2.0;
-            shown.contains(index) && (self.offset..self.offset + height).contains(&middle)
+            shown.contains(index) && (offset..offset + height).contains(&middle)
         };
         let index = clicked.filter(on_screen).unwrap_or(self.top);
         let most = (content - height).max(0.0);
-        Some((row(index, laid_out) - row(index, old) + self.offset).clamp(0.0, most))
+        Some((row(index, laid_out) - row(index, old) + offset).clamp(0.0, most))
     }
 
     /// The feed on its way, or else the one shown
@@ -407,7 +409,7 @@ impl Browse {
             return Task::none();
         }
         self.page = page;
-        self.offset = 0.0;
+        self.offset.set(0.0);
         self.near = self.shown();
         self.top = self.near.start;
         self.scroll_back()
@@ -415,7 +417,31 @@ impl Browse {
 
     /// Scroll to where the results were, such as after another view was up
     pub fn scroll_back(&self) -> Task<Message> {
-        operation::scroll_to(RESULTS, scrollable::AbsoluteOffset { x: 0.0, y: self.offset })
+        operation::scroll_to(RESULTS, scrollable::AbsoluteOffset { x: 0.0, y: self.offset.get() })
+    }
+
+    /// The first comic on screen, and those on it and around it, in results that show from `y` on
+    fn place(&self, y: f32, height: f32, content: f32, columns: usize) -> (usize, Range<usize>) {
+        let (shown, waiting) = self.drawn();
+        let near = |height| {
+            let near = near(y, height, content, shown.len() + waiting, columns);
+            (shown.start + near.start).min(shown.end)..(shown.start + near.end).min(shown.end)
+        };
+        (near(0.0).start, near(height))
+    }
+
+    /// Note where the results are in this frame. Returns whether that takes an [`Action::Scrolled`]:
+    /// if other comics are on screen, or they are laid out in another way.
+    fn passes(&self, y: f32, height: f32, content: f32, laid_out: (usize, f32)) -> bool {
+        if self.drawn().0.is_empty() {
+            return false;
+        }
+        if self.laid_out != Some(laid_out) {
+            // Where they were before is still needed
+            return true;
+        }
+        self.offset.set(y);
+        self.place(y, height, content, laid_out.0) != (self.top, self.near.clone())
     }
 
     /// The covers to have in memory
@@ -430,12 +456,12 @@ fn columns(width: f32, card: f32) -> usize {
     (((width - 2.0 * SIDE + GAP) / (card + GAP)) as usize).max(1)
 }
 
-/// Which of `len` comics in rows of one height are on screen, or up to a screen away.
+/// Which of `len` comics in rows of one height are on screen, or up to a screen away, in whole rows.
 /// The results are `content` high, and `height` of that shows from `y` on.
-fn near(y: f32, height: f32, content: f32, len: usize) -> Range<usize> {
+fn near(y: f32, height: f32, content: f32, len: usize, columns: usize) -> Range<usize> {
     let at = |y: f32| y.max(0.0) / content.max(1.0) * len as f32;
-    let end = (at(y + 2.0 * height).ceil() as usize).min(len);
-    (at(y - height) as usize).min(end)..end
+    let end = (at(y + 2.0 * height).ceil() as usize).next_multiple_of(columns).min(len);
+    (at(y - height) as usize / columns * columns).min(end)..end
 }
 
 impl App {
@@ -594,28 +620,25 @@ impl App {
         // The height is not known yet. This far down, the comic is on screen.
         let y = top as f32 / len.max(1) as f32;
         let there = operation::snap_to(RESULTS, scrollable::RelativeOffset { x: 0.0, y });
+        // From then on it stays there as more is added below, and not that far down in relation to all
+        let there = there.chain(operation::scroll_by(RESULTS, scrollable::AbsoluteOffset { x: 0.0, y: 0.0 }));
         Task::batch([there, self.load_covers()])
     }
 
     /// The results show from `y` on, `height` of all their `content`
     pub fn scrolled(&mut self, y: f32, height: f32, content: f32, laid_out: (usize, f32)) -> Task<Message> {
         let browse = &mut self.browse;
-        let (shown, waiting) = browse.drawn();
-        if shown.is_empty() {
+        if browse.drawn().0.is_empty() {
             // Only placeholders, or nothing: the comics come back to where they were
             return Task::none();
         }
         let moved = browse.reflowed(height, content, laid_out);
         browse.laid_out = Some(laid_out);
         let y = moved.unwrap_or(y);
-        browse.offset = y;
+        browse.offset.set(y);
         let there = if moved.is_some() { browse.scroll_back() } else { Task::none() };
-        let near = |height| {
-            let near = near(y, height, content, shown.len() + waiting);
-            (shown.start + near.start).min(shown.end)..(shown.start + near.end).min(shown.end)
-        };
-        browse.top = near(0.0).start;
-        let near = near(height);
+        let (top, near) = browse.place(y, height, content, laid_out.0);
+        browse.top = top;
         if near == browse.near {
             return there;
         }
@@ -686,8 +709,7 @@ impl App {
         } else {
             // The new ones are right below the window, or among the others if those are sorted
             browse.near.end = browse.shown().end;
-            // A dragged scrollbar keeps its place in relation to the height, which grew
-            browse.scroll_back()
+            Task::none()
         };
         Task::batch([scroll, self.load_covers()])
     }
@@ -859,18 +881,11 @@ fn results(app: &App, size: Size) -> Element<'_, Action> {
     if browse.view == ViewMode::Scroll && waiting == 0 {
         content = content.push(more(browse));
     }
-    scrollable(Marquee::new(content.padding([EDGE, side]), shown))
-        .id(RESULTS)
-        .on_scroll(move |v| Action::Scrolled {
-            y: v.absolute_offset().y,
-            height: v.bounds().height,
-            content: v.content_bounds().height,
-            columns,
-            pitch,
-        })
-        .width(Fill)
-        .height(Fill)
-        .into()
+    let content = Marquee::new(content.padding([EDGE, side]), shown).on_scroll(move |y, height, content| {
+        let passes = browse.passes(y, height, content, (columns, pitch));
+        passes.then_some(Action::Scrolled { y, height, content, columns, pitch })
+    });
+    scrollable(content).id(RESULTS).width(Fill).height(Fill).into()
 }
 
 /// The end of the scrolled results, which loads more as it comes near. After an error,
@@ -1130,12 +1145,15 @@ mod tests {
     #[test]
     fn covers_are_loaded_around_the_screen() {
         // 100 comics, 10 pixels each, in a window of 100
-        assert_eq!(near(0.0, 100.0, 1000.0, 100), 0..20);
-        assert_eq!(near(500.0, 100.0, 1000.0, 100), 40..70);
-        assert_eq!(near(900.0, 100.0, 1000.0, 100), 80..100);
+        assert_eq!(near(0.0, 100.0, 1000.0, 100, 1), 0..20);
+        assert_eq!(near(500.0, 100.0, 1000.0, 100, 1), 40..70);
+        assert_eq!(near(900.0, 100.0, 1000.0, 100, 1), 80..100);
         // Nothing there, or a layout that is out of date
-        assert_eq!(near(0.0, 100.0, 0.0, 0), 0..0);
-        assert_eq!(near(900.0, 100.0, 100.0, 5), 5..5);
+        assert_eq!(near(0.0, 100.0, 0.0, 0, 1), 0..0);
+        assert_eq!(near(900.0, 100.0, 100.0, 5, 1), 5..5);
+        // Whole rows of six
+        assert_eq!(near(500.0, 100.0, 1000.0, 100, 6), 36..72);
+        assert_eq!(near(900.0, 100.0, 1000.0, 100, 6), 78..100);
     }
 
     #[test]
@@ -1285,13 +1303,41 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_within_a_row_changes_nothing_but_the_offset() {
+        let mut browse = Browse::new(&AppConfig::default());
+        (browse.comics, browse.page) = (comics(60), 1);
+        let content = 2.0 * EDGE + 10.0 * 100.0 - GAP;
+        let passes = |browse: &Browse, y| browse.passes(y, 300.0, content, (6, 100.0));
+        assert!(passes(&browse, 0.0));
+        browse.laid_out = Some((6, 100.0));
+        let (mut told, mut last) = (0, 0.0);
+        for y in 0..700 {
+            last = y as f32;
+            if passes(&browse, last) {
+                (browse.top, browse.near) = browse.place(last, 300.0, content, 6);
+                told += 1;
+                // Not again for the same place
+                assert!(!passes(&browse, last));
+            }
+        }
+        // At most when a row comes to or leaves each of three edges
+        assert!((7..=21).contains(&told), "{told}");
+        assert_eq!((browse.offset.get(), browse.top), (last, 42));
+        // The old offset is kept for the comic that is to stay in place
+        assert!(browse.passes(5.0, 300.0, content, (4, 100.0)) && browse.offset.get() == last);
+        // Only placeholders
+        browse.comics.clear();
+        assert!(!passes(&browse, 5.0) && browse.offset.get() == last);
+    }
+
+    #[test]
     fn a_clicked_comic_stays_in_place_as_the_cards_change() {
         let mut browse = Browse::new(&AppConfig::default());
         browse.comics = comics(60);
         let reflowed = |browse: &Browse, content, laid_out| browse.reflowed(300.0, content, laid_out).map(f32::round);
         // 10 rows of 100 pixels, of which 300 show from the sixth on
         let content = |rows: f32| 2.0 * EDGE + rows * 100.0 - GAP + MORE;
-        (browse.offset, browse.top, browse.laid_out) = (EDGE + 500.0, 30, Some((6, 100.0)));
+        (browse.offset, browse.top, browse.laid_out) = (Cell::new(EDGE + 500.0), 30, Some((6, 100.0)));
         assert_eq!(reflowed(&browse, content(10.0), (6, 100.0)), None);
         // Not if more were added below either
         assert_eq!(reflowed(&browse, content(12.0), (6, 100.0)), None);
@@ -1307,7 +1353,7 @@ mod tests {
         assert_eq!(reflowed(&browse, content(15.0), (4, 100.0)), Some(EDGE + 700.0));
         // Nor is it scrolled past the end
         browse.selection.click(&comics(60), 59, PLAIN);
-        (browse.offset, browse.top) = (content(10.0) - 300.0, 42);
+        (browse.offset, browse.top) = (Cell::new(content(10.0) - 300.0), 42);
         assert_eq!(reflowed(&browse, content(3.0), (20, 100.0)), Some(content(3.0) - 300.0));
     }
 }

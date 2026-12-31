@@ -4,6 +4,7 @@ mod browse;
 mod detail;
 mod downloads;
 mod focus;
+mod glide;
 mod keys;
 mod marquee;
 mod menu;
@@ -171,7 +172,7 @@ fn view(app: &App) -> Element<'_, Message> {
     let layers = [Some(base.into()), menu::view(app), detail, peek, quit, Some(keys::Shield.into())];
     // A stack in any case: without the same root, `base` would lose its scroll position
     let view: Element<'_, Action> = stack(layers.into_iter().flatten()).into();
-    view.map(Message::Action)
+    glide::Glide::new(view.map(Message::Action), app.scale).into()
 }
 
 /// Always there, if empty: the page would lose its focus and scroll position if it moved up

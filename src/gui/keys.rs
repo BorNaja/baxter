@@ -6,6 +6,7 @@ use iced::advanced::{Clipboard, Layout, Renderer, Shell, Widget, layout, mouse, 
 use iced::keyboard::{self, Key, Modifiers, key::Code, key::Named, key::Physical};
 use iced::widget::operation;
 use iced::{Element, Event, Length, Rectangle, Size, Task, event, window};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Shortcut {
@@ -64,9 +65,15 @@ fn when_not_typing(key: &Key, physical: Physical, modifiers: Modifiers) -> Optio
 }
 
 /// For `event::listen_with`
-pub fn on_event(event: Event, status: event::Status, _: window::Id) -> Option<Message> {
+pub fn on_event(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
+    if let Event::Window(window::Event::Opened { .. } | window::Event::Rescaled(_)) = event {
+        return Some(Message::Rescaled(id));
+    }
     if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
-        return Some(Message::Modifiers(modifiers));
+        // On X11 they come with every turn of the wheel, and each message builds the whole view anew
+        static HELD: AtomicU32 = AtomicU32::new(0);
+        let changed = HELD.swap(modifiers.bits(), Relaxed) != modifiers.bits();
+        return changed.then_some(Message::Modifiers(modifiers));
     }
     let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, repeat, .. }) = event else { return None };
     // The shield captures those with Ctrl. Escape in a text input only leaves the input.

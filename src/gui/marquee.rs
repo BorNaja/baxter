@@ -49,11 +49,22 @@ pub struct Marquee<'a, R = iced::Renderer> {
     /// The index of the first comic
     first: usize,
     count: usize,
+    on_scroll: Option<Box<OnScroll<'a>>>,
 }
+
+/// Given how far the content is scrolled, how much of it shows, and how high all of it is
+type OnScroll<'a> = dyn Fn(f32, f32, f32) -> Option<Action> + 'a;
 
 impl<'a, R> Marquee<'a, R> {
     pub fn new(content: impl Into<Element<'a, Action, Theme, R>>, comics: std::ops::Range<usize>) -> Self {
-        Self { content: content.into(), first: comics.start, count: comics.len() }
+        Self { content: content.into(), first: comics.start, count: comics.len(), on_scroll: None }
+    }
+
+    /// Asked once for each frame. That of the scrollable sends a message for each event, of which a
+    /// touchpad has more than there are frames, and each message builds and lays out the whole view.
+    pub fn on_scroll(mut self, on_scroll: impl Fn(f32, f32, f32) -> Option<Action> + 'a) -> Self {
+        self.on_scroll = Some(Box::new(on_scroll));
+        self
     }
 
     /// Where the comics are
@@ -180,6 +191,11 @@ impl<R: Renderer> Widget<Action, Theme, R> for Marquee<'_, R> {
                 Held::Pressed { gap: true, .. } => shell.publish(Action::ClickGap),
                 Held::Pressed { .. } | Held::No => {}
             },
+            Event::Window(window::Event::RedrawRequested(_)) => {
+                let all = layout.bounds();
+                let told = self.on_scroll.as_ref().and_then(|told| told(viewport.y - all.y, viewport.height, all.height));
+                told.into_iter().for_each(|action| shell.publish(action));
+            }
             Event::Keyboard(keyboard::Event::KeyPressed { key: Key::Named(Named::Escape), .. }) => {
                 if let Held::Drawing { .. } = held {
                     *held = Held::Cancelled;

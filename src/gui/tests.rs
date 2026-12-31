@@ -275,7 +275,7 @@ fn only_covers_near_the_screen_are_loaded() {
     let _ = a.update(Message::Feed { id: a.last_id, result: Ok(Batch { comics, next: 2, end: true }) });
     act(&mut a, Action::Scrolled { y: 5000.0, height: 1000.0, content: 10_000.0, columns: 6, pitch: 600.0 });
     let covers: Vec<&str> = a.browse.covers().collect();
-    assert_eq!((covers[0], covers.len()), ("40", 30));
+    assert_eq!((covers[0], covers.len()), ("36", 36));
     assert!(a.cover("50").is_some() && a.cover("0").is_none());
     // The list has none
     act(&mut a, Action::ViewAs(ViewMode::List));

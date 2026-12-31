@@ -28,7 +28,7 @@ use anyhow::Result;
 use iced::keyboard::Modifiers;
 use iced::theme::Mode;
 use iced::widget::image;
-use iced::{Point, Task, Theme, system, task};
+use iced::{Point, Task, Theme, system, task, window};
 use reqwest::Client;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -206,6 +206,10 @@ pub enum Message {
     },
     /// What the desktop now prefers
     SystemTheme(Mode),
+    /// The window is on a screen that may have another scale
+    Rescaled(window::Id),
+    /// The scale it has
+    Scale(f32),
     /// The note with this id was up long enough
     SettingsNoteOver(u64),
     /// The same for the one that a link was copied
@@ -267,6 +271,8 @@ pub struct App {
     pub storage: Storage,
     /// What the desktop prefers, as far as it is known
     pub system: Mode,
+    /// How many pixels of the screen one of the layout is
+    pub scale: f32,
     pub client: Client,
     /// What `vine` is made from
     pub comicvine: ComicVine,
@@ -344,6 +350,7 @@ impl App {
             storage: Storage::default(),
             config_path,
             system: Mode::None,
+            scale: 1.0,
             extractor: Extractor::find(),
             has_rsync: process::find("rsync").is_some(),
             view: View::Browse,
@@ -462,6 +469,11 @@ impl App {
             Message::PeekPage { id, index, page } => self.peek_page(id, index, page),
             Message::SystemTheme(mode) => {
                 self.system = mode;
+                Task::none()
+            }
+            Message::Rescaled(id) => window::scale_factor(id).map(Message::Scale),
+            Message::Scale(scale) => {
+                self.scale = scale;
                 Task::none()
             }
             Message::SettingsNoteOver(id) => {
