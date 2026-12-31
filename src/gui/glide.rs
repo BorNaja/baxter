@@ -12,13 +12,15 @@ use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, keyboard, tou
 /// winit tells, so this is for Wayland.
 const COASTS: bool = cfg!(not(target_os = "macos"));
 /// How much of the movement before the fingers left counts for the speed
-const WINDOW: Duration = Duration::from_millis(100);
+const WINDOW: Duration = Duration::from_millis(70);
+/// Moves shorter than this, in pixels, do not count for it: fingers make them as they leave, in any direction
+const JITTER: f32 = 1.0;
 /// The least time that it is taken to have lasted, as events may come all at once
 const SPAN: Duration = Duration::from_millis(20);
 /// Fingers that were still for this long before they left do not throw
 const REST: Duration = Duration::from_millis(50);
 /// Speed falls to 1/e in this time, in seconds
-const SLOWDOWN: f32 = 0.325;
+const SLOWDOWN: f32 = 0.45;
 /// Speeds in pixels per second: the least to start with, the most, and where it stops
 const START: f32 = 80.0;
 const MOST: f32 = 6000.0;
@@ -32,6 +34,9 @@ struct Swipe(Vec<(Instant, Vector)>);
 
 impl Swipe {
     fn push(&mut self, now: Instant, by: Vector) {
+        if length(by) < JITTER {
+            return;
+        }
         // What was before a turn does not count
         if self.0.last().is_some_and(|(_, last)| last.x * by.x + last.y * by.y < 0.0) {
             self.0.clear();
@@ -119,13 +124,14 @@ struct State {
 /// Goes around all that scrolls
 pub struct Glide<'a, Message, Theme, R> {
     content: Element<'a, Message, Theme, R>,
-    /// How many pixels of the screen one of the layout is
-    scale: f32,
+    /// How far to scroll for each pixel that a touchpad says. Those are of the screen, though iced takes
+    /// them for its own.
+    gain: f32,
 }
 
 impl<'a, Message, Theme, R> Glide<'a, Message, Theme, R> {
-    pub fn new(content: impl Into<Element<'a, Message, Theme, R>>, scale: f32) -> Self {
-        Self { content: content.into(), scale }
+    pub fn new(content: impl Into<Element<'a, Message, Theme, R>>, gain: f32) -> Self {
+        Self { content: content.into(), gain }
     }
 }
 
@@ -188,8 +194,7 @@ impl<Message, Theme, R: Renderer> Widget<Message, Theme, R> for Glide<'_, Messag
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta: ScrollDelta::Pixels { x, y } }) => {
                 state.coast = None;
-                // iced passes on the pixels of the screen as if they were its own
-                let by = Vector::new(*x, *y) * (1.0 / self.scale);
+                let by = Vector::new(*x, *y) * self.gain;
                 content.update(inner, &pixels(by), layout, cursor, renderer, clipboard, shell, viewport);
                 if shell.is_event_captured() {
                     state.swipe.push(Instant::now(), by);
@@ -307,6 +312,16 @@ mod tests {
         let (mut fingers, now) = (Swipe::default(), Instant::now());
         (0..3).for_each(|_| fingers.push(now, down(10.0)));
         assert!((fingers.lift(now).unwrap().y + 1000.0).abs() < 1.0);
+        // Neither slowing down nor jitter as they leave takes the speed away
+        let (mut fingers, end) = swipe(down(8.0), 30);
+        for (n, y) in (1..).zip([4.0, 0.4, -0.3, 0.1]) {
+            fingers.push(end + FRAME * n, down(y));
+        }
+        assert!(fingers.lift(end + FRAME * 5).unwrap().y < -900.0);
+        // But fingers that hardly moved for a while do not throw
+        let (mut fingers, end) = swipe(down(8.0), 30);
+        (1..=10).for_each(|n| fingers.push(end + FRAME * n, down(0.4)));
+        assert_eq!(fingers.lift(end + FRAME * 10), None);
         // Only what was since they turned
         let (mut fingers, end) = swipe(down(20.0), 10);
         (1..=4).for_each(|n| fingers.push(end + FRAME * n, down(-8.0)));
@@ -324,7 +339,7 @@ mod tests {
                 let by = -coast.step(now).y;
                 assert!(by > 0.0 && by < last, "{by} after {last}");
                 (way, last, frames) = (way + by, by, frames + 1);
-                assert!(frame * frames < Duration::from_secs(2));
+                assert!(frame * frames < Duration::from_secs(3));
             }
             assert_eq!(coast.step(now + frame), Vector::ZERO);
             way
@@ -353,12 +368,12 @@ mod widget_tests {
     /// How far down a list is scrolled, 100 pixels of whose 1000 show
     struct List {
         tree: Tree,
-        scale: f32,
+        gain: f32,
         at: f32,
     }
 
-    fn view<'a>(scale: f32) -> Glide<'a, f32, Theme, ()> {
-        Glide::new(scrollable(space().width(50).height(1000)).height(100).on_scroll(|v| v.absolute_offset().y), scale)
+    fn view<'a>(gain: f32) -> Glide<'a, f32, Theme, ()> {
+        Glide::new(scrollable(space().width(50).height(1000)).height(100).on_scroll(|v| v.absolute_offset().y), gain)
     }
 
     fn wheel(delta: ScrollDelta) -> Event {
@@ -370,13 +385,13 @@ mod widget_tests {
     }
 
     impl List {
-        fn new(scale: f32) -> Self {
-            Self { tree: Tree::new(Element::from(view(scale))), scale, at: 0.0 }
+        fn new(gain: f32) -> Self {
+            Self { tree: Tree::new(Element::from(view(gain))), gain, at: 0.0 }
         }
 
         /// Where the list is after this
         fn on(&mut self, event: Event) -> f32 {
-            let mut view = view(self.scale);
+            let mut view = view(self.gain);
             view.diff(&mut self.tree);
             let node = view.layout(&mut self.tree, &(), &layout::Limits::new(Size::ZERO, Size::new(200.0, 200.0)));
             let (cursor, mut messages) = (mouse::Cursor::Available(Point::new(10.0, 10.0)), Vec::new());
@@ -408,10 +423,10 @@ mod widget_tests {
     }
 
     #[test]
-    fn fingers_move_the_list_as_far_as_they_go_on_any_screen() {
+    fn the_gain_is_for_fingers_but_not_for_the_wheel() {
         assert_eq!(List::new(1.0).on(fingers(-30.0)), 30.0);
-        assert_eq!(List::new(2.0).on(fingers(-30.0)), 15.0);
-        // Not so the wheel
+        assert_eq!(List::new(0.5).on(fingers(-30.0)), 15.0);
+        assert_eq!(List::new(1.6).on(fingers(-30.0)), 48.0);
         assert_eq!(List::new(2.0).on(wheel(ScrollDelta::Lines { x: 0.0, y: -1.0 })), 60.0);
     }
 

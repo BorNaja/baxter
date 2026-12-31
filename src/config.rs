@@ -50,6 +50,9 @@ pub struct AppConfig {
     /// How many rows of covers the window is to have room for; None as above
     #[serde(serialize_with = "or_auto", deserialize_with = "grid_rows")]
     pub grid_visible_rows: Option<usize>,
+    /// How far a touchpad scrolls, for each pixel that the system says; not the wheel of a mouse
+    #[serde(deserialize_with = "touchpad_speed")]
+    pub touchpad_scroll_speed: f64,
     /// The colors of the GUI
     #[serde(deserialize_with = "theme_name")]
     pub theme: ThemeName,
@@ -103,6 +106,7 @@ impl Default for AppConfig {
             view: ViewMode::Scroll,
             grid_max_columns: GRID_COLUMNS,
             grid_visible_rows: GRID_ROWS,
+            touchpad_scroll_speed: TOUCHPAD_SPEED,
             theme: ThemeName::Dark,
             max_cover_cache_mb: 100,
             comicvine_enabled: false,
@@ -171,6 +175,21 @@ fn grid_columns<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<usi
 
 fn grid_rows<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<usize>, D::Error> {
     limit(input, MIN_ROWS, MAX_ROWS, GRID_ROWS)
+}
+
+/// macOS speeds touchpads up itself. On Wayland, browsers are about this much faster than what it says.
+const TOUCHPAD_SPEED: f64 = if cfg!(target_os = "macos") { 1.0 } else { 1.6 };
+const MIN_TOUCHPAD_SPEED: f64 = 0.5;
+const MAX_TOUCHPAD_SPEED: f64 = 4.0;
+
+/// A number within bounds. As for the view, anything else is the default.
+fn touchpad_speed<'de, D: serde::Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+    let speed = match toml::Value::deserialize(input)? {
+        toml::Value::Integer(n) => n as f64,
+        toml::Value::Float(n) if !n.is_nan() => n,
+        _ => TOUCHPAD_SPEED,
+    };
+    Ok(speed.clamp(MIN_TOUCHPAD_SPEED, MAX_TOUCHPAD_SPEED))
 }
 
 /// The colors of the GUI. All after `Light` are those of rustcomic; its `terminal` has no
@@ -591,6 +610,7 @@ pub mod tests {
             view: ViewMode::List,
             grid_max_columns: Some(8),
             grid_visible_rows: None,
+            touchpad_scroll_speed: 2.3,
             theme: ThemeName::Nord,
             max_cover_cache_mb: 5,
             comicvine_enabled: true,
@@ -838,6 +858,25 @@ pub mod tests {
             assert_eq!((limits(&config), config.auto_unzip), (expected, false), "{written}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_touchpad_speed_is_clamped_and_never_costs_the_file() {
+        // A file from before the setting
+        assert_eq!(toml::from_str::<AppConfig>("").unwrap().touchpad_scroll_speed, TOUCHPAD_SPEED);
+        for (written, expected) in [
+            ("1.25", 1.25),
+            ("2", 2.0),
+            ("0", 0.5),
+            ("-1.5", 0.5),
+            ("99", 4.0),
+            ("inf", 4.0),
+            ("nan", TOUCHPAD_SPEED),
+            ("\"fast\"", TOUCHPAD_SPEED),
+        ] {
+            let config: AppConfig = toml::from_str(&format!("touchpad_scroll_speed = {written}\nauto_unzip = false\n")).unwrap();
+            assert_eq!((config.touchpad_scroll_speed, config.auto_unzip), (expected, false), "{written}");
+        }
     }
 
     #[test]

@@ -172,7 +172,8 @@ fn view(app: &App) -> Element<'_, Message> {
     let layers = [Some(base.into()), menu::view(app), detail, peek, quit, Some(keys::Shield.into())];
     // A stack in any case: without the same root, `base` would lose its scroll position
     let view: Element<'_, Action> = stack(layers.into_iter().flatten()).into();
-    glide::Glide::new(view.map(Message::Action), app.scale).into()
+    let gain = app.config.touchpad_scroll_speed as f32 / app.scale;
+    glide::Glide::new(view.map(Message::Action), gain).into()
 }
 
 /// Always there, if empty: the page would lose its focus and scroll position if it moved up
