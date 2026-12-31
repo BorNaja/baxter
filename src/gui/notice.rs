@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{button, column, container, text};
 use iced::{Center, Element, Fill, Size, Task};
-use std::io::Write;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Close;
@@ -14,7 +13,7 @@ struct Close;
 /// Say so, and return once the window is closed
 pub fn run() -> Result<()> {
     // Windows shows this nowhere, nor does a desktop menu
-    let _ = writeln!(std::io::stderr(), "baxter is already running");
+    super::report("baxter is already running");
     let size = Size::new(420.0, 190.0);
     iced::application(|| (), |(): &mut (), Close| -> Task<Close> { iced::exit() }, view)
         .title("baxter")
@@ -34,10 +33,10 @@ fn on_key(event: keyboard::Event) -> Option<Close> {
 }
 
 fn view((): &()) -> Element<'_, Close> {
-    let close = button(text("Close").size(15)).padding([8, 18]).style(theme::primary).on_press(Close);
-    let note = text("Go on in its window. Two at once would get in each other's way.").size(13).style(theme::muted);
-    let content = column![text("baxter is already running").size(18), note.center(), close];
-    container(content.spacing(16).align_x(Center)).center(Fill).padding(20).style(theme::page).into()
+    let close = button(text("Close").size(theme::BODY)).padding(theme::LARGE).style(theme::primary).on_press(Close);
+    let note = text("Go on in its window. Two at once would get in each other's way.").size(theme::LABEL).style(theme::muted);
+    let content = column![text("baxter is already running").size(theme::HEADING), note.center(), close];
+    container(content.spacing(theme::L).align_x(Center)).center(Fill).padding(theme::XL).style(theme::page).into()
 }
 
 #[cfg(test)]

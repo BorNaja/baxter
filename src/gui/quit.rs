@@ -34,13 +34,15 @@ impl App {
         self.save_unchecked();
         if self.quitting == Some(true) {
             // Only this changes in the file. A broken one stays, as this session has just the
-            // defaults in its place. Nothing may keep the app open now, so errors are let go;
-            // at worst it asks again next time.
+            // defaults in its place. Nothing may keep the app open now, so an error is
+            // only reported; at worst it asks again next time.
             if let Some(path) = &self.config_path
                 && let Ok(found) = config::load(path)
             {
                 let saved = found.unwrap_or_else(|| self.config.clone());
-                let _ = config::save(path, &AppConfig { confirm_close_active: false, ..saved.clone() }, &saved);
+                if let Err(e) = config::save(path, &AppConfig { confirm_close_active: false, ..saved.clone() }, &saved) {
+                    super::report(&format!("Settings not saved: {e:#}"));
+                }
             }
         }
         self.close()
@@ -50,14 +52,14 @@ impl App {
 pub fn view(app: &App, dont_ask: bool) -> Element<'_, Action> {
     let (question, note) = if app.is_downloading() {
         let note = "Partial downloads are kept, and resume on the next launch.";
-        ("Download in progress, are you sure you want to close?", note)
+        ("Close while a download is running?", note)
     } else if app.syncs_itself() {
-        ("Sync in progress, are you sure you want to close?", "It starts again on the next launch.")
+        ("Close while a sync is running?", "It starts again on the next launch.")
     } else {
-        ("Sync in progress, are you sure you want to close?", "It stops, and can be started again from Downloads.")
+        ("Close while a sync is running?", "It stops, and can be started again from Downloads.")
     };
     let act = |label, style: fn(&iced::Theme, button::Status) -> button::Style, action| {
-        button(text(label).size(15)).padding([8, 18]).style(style).on_press(action)
+        button(text(label).size(theme::BODY)).padding(theme::LARGE).style(style).on_press(action)
     };
     let buttons = row![
         space().width(Fill),
@@ -65,10 +67,10 @@ pub fn view(app: &App, dont_ask: bool) -> Element<'_, Action> {
         act("Close anyway", theme::secondary, Action::CloseAnyway),
     ];
     let content = column![
-        column![text(question).size(18), text(note).size(13).style(theme::muted)].spacing(8),
-        checkbox(dont_ask).label("Don't show this again").text_size(14).on_toggle(Action::DontAskAgain),
-        buttons.spacing(10),
+        column![text(question).size(theme::HEADING), text(note).size(theme::LABEL).style(theme::muted)].spacing(theme::S),
+        checkbox(dont_ask).label("Don't ask again").text_size(theme::BODY).on_toggle(Action::DontAskAgain),
+        buttons.spacing(theme::S),
     ];
-    let panel = container(content.spacing(20)).padding(20).max_width(560).style(theme::elevated);
-    container(panel).center(Fill).padding(28).style(theme::scrim).into()
+    let panel = container(content.spacing(theme::XL)).padding(theme::XL).max_width(560).style(theme::elevated);
+    container(panel).center(Fill).padding(theme::XL).style(theme::scrim).into()
 }

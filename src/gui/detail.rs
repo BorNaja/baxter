@@ -301,56 +301,61 @@ impl App {
 /// In a dialog
 pub fn view<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
     let cover = container(browse::cover(app, detail.cover_url())).width(230).height(350);
-    let facts = column![text(&detail.comic.title).size(22), facts(app, detail)].spacing(14);
+    let facts = column![text(&detail.comic.title).size(theme::TITLE), facts(app, detail)].spacing(theme::M);
     // Room for the scrollbar
-    let facts = scrollable(container(facts).padding(iced::padding::right(16))).width(Fill).height(Fill);
-    let body = row![cover, facts].spacing(20).height(Fill);
+    let facts = scrollable(container(facts).padding(iced::padding::right(theme::M))).width(Fill).height(Fill);
+    let body = row![cover, facts].spacing(theme::XL).height(Fill);
     let buttons = row![
         space().width(Fill),
-        button(text("Close").size(15)).padding([8, 18]).style(theme::secondary).on_press(Action::CloseDetail),
+        button(text("Close").size(theme::BODY)).padding(theme::LARGE).style(theme::secondary).on_press(Action::CloseDetail),
         start(app, detail, Shrink),
     ];
-    container(column![body, buttons.spacing(10)].spacing(16))
-        .padding(20)
+    container(column![body, buttons.spacing(theme::S)].spacing(theme::L))
+        .padding(theme::XL)
         .max_width(940)
         .max_height(720)
         .style(theme::elevated)
         .into()
 }
 
+/// The button in the corner of what is closed with it
+pub fn close<'a>(action: Action) -> Button<'a, Action> {
+    button(text("×").size(theme::HEADING)).padding([theme::XXS, theme::S]).style(theme::secondary).on_press(action)
+}
+
 /// Beside the results
 pub fn inspector<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
-    let close = button(text("×").size(16)).padding([1, 9]).style(theme::secondary).on_press(Action::CloseDetail);
-    let header = row![text("Details").size(13).style(theme::muted).width(Fill), close].align_y(Center);
+    let header =
+        row![text("Details").size(theme::LABEL).style(theme::muted).width(Fill), close(Action::CloseDetail)].align_y(Center);
     let body = responsive(move |size| {
         // Room for the scrollbar
-        let scrolled = |content| scrollable(container(content).padding(iced::padding::right(14))).width(Fill).height(Fill);
+        let scrolled = |content| scrollable(container(content).padding(iced::padding::right(theme::M))).width(Fill).height(Fill);
         let (about, buttons) = (overview(app, detail), buttons(app, detail));
         // Where the buttons would leave no room for the rest, they scroll with it
         match size.height < SHORT {
-            true => scrolled(column![buttons, about].spacing(12)).into(),
-            false => column![scrolled(about), buttons].spacing(10).into(),
+            true => scrolled(column![buttons, about].spacing(theme::M)).into(),
+            false => column![scrolled(about), buttons].spacing(theme::S).into(),
         }
     });
-    let panel = container(column![header, body].spacing(10)).padding(14).height(Fill).style(theme::bar);
+    let panel = container(column![header, body].spacing(theme::S)).padding(theme::M).height(Fill).style(theme::bar);
     row![theme::line().width(1).height(Fill), panel].width(browse::INSPECTOR).into()
 }
 
 fn overview<'a>(app: &'a App, detail: &'a Detail) -> Column<'a, Action> {
     let comic = &detail.comic;
     let cover = container(browse::cover(app, detail.cover_url())).width(Fill).height(280);
-    let mut about = column![cover, text(&comic.title).size(17)].spacing(12);
+    let mut about = column![cover, text(&comic.title).size(theme::HEADING)].spacing(theme::M);
     if let Some(download) = browse::shown_download(app, comic) {
-        about = about.push(column![row![download.label()], download.bar(6.0)].spacing(6));
+        about = about.push(column![row![download.label()], download.bar(6.0)].spacing(theme::S));
     }
     about.push(detail.strip.as_ref().map(strip)).push(facts(app, detail))
 }
 
 fn buttons<'a>(app: &App, detail: &Detail) -> Column<'a, Action> {
     let more = app.comic_actions(&detail.comic.page_url).into_iter().map(|(label, action)| {
-        button(text(label).size(13)).padding([5, 10]).style(theme::secondary).on_press_maybe(action).into()
+        button(text(label).size(theme::LABEL)).padding(theme::CONTROL).style(theme::secondary).on_press_maybe(action).into()
     });
-    column![start(app, detail, Fill), row(more).spacing(6).wrap().vertical_spacing(6)].spacing(8)
+    column![start(app, detail, Fill), row(more).spacing(theme::S).wrap().vertical_spacing(theme::S)].spacing(theme::S)
 }
 
 /// The first pages, and the way to all of them
@@ -359,16 +364,22 @@ fn strip(strip: &Strip) -> Element<'_, Action> {
     let pages: Element<'_, Action> = match &strip.pages {
         None => {
             let page = || container(space()).width(Fill).height(height).style(theme::skeleton).into();
-            row((0..STRIP).map(|_| page())).spacing(6).into()
+            row((0..STRIP).map(|_| page())).spacing(theme::S).into()
         }
+        Some(pages) if pages.is_empty() => muted("They cannot be shown here. View pages says why.").into(),
         Some(pages) => {
-            let page = |page| image(page).content_fit(ContentFit::Contain).border_radius(4).width(Fill).height(height).into();
-            row(pages.iter().map(page)).spacing(6).into()
+            let page = |page| {
+                image(page).content_fit(ContentFit::Contain).border_radius(theme::RADIUS_SMALL).width(Fill).height(height).into()
+            };
+            row(pages.iter().map(page)).spacing(theme::S).into()
         }
     };
-    let open = button(text("Open").size(12)).padding([3, 10]).style(theme::secondary).on_press(Action::Peek(strip.download));
-    let title = row![heading("Page Peek").width(Fill), open].align_y(Center);
-    column![title, pages].spacing(6).into()
+    let open = button(text("View pages").size(theme::LABEL))
+        .padding(theme::CONTROL)
+        .style(theme::secondary)
+        .on_press(Action::Peek(strip.download));
+    let title = row![heading("First pages").width(Fill), open].align_y(Center);
+    column![title, pages].spacing(theme::S).into()
 }
 
 /// The button that starts the download, or says why there is nothing to start
@@ -383,23 +394,26 @@ fn start<'a>(app: &App, detail: &Detail, width: Length) -> Button<'a, Action> {
         _ => "Download".to_string(),
     };
     let start = (chosen > 0).then_some(Action::Download);
-    button(text(label).size(15).width(width).align_x(Center)).padding([8, 18]).style(theme::primary).on_press_maybe(start)
+    button(text(label).size(theme::BODY).width(width).align_x(Center))
+        .padding(theme::LARGE)
+        .style(theme::primary)
+        .on_press_maybe(start)
 }
 
 /// All that is known of it beside its title
 fn facts<'a>(app: &'a App, detail: &'a Detail) -> Column<'a, Action> {
-    let mut facts = column![].spacing(14);
+    let mut facts = column![].spacing(theme::M);
     if let Some(owned) = &detail.owned {
-        let reason = text(&owned.reason).size(13).style(theme::muted);
-        facts = facts.push(row![browse::badge(owned), reason].spacing(8).align_y(Center));
+        let reason = text(&owned.reason).size(theme::LABEL).style(theme::muted);
+        facts = facts.push(row![browse::badge(owned), reason].spacing(theme::S).align_y(Center));
     }
     let listed = Some(browse::known(&detail.comic)).filter(|known| !known.is_empty()).map(muted);
     facts = match &detail.page {
         // The facts, and a synopsis
         Page::Loading => facts.push(listed).push(waiting(&[6, 9, 9, 7])),
         Page::Failed(why) => {
-            let retry = button(text("Try again").size(13)).style(theme::secondary).on_press(Action::RetryDetails);
-            let why = text(format!("Cannot load the page: {why}")).size(14).style(theme::danger);
+            let retry = button(text("Try again").size(theme::LABEL)).style(theme::secondary).on_press(Action::RetryDetails);
+            let why = text(format!("Cannot load the page: {why}")).size(theme::BODY).style(theme::danger);
             facts.push(listed).push(why).push(retry)
         }
         Page::Ready(details) => facts.push(about(details)),
@@ -412,37 +426,38 @@ fn facts<'a>(app: &'a App, detail: &'a Detail) -> Column<'a, Action> {
 }
 
 fn muted<'a>(line: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(line).size(13).style(theme::muted)
+    text(line).size(theme::LABEL).style(theme::muted)
 }
 
 /// Bars in place of lines of text, each over so many tenths of the width
 fn waiting<'a>(lines: &[u16]) -> Element<'a, Action> {
-    column(lines.iter().map(|tenths| browse::waiting_text(*tenths, 18.0).into())).spacing(6).into()
+    column(lines.iter().map(|tenths| browse::waiting_text(*tenths, 18.0).into())).spacing(theme::S).into()
 }
 
 fn heading<'a>(line: &'a str) -> text::Text<'a> {
-    text(line).size(15).style(theme::accent)
+    text(line).size(theme::BODY).style(theme::accent)
 }
 
 fn about(details: &ComicDetails) -> Element<'_, Action> {
     let facts =
         [("Year", &details.year), ("Size", &details.file_size), ("Language", &details.language), ("Format", &details.format)];
     let facts: Vec<String> = facts.iter().filter_map(|(name, fact)| Some(format!("{name}: {}", fact.as_ref()?))).collect();
-    let mut about = column![muted(facts.join("  |  "))].spacing(10);
+    let mut about = column![muted(facts.join(" · "))].spacing(theme::S);
     if !details.synopsis.is_empty() {
-        about = about.push(text(&details.synopsis).size(14));
+        about = about.push(text(&details.synopsis).size(theme::BODY));
     }
     if !details.contained_issues.is_empty() {
         about = about.push(muted(format!("Contains: {}", details.contained_issues.join(", "))));
     }
     if details.groups.is_empty() {
-        about = about.push(text("This page has no downloads.").size(14).style(theme::danger));
+        about = about
+            .push(text("This page has no downloads. Open page shows it in the browser.").size(theme::BODY).style(theme::danger));
     }
     about.into()
 }
 
 fn comicvine<'a>(app: &App, state: &'a VineState) -> Element<'a, Action> {
-    let mut section = column![heading("ComicVine")].spacing(6);
+    let mut section = column![heading("ComicVine")].spacing(theme::S);
     if app.vine.is_none() {
         return section.push(muted("Off. Turn it on in the settings, with an API key.")).into();
     }
@@ -465,7 +480,7 @@ fn comicvine<'a>(app: &App, state: &'a VineState) -> Element<'a, Action> {
     };
     let issues = format!("{} issues", found.issue_count);
     let line: Vec<&str> = found.publisher.as_deref().into_iter().chain([issues.as_str(), sure]).collect();
-    section = section.push(text(name).size(14)).push(muted(line.join("  |  ")));
+    section = section.push(text(name).size(theme::BODY)).push(muted(line.join(" · ")));
     if let Some(meta) = &state.meta {
         let people = |names: &[String]| (!names.is_empty()).then(|| names.join(", "));
         let facts = [
@@ -479,16 +494,17 @@ fn comicvine<'a>(app: &App, state: &'a VineState) -> Element<'a, Action> {
             section = section.push(fact.map(|fact| muted(format!("{name}: {fact}"))));
         }
         if !meta.summary.is_empty() {
-            section = section.push(text(&meta.summary).size(14));
+            section = section.push(text(&meta.summary).size(theme::BODY));
         }
     }
     section.into()
 }
 
 fn checklist<'a>(app: &App, url: &str, picker: &'a BookPicker) -> Element<'a, Action> {
-    let all = button(text("All / none").size(12)).padding([3, 10]).style(theme::secondary).on_press(Action::TickAll);
+    let all =
+        button(text("All or none").size(theme::LABEL)).padding(theme::CONTROL).style(theme::secondary).on_press(Action::TickAll);
     let title = heading("Books on this page");
-    let mut list = column![row![title, all].spacing(12).align_y(Center)].spacing(8);
+    let mut list = column![row![title, all].spacing(theme::M).align_y(Center)].spacing(theme::S);
     let mut under = "";
     for (index, (group, ticked)) in picker.groups.iter().zip(&picker.ticked).enumerate() {
         if group.heading != under {
@@ -496,10 +512,10 @@ fn checklist<'a>(app: &App, url: &str, picker: &'a BookPicker) -> Element<'a, Ac
             list = list.push(muted(under));
         }
         let tick = match app.in_progress(url, Some(&group.title)) {
-            Some(task) => checkbox(false).label(format!("{} – {}", group.name(), browse::progress(task))),
+            Some(task) => checkbox(false).label(format!("{} – {}", group.name(), task.status)),
             None => checkbox(*ticked).label(group.name()).on_toggle(move |_| Action::Tick(index)),
         };
-        let tick = tick.text_size(14);
+        let tick = tick.text_size(theme::BODY);
         list = list.push(tick);
     }
     list.into()

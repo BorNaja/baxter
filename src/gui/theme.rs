@@ -9,6 +9,38 @@ use iced::widget::{Container, Row, button, checkbox, container, pick_list, progr
 use iced::{Border, Color, Fill, Shadow, Theme, border, color};
 use std::sync::LazyLock;
 
+/// The spacing scale, in pixels: also for the padding of whatever is no control
+pub const XXS: f32 = 2.0;
+pub const XS: f32 = 4.0;
+pub const S: f32 = 8.0;
+pub const M: f32 = 12.0;
+pub const L: f32 = 16.0;
+pub const XL: f32 = 20.0;
+
+/// The padding of buttons, inputs and lists, which makes them equally high
+pub const CONTROL: [f32; 2] = [6.0, M];
+/// The same in a [`group`], whose own padding is the rest
+pub const SEGMENT: [f32; 2] = [XS, M];
+/// The buttons of a dialog
+pub const LARGE: [f32; 2] = [S, L];
+pub const BADGE: [f32; 2] = [XXS, S];
+
+/// Hints, facts and badges
+pub const CAPTION: f32 = 12.0;
+/// Buttons, inputs and notes
+pub const LABEL: f32 = 13.0;
+/// Titles of comics and names of settings, and what is read as text
+pub const BODY: f32 = 14.0;
+/// Titles of cards and dialogs, and numbers that stand out
+pub const HEADING: f32 = 16.0;
+/// The name of the app, and the comic of a dialog
+pub const TITLE: f32 = 20.0;
+
+/// The corners of controls, cards and dialogs
+const RADIUS: f32 = 8.0;
+/// Those of what is small or in a card: covers, badges, bars and boxes to tick
+pub const RADIUS_SMALL: f32 = 4.0;
+
 struct Palette {
     window: Color,
     /// Bars at the edges of the window
@@ -386,7 +418,7 @@ pub fn danger(theme: &Theme) -> text::Style {
 }
 
 fn outline(color: Color) -> Border {
-    border::rounded(8).width(1).color(color)
+    border::rounded(RADIUS).width(1).color(color)
 }
 
 fn filled(background: Color, text_color: Color, line: Color) -> button::Style {
@@ -474,7 +506,7 @@ pub fn menu_item(theme: &Theme, status: button::Status) -> button::Style {
 /// The box that is drawn to select comics: what it is filled with, and its frame
 pub fn marquee(theme: &Theme) -> (Color, Border) {
     let accent = colors(theme).accent;
-    (Color { a: 0.2, ..accent }, border::rounded(2).width(1).color(accent))
+    (Color { a: 0.2, ..accent }, border::rounded(RADIUS_SMALL).width(1).color(accent))
 }
 
 /// How much of the accent is in the ground of what is selected, so that text is legible on it
@@ -510,7 +542,7 @@ pub fn tick(theme: &Theme, status: checkbox::Status) -> checkbox::Style {
     checkbox::Style {
         background: if is_checked { p.accent } else { p.window }.into(),
         icon_color: p.on_accent,
-        border: border::rounded(5).width(1).color(line),
+        border: border::rounded(RADIUS_SMALL).width(1).color(line),
         text_color: None,
     }
 }
@@ -525,10 +557,9 @@ pub fn panel(theme: &Theme) -> container::Style {
     container::Style::default().background(p.card).border(outline(p.border))
 }
 
-/// What is only shown, on a card
+/// What is only shown, on a card. Without a frame, as the card has one.
 pub fn inset(theme: &Theme) -> container::Style {
-    let p = colors(theme);
-    container::Style::default().background(p.window).border(outline(p.border))
+    container::Style::default().background(colors(theme).window).border(border::rounded(RADIUS))
 }
 
 /// Around what throws something away, on a card. Its texts are not muted, as those would be too faint on the tint.
@@ -553,7 +584,7 @@ pub fn dots<'a, Message: 'a>(name: ThemeName) -> Row<'a, Message> {
         })
     };
     let [window, surface, line, accent] = swatch(name).map(dot);
-    row![window, surface, line, accent].spacing(5)
+    row![window, surface, line, accent].spacing(XS)
 }
 
 /// A dialog or tooltip, above the rest
@@ -565,14 +596,14 @@ pub fn elevated(theme: &Theme) -> container::Style {
 /// Where something is still to appear, on a card or dialog. It does not move, so waiting costs no frames.
 pub fn skeleton(theme: &Theme) -> container::Style {
     let p = colors(theme);
-    let line = border::rounded(6).width(1).color(mix(p.scrollbar, p.card, 0.6));
+    let line = border::rounded(RADIUS_SMALL).width(1).color(mix(p.scrollbar, p.card, 0.6));
     container::Style::default().background(p.raised).border(line)
 }
 
 /// Where a comic has no cover, on the surface around it
 pub fn placeholder(theme: &Theme) -> container::Style {
     let p = colors(theme);
-    container::Style::default().border(border::rounded(6).width(1).color(p.border)).color(p.text_muted)
+    container::Style::default().border(border::rounded(RADIUS_SMALL).width(1).color(p.border)).color(p.text_muted)
 }
 
 pub fn bar(theme: &Theme) -> container::Style {
@@ -596,7 +627,7 @@ pub fn line<'a, Message: 'a>() -> Container<'a, Message> {
 /// Around buttons of which one is active
 pub fn group(theme: &Theme) -> container::Style {
     let p = colors(theme);
-    container::Style::default().background(p.surface).border(border::rounded(10).width(1).color(p.border))
+    container::Style::default().background(p.surface).border(border::rounded(RADIUS + XXS).width(1).color(p.border))
 }
 
 /// How many there are of what a label names. In the accent's color while something runs.
@@ -641,7 +672,7 @@ pub fn scrim(theme: &Theme) -> container::Style {
 }
 
 fn badge(theme: &Theme, color: Color) -> container::Style {
-    let border = border::rounded(5).width(1).color(color);
+    let border = border::rounded(RADIUS_SMALL).width(1).color(color);
     container::Style::default().background(colors(theme).window).color(color).border(border)
 }
 
@@ -710,7 +741,7 @@ pub fn picker_menu(theme: &Theme) -> menu::Style {
 
 pub fn progress(theme: &Theme) -> progress_bar::Style {
     let p = colors(theme);
-    progress_bar::Style { background: p.raised.into(), bar: p.accent.into(), border: border::rounded(4) }
+    progress_bar::Style { background: p.raised.into(), bar: p.accent.into(), border: border::rounded(RADIUS_SMALL) }
 }
 
 pub fn paused_progress(theme: &Theme) -> progress_bar::Style {
@@ -725,7 +756,6 @@ pub fn processing(theme: &Theme) -> progress_bar::Style {
 /// What the color of a status says
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tone {
-    Accent,
     Running,
     Processing,
     Waiting,
@@ -735,7 +765,6 @@ pub enum Tone {
 
 fn tone(p: &Palette, tone: Tone) -> Color {
     match tone {
-        Tone::Accent => p.accent,
         Tone::Running => p.komga,
         Tone::Processing => p.processing,
         Tone::Waiting => p.warning,
@@ -751,20 +780,15 @@ pub fn pill(of: Tone) -> impl Fn(&Theme) -> container::Style {
         let color = tone(p, of);
         // Of the color alone, the text would be too faint on its own tint in some themes
         let style = container::Style::default().background(mix(color, p.card, TINT)).color(mix(color, p.text, 0.6));
-        style.border(border::rounded(11).width(1).color(mix(color, p.card, 0.5)))
+        style.border(border::rounded(RADIUS_SMALL).width(1).color(mix(color, p.card, 0.5)))
     }
-}
-
-/// The same as a dot
-pub fn signal(of: Tone) -> impl Fn(&Theme) -> container::Style {
-    move |theme| container::Style::default().background(tone(colors(theme), of)).border(border::rounded(4))
 }
 
 /// The box before a step of a download
 pub fn step(done: bool) -> impl Fn(&Theme) -> container::Style {
     move |theme| {
         let p = colors(theme);
-        let line = border::rounded(3).width(1);
+        let line = border::rounded(RADIUS_SMALL).width(1);
         match done {
             true => container::Style::default().background(p.success).color(p.window).border(line.color(p.success)),
             false => container::Style::default().border(line.color(p.text_muted)),
@@ -781,14 +805,17 @@ pub fn tile(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// A row of the downloads. Its ground stays when hovered, or the buttons in it would not be seen.
+/// A row of the downloads, which lines keep apart. Its ground stays when hovered, or the buttons
+/// in it would not be seen.
 pub fn download(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| if selected { card(true, false)(theme, status) } else { tile(theme, status) }
-}
-
-/// A part of a drawn sign, in the color of text
-pub fn ink(theme: &Theme) -> container::Style {
-    container::Style::default().background(colors(theme).text)
+    move |theme, status| {
+        let p = colors(theme);
+        match status {
+            _ if selected => card(true, false)(theme, status),
+            button::Status::Hovered | button::Status::Pressed => filled(Color::TRANSPARENT, p.text, p.border),
+            button::Status::Active | button::Status::Disabled => filled(Color::TRANSPARENT, p.text, Color::TRANSPARENT),
+        }
+    }
 }
 
 pub fn accent_color(theme: &Theme) -> Color {
@@ -971,7 +998,7 @@ mod tests {
     #[test]
     fn the_status_of_a_download_is_legible_in_every_theme() {
         for name in ThemeName::ALL {
-            for of in [Tone::Accent, Tone::Running, Tone::Processing, Tone::Waiting, Tone::Good, Tone::Bad] {
+            for of in [Tone::Running, Tone::Processing, Tone::Waiting, Tone::Good, Tone::Bad] {
                 let style = pill(of)(&theme(name));
                 let Some(iced::Background::Color(fill)) = style.background else { panic!("{name}: no fill") };
                 let contrast = style.text_color.unwrap().relative_contrast(fill);

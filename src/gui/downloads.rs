@@ -1,7 +1,9 @@
 //! The Downloads view, and the queue behind it: which downloads and syncs run,
 //! and what of them outlives the session.
 
-use super::dashboard::Place;
+use super::browse::empty;
+use super::dashboard::{self, Place};
+use super::detail::close;
 use super::state::{Action, App, Message, View};
 use super::storage::Item;
 use super::theme;
@@ -15,7 +17,7 @@ use crate::process;
 use crate::rsync::{self, SyncState};
 use futures_util::{Stream, StreamExt, stream};
 use iced::futures::channel::mpsc;
-use iced::widget::{button, center, column, container, progress_bar, row, scrollable, text};
+use iced::widget::{button, column, container, progress_bar, row, scrollable, text};
 use iced::{Center, Element, Fill, Task};
 use reqwest::Client;
 use std::collections::HashSet;
@@ -507,7 +509,7 @@ impl App {
         }
         if !self.downloads.is_empty() {
             let clear = any(&|t| t.is_finished() && self.can_clear(t));
-            actions.push(("Clear finished", clear.then_some(Action::ClearFinished)));
+            actions.push(("Clear completed", clear.then_some(Action::ClearFinished)));
         }
         actions
     }
@@ -675,17 +677,17 @@ impl App {
 
 /// The downloads below the results in Browse, `height` high
 pub fn activity(app: &App, height: f32) -> Element<'_, Action> {
-    let small = |label| button(text(label).size(12)).padding([4, 10]).style(theme::secondary);
-    let mut bar = row![text("Queue and processing").size(13).width(Fill)].spacing(8).align_y(Center);
+    let small = |label| button(text(label).size(theme::CAPTION)).padding(theme::SEGMENT).style(theme::secondary);
+    let mut bar = row![text("Downloads").size(theme::LABEL).width(Fill)].spacing(theme::S).align_y(Center);
     for (label, action) in app.queue_actions() {
         bar = bar.push(small(label).on_press_maybe(action));
     }
-    let bar = container(bar.push(small("×").on_press(Action::ToggleActivity))).padding([6, 20]).style(theme::bar);
+    let bar = container(bar.push(close(Action::ToggleActivity))).padding([theme::S, theme::XL]).style(theme::bar);
     let list: Element<'_, Action> = match app.downloads.is_empty() {
-        true => center(text("No downloads yet").size(13).style(theme::muted)).into(),
+        true => empty("No downloads yet", "Open a comic above and download it.", None),
         false => {
-            let list = column(app.by_turn().into_iter().map(|t| entry(app, t)));
-            scrollable(list.spacing(6).padding([8, 20])).width(Fill).into()
+            let list = column(app.by_turn().into_iter().map(|t| column![entry(app, t), theme::line()].spacing(theme::XS).into()));
+            scrollable(list.spacing(theme::XS).padding([theme::S, theme::XL])).width(Fill).into()
         }
     };
     column![theme::line(), bar, container(list).width(Fill).height(Fill)].height(height).into()
@@ -709,35 +711,29 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
         DownloadStatus::Downloading | DownloadStatus::Extracting | DownloadStatus::Choosing => theme::accent,
         _ => theme::muted,
     };
-    let small = |line: String, ink: theme::Ink| text(line).size(13).style(ink);
-    let mut status = row![small(task.status.to_string(), ink)].spacing(14);
+    let small = |line: String, ink: theme::Ink| text(line).size(theme::LABEL).style(ink);
+    let mut status = row![small(task.status.to_string(), ink)].spacing(theme::M);
     if let Some(mirror) = task.active_mirror() {
         status = status.push(small(mirror, theme::muted));
     }
     let running = matches!(task.status, DownloadStatus::Downloading | DownloadStatus::Extracting);
-    let amount = match (task.bytes_downloaded, task.total_bytes) {
-        (0, 0) => None,
-        (done, total) if task.is_unfinished() && total > 0 => {
-            let (unit, name) = download::unit(total);
-            Some(format!("{} / {} {name}", download::amount_in(done, unit), download::amount_in(total, unit)))
-        }
-        (done, _) => Some(download::size(done)),
+    let amount = match task.is_unfinished() {
+        true => dashboard::amount(task),
+        false => (task.bytes_downloaded > 0).then(|| download::size(task.bytes_downloaded)),
     };
     let speed = task.speed().map(|speed| format!("{}/s", download::size(speed as u64)));
     let left = task.time_left().map(|left| format!("{} left", duration(left)));
     let amount: Vec<String> = [amount, speed, left].into_iter().flatten().collect();
     status = status.push((!amount.is_empty()).then(|| small(amount.join(" · "), theme::muted)));
-    let sync: Option<(String, theme::Ink)> = match &task.sync {
-        SyncState::None if app.can_rsync() && task.can_sync() => Some(("Not synced".to_string(), theme::muted)),
-        SyncState::None => None,
-        SyncState::Queued => Some(("Waiting to sync".to_string(), theme::muted)),
-        SyncState::Syncing => Some(("Syncing...".to_string(), theme::accent)),
-        SyncState::Synced => Some(("Synced".to_string(), theme::success)),
-        SyncState::Failed(why) => Some((format!("Sync failed: {why}"), theme::danger)),
+    let sync_ink: theme::Ink = match &task.sync {
+        SyncState::None | SyncState::Queued => theme::muted,
+        SyncState::Syncing => theme::accent,
+        SyncState::Synced => theme::success,
+        SyncState::Failed(_) => theme::danger,
     };
-    status = status.push(sync.map(|(line, ink)| small(line, ink)));
+    status = status.push(dashboard::synced(app, task).map(|line| small(line, sync_ink)));
 
-    let mut lines = column![title(&task.title, 1), status].spacing(3).width(Fill);
+    let mut lines = column![title(&task.title, 1), status].spacing(theme::XS).width(Fill);
     if running {
         lines = lines.push(progress_bar(0.0..=100.0, task.progress_percent() as f32).girth(4).style(theme::progress));
     } else if task.is_paused() && task.bytes_downloaded > 0 {
@@ -753,36 +749,7 @@ fn entry<'a>(app: &App, task: &'a DownloadTask) -> Element<'a, Action> {
         lines = lines.push(small(error.clone(), ink));
     }
 
-    let act = |label, action| button(text(label).size(13)).padding([5, 12]).style(theme::secondary).on_press(action);
-    let mut entry = row![lines].spacing(12).align_y(Center);
-    if task.is_choosing() {
-        entry = entry.push(act("Choose books", Action::ChooseBooks(task.id)));
-    }
-    if task.can_pause() {
-        entry = entry.push(act("Pause", Action::Pause(task.id)));
-    }
-    if app.can_resume(task) {
-        entry = entry.push(act("Resume", Action::Resume(task.id)));
-    }
-    if task.is_unfinished() {
-        entry = entry.push(act("Cancel", Action::Cancel(task.id)));
-    }
-    if app.peekable.contains(&task.id) {
-        entry = entry.push(act("Peek", Action::Peek(task.id)));
-    }
-    if task.is_finished() && task.saved.is_some() {
-        entry = entry.push(act("Show folder", Action::ShowFolder(task.id)));
-    }
-    if matches!(task.status, DownloadStatus::Failed | DownloadStatus::LinksSaved) {
-        entry = entry.push(act("Open page", Action::OpenPage(task.id)));
-    }
-    if task.can_retry() && app.has_stopped(task) {
-        entry = entry.push(act("Retry", Action::Retry(task.id)));
-    }
-    if app.can_clear(task) {
-        entry = entry.push(act("Dismiss", Action::Dismiss(task.id)));
-    }
-    container(entry).padding([7, 12]).width(Fill).style(theme::panel).into()
+    row![lines, dashboard::actions(app, task)].spacing(theme::M).align_y(Center).into()
 }
 
 #[cfg(test)]

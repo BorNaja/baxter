@@ -267,13 +267,14 @@ impl App {
 /// The page is on `canvas`, which is dark whatever the colors around it are
 pub fn view(viewer: &Viewer, canvas: Theme) -> Element<'_, Action> {
     let small = |label, action: Option<Action>| {
-        button(text(label).size(13)).padding([6, 12]).style(theme::secondary).on_press_maybe(action)
+        button(text(label).size(theme::LABEL)).padding(theme::CONTROL).style(theme::secondary).on_press_maybe(action)
     };
     let fit = |label, fit| {
         let style = theme::nav(viewer.fit == fit);
-        button(text(label).size(13)).padding([6, 12]).style(style).on_press(Action::Fit(fit))
+        button(text(label).size(theme::LABEL)).padding(theme::CONTROL).style(style).on_press(Action::Fit(fit))
     };
-    let mut header = row![container(text(&viewer.title).size(16).wrapping(text::Wrapping::None)).clip(true).width(Fill)];
+    let mut header =
+        row![container(text(&viewer.title).size(theme::HEADING).wrapping(text::Wrapping::None)).clip(true).width(Fill)];
     if viewer.files.len() > 1 {
         let files = viewer.files.iter().enumerate().map(|(index, path)| {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -281,14 +282,15 @@ pub fn view(viewer: &Viewer, canvas: Theme) -> Element<'_, Action> {
         });
         let files: Vec<File> = files.collect();
         let open = files.get(viewer.file).cloned();
-        header = header
-            .push(pick_list(files, open, |file| Action::PeekFile(file.index)).style(theme::picker).text_size(13).width(280));
+        header = header.push(
+            pick_list(files, open, |file| Action::PeekFile(file.index)).style(theme::picker).text_size(theme::LABEL).width(280),
+        );
     }
     let header = header
         .push(fit("Fit window", Fit::Window))
         .push(fit("Fit width", Fit::Width))
         .push(small("-", Some(Action::Zoom(Zoom::Out))))
-        .push(container(text(format!("{:.0}%", viewer.zoom * 100.0)).size(13)).center_x(44))
+        .push(container(text(format!("{:.0}%", viewer.zoom * 100.0)).size(theme::LABEL)).center_x(44))
         .push(small("+", Some(Action::Zoom(Zoom::In))))
         .push(space().width(8))
         .push(small("Close", Some(Action::ClosePeek)));
@@ -296,16 +298,16 @@ pub fn view(viewer: &Viewer, canvas: Theme) -> Element<'_, Action> {
     let count = viewer.count();
     let turn = |label, turn, possible: bool| small(label, possible.then_some(Action::Turn(turn)));
     let place = if count > 0 { format!("{} / {count}", viewer.index + 1) } else { String::new() };
-    let about = text(about(viewer)).size(12).style(theme::muted);
+    let about = text(about(viewer)).size(theme::CAPTION).style(theme::muted);
     let footer = row![
-        turn("Prev", Turn::Previous, viewer.index > 0),
-        container(column![text(place).size(14), about].spacing(2).align_x(Center)).center_x(Fill),
+        turn("Previous", Turn::Previous, viewer.index > 0),
+        container(column![text(place).size(theme::BODY), about].spacing(theme::XXS).align_x(Center)).center_x(Fill),
         turn("Next", Turn::Next, viewer.index + 1 < count),
     ];
     column![
-        container(header.spacing(6).align_y(Center)).padding([10, 16]).style(theme::bar),
+        container(header.spacing(theme::S).align_y(Center)).padding([theme::S, theme::L]).style(theme::bar),
         themer(Some(canvas), container(page(viewer)).style(theme::page)).text_color(|canvas| canvas.palette().text),
-        container(footer.align_y(Center)).padding([8, 16]).style(theme::bar),
+        container(footer.align_y(Center)).padding([theme::S, theme::L]).style(theme::bar),
     ]
     .into()
 }
@@ -320,15 +322,16 @@ fn about(viewer: &Viewer) -> String {
         facts.push(format!("{:?}", info.format).to_uppercase());
     }
     facts.push(download::size(page.size));
-    facts.join("  |  ")
+    facts.join(" · ")
 }
 
 fn page(viewer: &Viewer) -> Element<'_, Action> {
-    let failed = |what, why: &str| center(text(format!("{what}: {why}")).style(theme::danger)).padding(40).into();
+    let failed =
+        |what, why: &str| center(text(format!("{what}: {why}")).size(theme::BODY).style(theme::danger)).padding(theme::XL).into();
     let page = match (&viewer.book, viewer.pages.get(&viewer.index)) {
-        (Book::Opening, _) => return center(text("Opening the file...").style(theme::muted)).into(),
+        (Book::Opening, _) => return center(text("Opening the file…").size(theme::BODY).style(theme::muted)).into(),
         (Book::Failed(why), _) => return failed("Cannot open the file", why),
-        (Book::Open(_), None) => return center(text("Loading the page...").style(theme::muted)).into(),
+        (Book::Open(_), None) => return center(text("Loading the page…").size(theme::BODY).style(theme::muted)).into(),
         (Book::Open(_), Some(page)) => page,
     };
     let (handle, info) = match (&page.image, page.info) {

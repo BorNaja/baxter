@@ -32,7 +32,7 @@ const NARROW: f32 = 960.0;
 /// The most width of the cards
 const COLUMN: f32 = 760.0;
 /// Between two cards
-pub(super) const GAP: f32 = 14.0;
+pub(super) const GAP: f32 = theme::L;
 /// The comic that the preview is about, what ComicVine would say of its series, and how a server
 /// may name it: as an archive of its own, and as a zip of pages
 const SAMPLE: (&str, (&str, u32), [&str; 2]) = (
@@ -58,7 +58,7 @@ impl Section {
             Self::Downloads => "Downloads",
             Self::Appearance => "Appearance",
             Self::Integrations => "Integrations",
-            Self::Data => "Data & Storage",
+            Self::Data => "Data & storage",
         }
     }
 }
@@ -428,7 +428,7 @@ impl App {
             Edit::KeepAll => {}
             Edit::AskClear(target) => self.storage.asking = Some((target, Instant::now())),
             Edit::Clear(target) => match asked {
-                // "Confirm" comes up where "Clear" was, so a double click there must not be the answer
+                // The answer comes up where the button was that asks, so a double click there must not be the answer
                 Some((_, at)) if at.elapsed() < browse::DOUBLE_CLICK => self.storage.asking = asked,
                 Some((of, _)) if of == target => return self.clear_target(target),
                 _ => {}
@@ -488,7 +488,10 @@ impl App {
             && self.settings.can_save()
             && let Some(path) = &self.config_path
         {
-            let _ = config::save(path, &self.settings.whole, &self.config);
+            // The window is closing, so it cannot say so
+            if let Err(e) = config::save(path, &self.settings.whole, &self.config) {
+                super::report(&format!("Settings not saved: {e:#}"));
+            }
         }
     }
 
@@ -514,46 +517,35 @@ impl App {
         saved.map_err(|why| format!("Settings not saved: {why}"))
     }
 
-    /// Save the limits of the grid that were picked, without what else was edited. If the file could
-    /// not be read or written, they are an unsaved change like any other.
+    /// Save `config`, which differs from the settings in use by what was just picked, without what else
+    /// was edited. If the file could not be read or written, that is an unsaved change like any other.
+    fn save_alone(&mut self, config: AppConfig, done: &str) -> Result<Task<Message>, String> {
+        if self.config_warning.is_some() || config == self.config {
+            return Ok(Task::none());
+        }
+        let kept = self.write_settings(&config)?;
+        self.config = config;
+        Ok(self.tell_saved(kept, done))
+    }
+
+    /// Save the limits of the grid that were picked
     fn save_limits(&mut self) -> Task<Message> {
         let Limits { columns, rows } = self.settings.limits();
         let config = AppConfig { grid_max_columns: columns, grid_visible_rows: rows, ..self.config.clone() };
-        let told = if self.config_warning.is_some() || config == self.config {
-            Task::none()
-        } else {
-            match self.write_settings(&config) {
-                Ok(kept) => {
-                    self.config = config;
-                    self.tell_saved(kept, "Grid limits saved")
-                }
-                Err(why) => self.tell(Err(why)),
-            }
-        };
+        let told = self.save_alone(config, "Grid limits saved").unwrap_or_else(|why| self.tell(Err(why)));
         self.settings.check(&self.config);
         told
     }
 
-    /// Go on with this limit, and save it without what else was edited. If the file could not be read
-    /// or written, it is an unsaved change like any other.
+    /// Go on with this limit, and save it. An error is shown in Downloads, where it was picked.
     pub fn save_speed_limit(&mut self, kib: u64) -> Task<Message> {
         self.settings.draft.speed_limit_kib = kib;
         self.speed_limit.set(self.settings.draft.speed_limit());
         let config = AppConfig { speed_limit_kib: kib, ..self.config.clone() };
-        let told = if self.config_warning.is_some() || config == self.config {
+        let told = self.save_alone(config, "Speed limit saved").unwrap_or_else(|why| {
+            self.error = Some(why);
             Task::none()
-        } else {
-            match self.write_settings(&config) {
-                Ok(kept) => {
-                    self.config = config;
-                    self.tell_saved(kept, "Speed limit saved")
-                }
-                Err(why) => {
-                    self.error = Some(why);
-                    Task::none()
-                }
-            }
-        };
+        });
         self.settings.check(&self.config);
         told
     }
@@ -610,13 +602,15 @@ pub fn view(app: &App) -> Element<'_, Action> {
         };
         // As wide as the cards, so that both start at the same edge
         let centered = |content| container(container(content).max_width(COLUMN)).center_x(Fill);
-        let tabs = centered(sections(app.section, form)).padding([12, 20]);
-        let cards = centered(cards).padding(padding::horizontal(20).bottom(14));
+        let tabs = centered(sections(app.section, form)).padding([theme::M, theme::XL]);
+        let cards = centered(cards).padding(padding::horizontal(theme::XL).bottom(theme::M));
         let cards = scrollable(cards).id(focus::SETTINGS).width(Fill).height(Fill);
         // Always there, as the cards would lose their scroll position if they changed places
         let note = match &form.note {
-            Some((_, Ok(note))) => container(text(note).size(14)).padding([8, 20]).style(theme::success_bar),
-            Some((_, Err(why))) => container(text(why).size(14)).padding([8, 20]).style(theme::error_bar),
+            Some((_, Ok(note))) => {
+                container(text(note).size(theme::BODY)).padding([theme::S, theme::XL]).style(theme::success_bar)
+            }
+            Some((_, Err(why))) => container(text(why).size(theme::BODY)).padding([theme::S, theme::XL]).style(theme::error_bar),
             None => container(space()),
         };
         column![tabs, cards, note.width(Fill), status(app, size.width < NARROW)].into()
@@ -629,21 +623,21 @@ pub fn view(app: &App) -> Element<'_, Action> {
 fn sections(shown: Section, form: &SettingsForm) -> Element<'_, Action> {
     let tabs = Section::ALL.map(|section| {
         let wrong = form.errors.iter().filter(|(field, _)| field.section() == section).count();
-        let mark = (wrong > 0).then(|| container(text(wrong).size(12)).padding([1, 7]).style(theme::mistakes));
-        let label = row![text(section.label()).size(14)].push(mark).spacing(7).align_y(Center);
-        button(label).padding([6, 12]).style(theme::tab(section == shown)).on_press(Action::Section(section)).into()
+        let mark = (wrong > 0).then(|| container(text(wrong).size(theme::CAPTION)).padding(theme::BADGE).style(theme::mistakes));
+        let label = row![text(section.label()).size(theme::BODY)].push(mark).spacing(theme::S).align_y(Center);
+        button(label).padding(theme::CONTROL).style(theme::tab(section == shown)).on_press(Action::Section(section)).into()
     });
-    row(tabs).spacing(4).width(Fill).into()
+    row(tabs).spacing(theme::XS).width(Fill).into()
 }
 
 /// The version, whether all is saved, and what to do if not. It is like the one of Browse.
 fn status(app: &App, narrow: bool) -> Element<'_, Action> {
     let form = &app.settings;
     let small = |label, style: fn(&iced::Theme, button::Status) -> button::Style| {
-        button(text(label).size(13)).padding([5, 12]).style(style)
+        button(text(label).size(theme::LABEL)).padding(theme::CONTROL).style(style)
     };
     let (state, ink): (String, theme::Ink) = match form.errors.len() {
-        0 if app.folders.saving => ("Checking the folders...".into(), text::default),
+        0 if app.folders.saving => ("Checking the folders…".into(), text::default),
         0 if form.dirty && narrow => ("Unsaved changes".into(), text::default),
         0 if form.dirty => ("Unsaved changes. Queued downloads keep their settings.".into(), text::default),
         0 if app.config_warning.is_some() => ("Default settings in use".into(), theme::warning),
@@ -651,8 +645,9 @@ fn status(app: &App, narrow: bool) -> Element<'_, Action> {
         1 => ("1 setting has to be corrected".into(), theme::danger),
         n => (format!("{n} settings have to be corrected"), theme::danger),
     };
-    let state = text(state).size(13).wrapping(text::Wrapping::None).style(ink);
-    let version = text(super::NAME_AND_VERSION).size(13).wrapping(text::Wrapping::None).style(theme::on_card(form.dirty));
+    let state = text(state).size(theme::LABEL).wrapping(text::Wrapping::None).style(ink);
+    let version =
+        text(super::NAME_AND_VERSION).size(theme::LABEL).wrapping(text::Wrapping::None).style(theme::on_card(form.dirty));
     let folder = app.config_path.as_ref().and_then(|path| path.parent());
     let bar = row![]
         // Where there is no room for all
@@ -663,8 +658,10 @@ fn status(app: &App, narrow: bool) -> Element<'_, Action> {
             form.dirty
                 .then(|| small("Save", theme::primary).on_press_maybe(form.can_save().then_some(Action::Settings(Edit::Save)))),
         )
-        .push(folder.map(|folder| small("Open config folder", theme::secondary).on_press(Action::OpenFolder(folder.into()))));
-    let bar = container(bar.spacing(12).height(30).align_y(Center)).padding([5, 20]).style(theme::dock(form.dirty));
+        .push(folder.map(|folder| small("Show config folder", theme::secondary).on_press(Action::OpenFolder(folder.into()))));
+    let bar = container(bar.spacing(theme::M).height(30).align_y(Center))
+        .padding([theme::XS, theme::XL])
+        .style(theme::dock(form.dirty));
     column![theme::line(), bar].into()
 }
 
@@ -771,28 +768,33 @@ fn optimize(form: &SettingsForm) -> Element<'_, Action> {
 fn preview<'a>(config: &AppConfig, extractor: Option<Extractor>, has_vine: bool) -> Element<'a, Action> {
     let (title, found, names) = SAMPLE;
     let found = has_vine.then_some(found);
-    let mono = |line: String| text(line).size(12).font(Font::MONOSPACE).wrapping(text::Wrapping::WordOrGlyph);
+    let mono = |line: String| text(line).size(theme::CAPTION).font(Font::MONOSPACE).wrapping(text::Wrapping::WordOrGlyph);
     let lines = names.map(|name| {
         let path = config::short(&download::preview(config, extractor, found, title, name));
-        column![mono(name.into()).style(theme::muted), mono(path).style(theme::accent)].spacing(2).into()
+        column![mono(name.into()).style(theme::muted), mono(path).style(theme::accent)].spacing(theme::XXS).into()
     });
-    let label = text("Example: what a server calls a file, and where it is saved").size(12).style(theme::muted);
-    container(column![label].extend(lines).spacing(8)).padding(12).width(Fill).style(theme::inset).into()
+    let label = text("Example: what a server calls a file, and where it is saved").size(theme::CAPTION).style(theme::muted);
+    container(column![label].extend(lines).spacing(theme::S)).padding(theme::M).width(Fill).style(theme::inset).into()
 }
 
 fn appearance<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
     let draft = &form.draft;
     let swatches = ThemeName::ALL.map(|name| {
-        let label = text(name.label()).size(13).wrapping(text::Wrapping::None);
-        let swatch = column![label, theme::dots(theme::resolve(name, app.system))].spacing(8);
+        let label = text(name.label()).size(theme::LABEL).wrapping(text::Wrapping::None);
+        let swatch = column![label, theme::dots(theme::resolve(name, app.system))].spacing(theme::S);
         let pick = Action::Settings(Edit::Theme(name));
-        button(swatch).width(Fill).padding([9, 10]).style(theme::card(false, name == draft.theme)).on_press(pick).into()
+        button(swatch)
+            .width(Fill)
+            .padding([theme::S, theme::S])
+            .style(theme::card(false, name == draft.theme))
+            .on_press(pick)
+            .into()
     });
     let themes = card(
         "Theme",
         [
-            text("Shown at once, kept once saved. System follows the desktop").size(12).style(theme::muted).into(),
-            grid(swatches).columns(4).spacing(8).height(Shrink).into(),
+            text("Shown at once, kept once saved. System follows the desktop").size(theme::CAPTION).style(theme::muted).into(),
+            grid(swatches).columns(4).spacing(theme::S).height(Shrink).into(),
         ],
     );
     let covers = card(
@@ -823,7 +825,7 @@ fn appearance<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
             "Touchpad speed",
             "Not for a mouse wheel, nor on X11 and Windows. Try it here; kept once saved",
             theme::muted,
-            row![speeds, text(format!("{speed}x")).size(14).width(40)].spacing(12).align_y(Center).into(),
+            row![speeds, text(format!("{speed}x")).size(theme::BODY).width(40)].spacing(theme::M).align_y(Center).into(),
         )],
     );
     let start = card(
@@ -890,12 +892,12 @@ fn integrations(form: &SettingsForm, has_rsync: bool) -> Element<'_, Action> {
 
 /// The title of a card whose key is written to the file
 fn in_file<'a>(title: &'a str) -> Element<'a, Action> {
-    let saved = container(text("Saved in config.toml").size(11)).padding([1, 7]).style(theme::count(false));
-    row![text(title).size(16).style(theme::accent).width(Fill), saved].spacing(8).align_y(Center).into()
+    let saved = text("Saved in config.toml").size(theme::CAPTION).style(theme::muted);
+    row![text(title).size(theme::HEADING).style(theme::accent).width(Fill), saved].spacing(theme::S).align_y(Center).into()
 }
 
 fn card<'a>(title: &'a str, lines: impl IntoIterator<Item = Element<'a, Action>>) -> Element<'a, Action> {
-    card_with(text(title).size(16).style(theme::accent).into(), lines)
+    card_with(text(title).size(theme::HEADING).style(theme::accent).into(), lines)
 }
 
 /// A card with more than a title at its top
@@ -903,16 +905,20 @@ pub(super) fn card_with<'a>(
     header: Element<'a, Action>,
     lines: impl IntoIterator<Item = Element<'a, Action>>,
 ) -> Element<'a, Action> {
-    container(column![header, column(lines).spacing(16)].spacing(16)).padding(18).width(Fill).style(theme::panel).into()
+    container(column![header, column(lines).spacing(theme::L)].spacing(theme::L))
+        .padding(theme::L)
+        .width(Fill)
+        .style(theme::panel)
+        .into()
 }
 
 fn about<'a>(label: &'a str, hint: &'a str, ink: theme::Ink) -> Element<'a, Action> {
-    column![text(label).size(14), text(hint).size(12).style(ink)].spacing(3).width(Fill).into()
+    column![text(label).size(theme::BODY), text(hint).size(theme::CAPTION).style(ink)].spacing(theme::XS).width(Fill).into()
 }
 
 /// What a setting is, and what changes it
 fn line<'a>(label: &'a str, hint: &'a str, ink: theme::Ink, control: Element<'a, Action>) -> Element<'a, Action> {
-    row![about(label, hint, ink), control].spacing(20).align_y(Center).into()
+    row![about(label, hint, ink), control].spacing(theme::XL).align_y(Center).into()
 }
 
 fn switch<'a>(label: &'a str, hint: &'a str, on: bool, flip: Set) -> Element<'a, Action> {
@@ -922,16 +928,20 @@ fn switch<'a>(label: &'a str, hint: &'a str, on: bool, flip: Set) -> Element<'a,
 
 /// A switch, and below it what matters only while it is on
 fn with_parts<'a, const N: usize>(switch: Element<'a, Action>, on: bool, parts: [Element<'a, Action>; N]) -> Element<'a, Action> {
-    column![switch].extend(parts.into_iter().filter(|_| on)).spacing(16).into()
+    column![switch].extend(parts.into_iter().filter(|_| on)).spacing(theme::L).into()
 }
 
 /// Each option has a label, whether it is picked, and what picks it
 fn choice<'a, const N: usize>(label: &'a str, hint: &'a str, options: [(&'a str, bool, Set); N]) -> Element<'a, Action> {
     let options = options.map(|(label, picked, pick)| {
         let style = theme::nav(picked);
-        button(text(label).size(13)).padding([6, 10]).style(style).on_press(Action::Settings(Edit::Set(pick))).into()
+        button(text(label).size(theme::LABEL))
+            .padding(theme::CONTROL)
+            .style(style)
+            .on_press(Action::Settings(Edit::Set(pick)))
+            .into()
     });
-    line(label, hint, theme::muted, row(options).spacing(2).into())
+    line(label, hint, theme::muted, row(options).spacing(theme::XXS).into())
 }
 
 /// A number to pick, or that there is none
@@ -958,8 +968,8 @@ fn limit<'a>(
     let list = pick_list(all, Some(Limit(picked)), move |limit| Action::Settings(pick(limit.0)))
         .style(theme::picker)
         .menu_style(theme::picker_menu)
-        .padding([6, 10])
-        .text_size(14)
+        .padding(theme::CONTROL)
+        .text_size(theme::BODY)
         .width(100);
     line(label, hint, theme::muted, list.into())
 }
@@ -972,19 +982,21 @@ pub(super) fn typed<'a>(
     example: &str,
 ) -> Element<'a, Action> {
     let masked = form.is_masked(field);
-    let error = form.errors.iter().find(|(f, _)| *f == field).map(|(_, why)| text(why).size(12).style(theme::danger));
+    let error = form.errors.iter().find(|(f, _)| *f == field).map(|(_, why)| text(why).size(theme::CAPTION).style(theme::danger));
     let input = text_input(example, &form.typed[field as usize])
         .on_input(move |value| Action::Settings(Edit::Type(field, value)))
         .secure(masked)
         .style(theme::input)
-        .padding([6, 10])
-        .size(14);
+        .padding(theme::CONTROL)
+        .size(theme::BODY);
     if field.is_number() {
         let line = line(label, hint, theme::muted, input.width(100).into());
-        return column![line].push(error).spacing(4).into();
+        return column![line].push(error).spacing(theme::XS).into();
     }
-    let input = if Field::FOLDERS.contains(&field) { input.font(Font::MONOSPACE).size(13) } else { input };
-    let beside = |label, action| button(text(label).size(13)).padding([6, 12]).style(theme::secondary).on_press_maybe(action);
+    let input = if Field::FOLDERS.contains(&field) { input.font(Font::MONOSPACE).size(theme::LABEL) } else { input };
+    let beside = |label, action| {
+        button(text(label).size(theme::LABEL)).padding(theme::CONTROL).style(theme::secondary).on_press_maybe(action)
+    };
     let reveal =
         field.is_secret().then(|| beside(if masked { "Show" } else { "Hide" }, Some(Action::Settings(Edit::Reveal(field)))));
     let folder = match field {
@@ -992,9 +1004,9 @@ pub(super) fn typed<'a>(
         Field::StagingDir => Some(form.whole.staging_root()),
         _ => None,
     };
-    let open = folder.map(|folder| beside("Open", error.is_none().then_some(Action::OpenFolder(folder))));
-    let input = row![input].push(reveal).push(open).spacing(8).align_y(Center);
-    column![about(label, hint, theme::muted), input].push(error).spacing(6).into()
+    let open = folder.map(|folder| beside("Show folder", error.is_none().then_some(Action::OpenFolder(folder))));
+    let input = row![input].push(reveal).push(open).spacing(theme::S).align_y(Center);
+    column![about(label, hint, theme::muted), input].push(error).spacing(theme::S).into()
 }
 
 #[cfg(test)]

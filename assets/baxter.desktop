@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=baxter
-GenericName=Comic Downloader
+GenericName=Comic downloader
 Comment=Search, download, and manage comics from getcomics.org
 Exec=baxter
 Icon=baxter

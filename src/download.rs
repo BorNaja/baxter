@@ -69,13 +69,13 @@ pub enum DownloadStatus {
 impl std::fmt::Display for DownloadStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DownloadStatus::Pending => write!(f, "Pending"),
+            DownloadStatus::Pending => write!(f, "Queued"),
             DownloadStatus::Paused => write!(f, "Paused"),
-            DownloadStatus::Choosing => write!(f, "Choose Books"),
+            DownloadStatus::Choosing => write!(f, "Choose books"),
             DownloadStatus::Downloading => write!(f, "Downloading"),
-            DownloadStatus::Extracting => write!(f, "Processing..."),
+            DownloadStatus::Extracting => write!(f, "Processing"),
             DownloadStatus::Completed => write!(f, "Completed"),
-            DownloadStatus::LinksSaved => write!(f, "Saved Links"),
+            DownloadStatus::LinksSaved => write!(f, "Saved links"),
             DownloadStatus::Failed => write!(f, "Failed"),
             DownloadStatus::Cancelled => write!(f, "Cancelled"),
         }
@@ -94,6 +94,17 @@ pub enum Step {
     Tagging,
     /// Out of staging, to where it is to be
     Moving,
+}
+
+impl Step {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Packing => "Preparing the archive",
+            Self::Checking => "Checking the pages",
+            Self::Tagging => "Writing ComicInfo.xml",
+            Self::Moving => "Moving it to its folder",
+        }
+    }
 }
 
 /// How much all downloads that share it may take in, together
@@ -263,25 +274,25 @@ impl Lookup {
     }
 
     /// `Volume name (start year)`, the same for every issue of a series, and the
-    /// match it was named after. None for a weekly pack, or if ComicVine has no
-    /// answer in time.
-    async fn series(&self, title: &str) -> Option<(String, ComicVineMatch)> {
+    /// match it was named after. None for a weekly pack, or without a good match.
+    async fn series(&self, title: &str) -> Result<Option<(String, ComicVineMatch)>> {
         if naming::is_weekly_pack(title) {
-            return None;
+            return Ok(None);
         }
         let parsed = comicvine::parse_title(title);
         // One at a time, so that waiting for the others does not use up the timeout
         let _turn = self.vine.turn.lock().await;
         let deadline = tokio::time::Instant::now() + FOLDER_TIMEOUT;
-        let found = tokio::time::timeout_at(deadline, self.find(&parsed)).await.ok()?.ok()??;
+        let found = tokio::time::timeout_at(deadline, self.find(&parsed)).await.context("ComicVine did not answer in time")??;
+        let Some(found) = found else { return Ok(None) };
         let mut year = found.start_year;
         if year.is_none() {
             let meta = tokio::time::timeout_at(deadline, self.vine.metadata(&parsed, &found)).await;
             let date = meta.ok().and_then(Result::ok).and_then(|m| m.date);
             year = date.and_then(|d| d.get(..4)?.parse().ok()).or(parsed.year);
         }
-        let folder = naming::series_folder(&found.name, year)?;
-        Some((folder, ComicVineMatch { start_year: year, ..found }))
+        let folder = naming::series_folder(&found.name, year);
+        Ok(folder.map(|folder| (folder, ComicVineMatch { start_year: year, ..found })))
     }
 }
 
@@ -556,10 +567,7 @@ impl DownloadTask {
             DownloadEvent::Started { offset, .. } => format!("Transfer goes on from {}", size(*offset)),
             DownloadEvent::Matched(found) => format!("ComicVine: {}", found.series.as_deref().unwrap_or("found")),
             DownloadEvent::Extracting { size: bytes } => format!("Downloaded {}", size(*bytes)),
-            DownloadEvent::Step(Step::Packing) => "Preparing the archive".into(),
-            DownloadEvent::Step(Step::Checking) => "Checking the pages".into(),
-            DownloadEvent::Step(Step::Tagging) => "Writing ComicInfo.xml".into(),
-            DownloadEvent::Step(Step::Moving) => "Moving it to its folder".into(),
+            DownloadEvent::Step(step) => step.label().into(),
             DownloadEvent::Finished(Ok(Outcome::Saved(saved))) => format!("Saved to {}", config::short(&saved.folder)),
             DownloadEvent::Finished(Ok(Outcome::LinksSaved(_))) => "Saved links for a browser".into(),
             DownloadEvent::Finished(Ok(Outcome::Choose(groups))) => format!("Books to choose from: {}", groups.len()),
@@ -732,12 +740,18 @@ pub async fn download_comic(
     let mirrors = found.context("The page no longer lists this book")?.mirrors;
     report(DownloadEvent::Mirrors(mirrors.clone()));
     let mut options = options.clone();
+    let mut warning = None;
     if let Some(series) = &options.series {
         let found = tokio::select! {
             biased;
             _ = &mut cancel => return Ok(Outcome::Cancelled),
             found = series.series(title) => found,
         };
+        // It costs the folder, never the download
+        let found = found.unwrap_or_else(|e| {
+            warning = Some(format!("no series folder: {e:#}"));
+            None
+        });
         options.folder = found.map(|(folder, found)| {
             let mut known = Metadata::from_title(title);
             known.matched(&found);
@@ -745,7 +759,11 @@ pub async fn download_comic(
             folder
         });
     }
-    download_from_mirrors(client, &mirrors, title, &options, cancel, report).await
+    let mut outcome = download_from_mirrors(client, &mirrors, title, &options, cancel, report).await?;
+    if let Outcome::Saved(saved) = &mut outcome {
+        saved.note = saved.note.take().or(warning);
+    }
+    Ok(outcome)
 }
 
 /// Try the mirrors, and leave no partial file unless the app quits, the user pauses or, for a
@@ -1274,7 +1292,8 @@ async fn place(
         let is_cancelled = || flag.load(Ordering::Relaxed);
         // Fails only if nobody waits for the download any more
         let step = |step| _ = steps.send(step);
-        put_away(&file, &config, (&folder, &stem), rules, staging, xml.as_deref(), is_cancelled, step)
+        let labels = Labels { folder: &folder, stem: &stem, xml: xml.as_deref() };
+        put_away(&file, &config, labels, rules, staging, is_cancelled, step)
     });
     let placed = loop {
         tokio::select! {
@@ -1292,18 +1311,24 @@ async fn place(
     })
 }
 
+/// What a download is called, and tagged with
+struct Labels<'a> {
+    folder: &'a str,
+    stem: &'a str,
+    /// The `ComicInfo.xml` to put into it
+    xml: Option<&'a str>,
+}
+
 /// Place `file` into the folder of that name in the output directory, or into
 /// the output directory itself if `folder` is empty, by way of `staging`. A
 /// download that cannot be placed is kept, and the error says where. The original
 /// stays whole until all is done, the move out of staging too, for when the app quits meanwhile.
-#[allow(clippy::too_many_arguments)]
 fn put_away(
     file: &Path,
     config: &AppConfig,
-    (folder, stem): (&str, &str),
+    Labels { folder, stem, xml }: Labels,
     rules: Rules,
     mut staging: Staging,
-    xml: Option<&str>,
     cancelled: impl Fn() -> bool,
     step: impl Fn(Step),
 ) -> Result<archive::Placed, archive::Failure> {
@@ -2484,7 +2509,15 @@ pub mod tests {
                 let rules = Rules { unzip: true, convert_cbr: true, extractor: None, clean: true, verify: true, spare: None };
                 let seen = AtomicBool::new(false);
                 let cancelled = || seen.fetch_or(part.exists(), Ordering::Relaxed) || part.exists();
-                let result = put_away(&file, &options.config, ("a", "a"), rules, staging, None, cancelled, |_| {});
+                let result = put_away(
+                    &file,
+                    &options.config,
+                    Labels { folder: "a", stem: "a", xml: None },
+                    rules,
+                    staging,
+                    cancelled,
+                    |_| {},
+                );
                 assert!(matches!(result, Err(archive::Failure::Cancelled)), "{name}: {result:?}");
                 assert!(seen.into_inner(), "{name}");
                 if quit {
@@ -2581,7 +2614,7 @@ pub mod tests {
             seen.fetch_add(1, Ordering::Relaxed);
         };
         archive::tests::OTHER_DEVICE.set(Some((root.join("out"), Box::new(copied))));
-        let result = put_away(&file, &config, ("a", "a"), rules, staging, None, || false, |_| {});
+        let result = put_away(&file, &config, Labels { folder: "a", stem: "a", xml: None }, rules, staging, || false, |_| {});
         archive::tests::OTHER_DEVICE.set(None);
         assert!(matches!(result, Err(archive::Failure::Local(_))), "{result:?}");
         assert_eq!(copies.load(Ordering::Relaxed), 1);
@@ -2624,7 +2657,8 @@ pub mod tests {
                     }
                 };
                 archive::tests::OTHER_DEVICE.set(Some((root.join("out"), Box::new(copied))));
-                let result = put_away(&file, &options.config, ("a", "a"), rules, staging, xml, || false, |_| {});
+                let result =
+                    put_away(&file, &options.config, Labels { folder: "a", stem: "a", xml }, rules, staging, || false, |_| {});
                 archive::tests::OTHER_DEVICE.set(None);
                 let comics = if name == "a.zip" { 2 } else { 1 };
                 let out = || files_in(&root.join("out"));
@@ -3641,19 +3675,19 @@ pub mod tests {
     async fn series_folders_group_issues_by_start_year() {
         let (vine, _) = comicvine::tests::mock("200 OK").await;
         let lookup = Lookup { vine, hint: None };
-        let folder = async |lookup: &Lookup, title: &str| lookup.series(title).await.map(|(folder, _)| folder);
+        let folder = async |lookup: &Lookup, title: &str| lookup.series(title).await.map(|found| found.map(|(folder, _)| folder));
         for title in ["Saga #3 (2012)", "Saga #60 (2022)"] {
-            assert_eq!(folder(&lookup, title).await.as_deref(), Some("Saga (2012)"), "{title}");
+            assert_eq!(folder(&lookup, title).await.unwrap().as_deref(), Some("Saga (2012)"), "{title}");
         }
         // No match, or a week of many series
-        assert_eq!(folder(&lookup, "Zzz #1 (2020)").await, None);
-        assert_eq!(folder(&lookup, "Saga Weekly Pack").await, None);
+        assert_eq!(folder(&lookup, "Zzz #1 (2020)").await.unwrap(), None);
+        assert_eq!(folder(&lookup, "Saga Weekly Pack").await.unwrap(), None);
         let (vine, _) = comicvine::tests::mock("500 Oops").await;
-        assert_eq!(folder(&Lookup { vine, ..lookup }, "Saga #3").await, None);
+        assert!(folder(&Lookup { vine, ..lookup }, "Saga #3").await.is_err());
 
         // Without a start year, the issue's cover year
         let (vine, _) = comicvine::tests::mock_search("200 OK", r#"[{"id":1,"name":"Saga"}]"#.into()).await;
-        assert_eq!(folder(&Lookup { vine, hint: None }, "Saga #3 (2015)").await.as_deref(), Some("Saga (2012)"));
+        assert_eq!(folder(&Lookup { vine, hint: None }, "Saga #3 (2015)").await.unwrap().as_deref(), Some("Saga (2012)"));
     }
 
     #[tokio::test]
@@ -3668,8 +3702,11 @@ pub mod tests {
             options.config.staging_dir = root.join("stage").to_str().unwrap().into();
             let (vine, _) = comicvine::tests::mock(status).await;
             options.series = Some(Lookup { vine, hint: None });
-            download_with("x.cbz", b"PK1", &options).await.unwrap();
+            let outcome = download_with("x.cbz", b"PK1", &options).await.unwrap();
             assert_eq!(files_in(&out), [(expected.to_string(), b"PK1".to_vec())]);
+            // It is said why it is in another folder
+            let Outcome::Saved(Saved { note, .. }) = outcome else { panic!("{outcome:?}") };
+            assert_eq!(note.is_some_and(|note| note.starts_with("no series folder: ")), status != "200 OK");
             std::fs::remove_dir_all(root).unwrap();
         }
     }

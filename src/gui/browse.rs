@@ -48,14 +48,14 @@ const BELOW_LINE: f32 = 6.0;
 /// Around a line of the list and the space below it
 const LINE_PADDING: Padding = Padding { top: 6.0, right: 12.0, bottom: 0.0, left: 12.0 };
 /// How wide the status of a download is in the list, whatever it says, so that nothing moves as that changes
-const STATUS: f32 = 90.0;
+const STATUS: f32 = 96.0;
 /// The least width of a card, the space between two, and that beside all of them
 const CARD: f32 = 180.0;
-const GAP: f32 = 14.0;
-const SIDE: f32 = 20.0;
+const GAP: f32 = theme::M;
+const SIDE: f32 = theme::XL;
 /// The part of a card that is no cover: beside it, and below it with the title and the facts
 const FRAME: f32 = 16.0;
-const FOOTER: f32 = 86.0;
+const FOOTER: f32 = 90.0;
 /// How wide the space for a cover is, in parts of its height
 const COVER: f32 = 0.67;
 /// The space between two lines of the list
@@ -765,36 +765,44 @@ pub fn view(app: &App) -> Element<'_, Action> {
 fn controls(browse: &Browse, narrow: bool) -> Element<'_, Action> {
     let feeds = FeedSource::TABS.iter().map(|feed| {
         let style = theme::tab(browse.target() == feed);
-        button(text(feed.label()).size(14)).padding([6, 12]).style(style).on_press(Action::Feed(feed.clone())).into()
+        button(text(feed.label()).size(theme::BODY))
+            .padding(theme::CONTROL)
+            .style(style)
+            .on_press(Action::Feed(feed.clone()))
+            .into()
     });
     let search = text_input("Search", &browse.query)
         .id(SEARCH)
         .on_input(Action::Query)
         .on_submit(Action::Search)
         .style(theme::input)
-        .padding([7, 12])
-        .size(14);
+        .padding(theme::CONTROL)
+        .size(theme::BODY);
     let count = browse.filter_count();
     let label = if count > 0 { format!("Filters ({count})") } else { "Filters".to_string() };
-    let toggle = button(text(label).size(14))
-        .padding([6, 12])
+    let toggle = button(text(label).size(theme::BODY))
+        .padding(theme::CONTROL)
         .style(theme::toggle(browse.filters_open, count > 0 || browse.sort != SortBy::Default))
         .on_press(Action::ToggleFilters);
     let views = [("Scroll", ViewMode::Scroll), ("Grid", ViewMode::Grid), ("List", ViewMode::List)].map(|(label, view)| {
         let style = theme::nav(browse.view == view);
-        button(text(label).size(13)).padding([4, 10]).style(style).on_press(Action::ViewAs(view)).into()
+        button(text(label).size(theme::LABEL)).padding(theme::SEGMENT).style(style).on_press(Action::ViewAs(view)).into()
     });
-    let (feeds, views) = (row(feeds).spacing(4), container(row(views).spacing(2)).padding(2).style(theme::group));
+    let (feeds, views) =
+        (row(feeds).spacing(theme::XS), container(row(views).spacing(theme::XXS)).padding(theme::XXS).style(theme::group));
     let mut controls = match narrow {
-        false => column![row![feeds, search, toggle, views].spacing(14).align_y(Center)],
+        false => column![row![feeds, search, toggle, views].spacing(theme::M).align_y(Center)],
         true => {
-            column![row![feeds, space().width(Fill), views].align_y(Center), row![search, toggle].spacing(14).align_y(Center)]
+            column![
+                row![feeds, space().width(Fill), views].align_y(Center),
+                row![search, toggle].spacing(theme::M).align_y(Center)
+            ]
         }
     };
     if browse.filters_open {
         controls = controls.push(filters(browse));
     }
-    controls.spacing(10).padding([12, 20]).into()
+    controls.spacing(theme::S).padding([theme::M, theme::XL]).into()
 }
 
 /// An order as the list of them names it
@@ -818,22 +826,24 @@ impl Display for Order {
 }
 
 fn filters(browse: &Browse) -> Element<'_, Action> {
-    let filter = |index: usize, hint: &'static str| {
-        text_input(hint, &browse.typed[index])
+    let filter = |index: usize, label: &'static str| {
+        let input = text_input("Any", &browse.typed[index])
             .on_input(move |value| Action::Filter(index, value))
             .on_submit(Action::ApplyFilters)
             .style(theme::input)
-            .padding([5, 10])
-            .size(13)
-            .width(100)
+            .padding(theme::CONTROL)
+            .size(theme::LABEL)
+            .width(80);
+        row![text(label).size(theme::LABEL).style(theme::muted), input].spacing(theme::S).align_y(Center)
     };
-    let small = |label, action| button(text(label).size(13)).padding([5, 12]).style(theme::secondary).on_press(action);
+    let small =
+        |label, action| button(text(label).size(theme::LABEL)).padding(theme::CONTROL).style(theme::secondary).on_press(action);
     let order = |sort| Order { sort, search: browse.is_search() };
     let orders = pick_list(SortBy::ALL.map(order), Some(order(browse.sort)), |order| Action::Sort(order.sort))
         .style(theme::picker)
         .menu_style(theme::picker_menu)
-        .padding([5, 10])
-        .text_size(13)
+        .padding(theme::CONTROL)
+        .text_size(theme::LABEL)
         .width(140);
     row![
         filter(0, "From year"),
@@ -841,13 +851,24 @@ fn filters(browse: &Browse) -> Element<'_, Action> {
         filter(2, "Issue to"),
         small("Apply", Action::ApplyFilters),
         small("Clear", Action::ClearFilters),
-        row![text("Sort by").size(13).style(theme::muted), orders].spacing(8).align_y(Center),
+        row![text("Sort by").size(theme::LABEL).style(theme::muted), orders].spacing(theme::S).align_y(Center),
     ]
-    .spacing(8)
+    .spacing(theme::S)
     .align_y(Center)
     // Below the filters where there is no room beside them
     .wrap()
     .into()
+}
+
+/// In place of a list that has nothing: what that means, and what to do about it
+pub fn empty<'a>(what: impl text::IntoFragment<'a>, hint: &'a str, act: Option<(&'a str, Action)>) -> Element<'a, Action> {
+    let act = act.map(|(label, action)| {
+        button(text(label).size(theme::LABEL)).padding(theme::CONTROL).style(theme::secondary).on_press(action)
+    });
+    let note = column![text(what).size(theme::BODY), text(hint).size(theme::LABEL).style(theme::muted)]
+        .spacing(theme::XS)
+        .align_x(Center);
+    center(column![note].push(act).spacing(theme::M).align_x(Center)).into()
 }
 
 /// The results in this space
@@ -855,13 +876,24 @@ fn results(app: &App, size: Size) -> Element<'_, Action> {
     let browse = &app.browse;
     let (shown, waiting) = browse.drawn();
     if browse.comics.is_empty() && waiting == 0 {
-        let (note, act) = match (browse.page, browse.end) {
-            (0, _) => ("Nothing loaded", Some(("Try again", Action::Feed(browse.feed.clone())))),
-            (_, true) => ("No comics found", None),
-            (_, false) => ("No comics match so far", Some(("Look further", Action::NextPage))),
+        let filtered = browse.filter_count() > 0;
+        return match (browse.page, browse.end) {
+            (0, _) => {
+                let retry = ("Try again", Action::Feed(browse.feed.clone()));
+                empty("No comics loaded", "getcomics.org may be down, or this computer offline.", Some(retry))
+            }
+            (_, true) => {
+                let what = match &browse.feed {
+                    FeedSource::Search(query) => format!("No comics found for \"{query}\""),
+                    feed => format!("No comics found in {}", feed.label()),
+                };
+                let hint = if filtered { "The filters may leave them out." } else { "Try fewer or other words." };
+                empty(what, hint, filtered.then_some(("Clear filters", Action::ClearFilters)))
+            }
+            (_, false) => {
+                empty("No comics match so far", "Older ones may pass the filters.", Some(("Look further", Action::NextPage)))
+            }
         };
-        let act = act.map(|(label, action)| button(label).style(theme::secondary).on_press(action));
-        return center(column![text(note).style(theme::muted)].push(act).spacing(12).align_x(Center)).into();
     }
     let comics = browse.comics.iter().zip(&browse.owned).enumerate().skip(shown.start).take(shown.len());
     let tiles = Tiles::new(size, browse.limits);
@@ -893,11 +925,11 @@ fn results(app: &App, size: Size) -> Element<'_, Action> {
 /// The end of the scrolled results, which loads more as it comes near. After an error,
 /// or if nothing new matched, that is left to its button.
 fn more(browse: &Browse) -> Element<'_, Action> {
-    let note = |line| text(line).size(13).style(theme::muted).into();
+    let note = |line| text(line).size(theme::LABEL).style(theme::muted).into();
     let end: Element<'_, Action> = match (&browse.loading, browse.end) {
-        (Some(_), _) => note("Loading..."),
+        (Some(_), _) => note("Loading…"),
         (None, true) => note("That is all"),
-        (None, false) => button(text("Load more").size(13)).style(theme::secondary).on_press(Action::NextPage).into(),
+        (None, false) => button(text("Load more").size(theme::LABEL)).style(theme::secondary).on_press(Action::NextPage).into(),
     };
     sensor(container(end).center_x(Fill).center_y(MORE))
         .key(browse.grown)
@@ -909,11 +941,11 @@ fn more(browse: &Browse) -> Element<'_, Action> {
 /// The year and size, as far as they are known
 pub fn known(comic: &ComicResult) -> String {
     let facts: Vec<&str> = [&comic.year, &comic.size].into_iter().flatten().map(String::as_str).collect();
-    facts.join("  |  ")
+    facts.join(" · ")
 }
 
 fn facts(comic: &ComicResult, selected: bool) -> Element<'_, Action> {
-    text(known(comic)).size(12).style(theme::on_card(selected)).into()
+    text(known(comic)).size(theme::CAPTION).style(theme::on_card(selected)).into()
 }
 
 /// Whether this comic is open beside the results
@@ -940,7 +972,7 @@ fn card<'a>(app: &'a App, index: usize, comic: &'a ComicResult, owned: &'a Optio
     let mut picture = stack![cover(app, comic.thumbnail_url.as_deref())];
     if let Some(download) = shown_download(app, comic) {
         // On the cover, as there is no room beside the facts in a narrow window
-        let label = container(download.label()).align_right(Fill).padding(6);
+        let label = container(download.label()).align_right(Fill).padding(theme::S);
         picture = picture.push(column![space().height(Fill), label, download.bar(4.0)]);
     }
     let content = column![
@@ -948,8 +980,8 @@ fn card<'a>(app: &'a App, index: usize, comic: &'a ComicResult, owned: &'a Optio
         container(title(&comic.title, 2)).height(38),
         row![facts(comic, selected), space().width(Fill)].push(owned.as_ref().map(badge)).height(20).align_y(Center),
     ];
-    let card = button(content.spacing(6))
-        .padding(8)
+    let card = button(content.spacing(theme::S))
+        .padding(theme::S)
         .width(Fill)
         .height(Fill)
         .style(theme::card(selected, is_open(app, comic)))
@@ -960,13 +992,13 @@ fn card<'a>(app: &'a App, index: usize, comic: &'a ComicResult, owned: &'a Optio
 /// A comic in the list
 fn line<'a>(app: &App, index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> Element<'a, Action> {
     let selected = app.browse.selection.has(comic);
-    let number = text(index + 1).size(12).style(theme::on_card(selected)).width(32);
+    let number = text(index + 1).size(theme::CAPTION).style(theme::on_card(selected)).width(32);
     let download = shown_download(app, comic);
     // Clear of the border below
     let bar = container(download.as_ref().map(|d| d.bar(3.0))).height(BELOW_LINE);
     let label = download.map(|d| d.label().center_x(STATUS));
     let content = row![number, title(&comic.title, 1)].push(label).push(owned.as_ref().map(badge)).push(facts(comic, selected));
-    let content = column![content.spacing(12).height(LINE).align_y(Center), bar];
+    let content = column![content.spacing(theme::M).height(LINE).align_y(Center), bar];
     let style = theme::card(selected, is_open(app, comic));
     let line = button(content).padding(LINE_PADDING).width(Fill).style(style).on_press(Action::Click(index));
     with_tick(app, index, comic, line.into(), [8.0, 12.0])
@@ -983,7 +1015,7 @@ pub struct Shown {
 
 impl Shown {
     pub fn label<'a>(&self) -> Container<'a, Action> {
-        container(text(self.label.clone()).size(11)).padding([1, 6]).style(theme::status_badge(self.paused))
+        container(text(self.label.clone()).size(theme::CAPTION)).padding(theme::BADGE).style(theme::status_badge(self.paused))
     }
 
     pub fn bar<'a>(&self, height: f32) -> Element<'a, Action> {
@@ -1019,20 +1051,9 @@ fn summary(first: &DownloadTask, tasks: &[&DownloadTask]) -> Shown {
     let label = match first.status {
         // Rounded down, so that 100% is all of it
         Downloading if total > 0.0 => format!("{}%", (done * 100.0 / total) as u8),
-        _ => progress(first).to_string(),
+        _ => first.status.to_string(),
     };
     Shown { label, part, paused: first.is_paused() }
-}
-
-/// How far a download that is not over yet is, in a word or two
-pub fn progress(task: &DownloadTask) -> &'static str {
-    match task.status {
-        DownloadStatus::Pending => "Queued",
-        DownloadStatus::Paused => "Paused",
-        DownloadStatus::Choosing => "Choose books",
-        DownloadStatus::Extracting => "Processing",
-        _ => "Downloading",
-    }
 }
 
 /// Stands for a [`card`] on its way, in the same places
@@ -1042,14 +1063,14 @@ fn waiting_card<'a>() -> Element<'a, Action> {
         container(waiting_text(8, TITLE_LINE)).height(38),
         waiting_text(5, 20.0),
     ];
-    container(content.spacing(6)).padding(8).width(Fill).height(Fill).style(theme::panel).into()
+    container(content.spacing(theme::S)).padding(theme::S).width(Fill).height(Fill).style(theme::panel).into()
 }
 
 /// Stands for a [`line`] on its way
 fn waiting_line<'a>() -> Element<'a, Action> {
     let content =
         row![waiting_text(6, TITLE_LINE).width(32), waiting_text(5, TITLE_LINE), waiting_text(9, TITLE_LINE).width(110)];
-    let content = column![content.spacing(12).height(LINE).align_y(Center), space().height(BELOW_LINE)];
+    let content = column![content.spacing(theme::M).height(LINE).align_y(Center), space().height(BELOW_LINE)];
     container(content).padding(LINE_PADDING).width(Fill).style(theme::panel).into()
 }
 
@@ -1063,11 +1084,14 @@ pub fn waiting_text<'a>(tenths: u16, height: f32) -> Row<'a, Action> {
 pub fn cover<'a>(app: &'a App, url: Option<&str>) -> Element<'a, Action> {
     match url.map(|url| app.cover(url)) {
         Some(Some(Cover::Ready(handle))) => {
-            image(handle).content_fit(ContentFit::Contain).border_radius(6).width(Fill).height(Fill).into()
+            image(handle).content_fit(ContentFit::Contain).border_radius(theme::RADIUS_SMALL).width(Fill).height(Fill).into()
         }
         // On its way, or to be loaded once it is near the screen
         Some(Some(Cover::Loading { .. }) | None) => container(space()).width(Fill).height(Fill).style(theme::skeleton).into(),
-        Some(Some(Cover::Failed)) | None => container(text("No cover").size(12)).center(Fill).style(theme::placeholder).into(),
+        Some(Some(Cover::Failed)) => {
+            container(text("Cover not loaded").size(theme::CAPTION)).center(Fill).style(theme::placeholder).into()
+        }
+        None => container(text("No cover").size(theme::CAPTION)).center(Fill).style(theme::placeholder).into(),
     }
 }
 
@@ -1076,20 +1100,19 @@ pub fn badge(owned: &Owned) -> Element<'_, Action> {
         Source::Komga => ("Komga", theme::komga_badge),
         Source::Local => ("Local", theme::local_badge),
     };
-    let badge = container(text(label).size(11)).padding([1, 6]).style(style);
-    let reason = container(text(&owned.reason).size(12)).padding(8).max_width(320).style(theme::elevated);
+    let badge = container(text(label).size(theme::CAPTION)).padding(theme::BADGE).style(style);
+    let reason = container(text(&owned.reason).size(theme::CAPTION)).padding(theme::S).max_width(320).style(theme::elevated);
     tooltip(badge, reason, tooltip::Position::Top).into()
 }
 
 /// The buttons to turn pages, what is shown, what to do with the selected comics, and what the queue
-/// does. It is as high
-/// with a selection as without, so that the results do not move below the mouse.
+/// does. It is as high with a selection as without, so that the results do not move below the mouse.
 fn status(app: &App, narrow: bool) -> Element<'_, Action> {
     let browse = &app.browse;
     let scroll = browse.view == ViewMode::Scroll;
     let mut shown = match &browse.loading {
-        Some(load) if load.fresh || scroll => format!("Loading {}...", load.feed.label()),
-        Some(load) => format!("Loading {}, page {}...", load.feed.label(), load.page),
+        Some(load) if load.fresh || scroll => format!("Loading {}…", load.feed.label()),
+        Some(load) => format!("Loading {}, page {}…", load.feed.label(), load.page),
         None if browse.page == 0 => String::new(),
         None if scroll => format!("{}, {} comics", browse.feed.label(), browse.comics.len()),
         None => format!("{}, page {}", browse.feed.label(), browse.page),
@@ -1103,41 +1126,44 @@ fn status(app: &App, narrow: bool) -> Element<'_, Action> {
     if browse.copied.is_some() {
         shown = "Link copied".to_string();
     }
-    let shown = text(shown).size(13).wrapping(text::Wrapping::None).style(theme::on_card(selected > 0));
+    let shown = text(shown).size(theme::LABEL).wrapping(text::Wrapping::None).style(theme::on_card(selected > 0));
     let shown = container(shown).width(Fill).clip(true);
     let idle = browse.loading.is_none();
     let turn = |label, action, possible: bool| {
-        let turn = button(text(label).size(13)).padding([5, 14]).style(theme::secondary);
+        let turn = button(text(label).size(theme::LABEL)).padding(theme::CONTROL).style(theme::secondary);
         (!scroll).then(|| turn.on_press_maybe((idle && possible).then_some(action)))
     };
-    let queue = button(text(app.queue_status()).size(13)).padding([5, 12]).style(theme::toggle(app.activity, false));
+    let queue =
+        button(text(app.queue_status()).size(theme::LABEL)).padding(theme::CONTROL).style(theme::toggle(app.activity, false));
     let queue = queue.on_press(Action::ToggleActivity);
     let bar = row![]
-        .push(turn("Prev", Action::PreviousPage, browse.page > 1))
+        .push(turn("Previous", Action::PreviousPage, browse.page > 1))
         .push(turn("Next", Action::NextPage, browse.has_next()))
         .push(shown)
         .push((selected > 0).then(|| selection_buttons(app, narrow)))
         .push((!short).then_some(queue));
     column![
         theme::line(),
-        container(bar.spacing(12).height(30).align_y(Center)).padding([5, 20]).style(theme::dock(selected > 0))
+        container(bar.spacing(theme::M).height(30).align_y(Center))
+            .padding([theme::XS, theme::XL])
+            .style(theme::dock(selected > 0))
     ]
     .into()
 }
 
 /// What can be done with all selected comics
 fn selection_buttons(app: &App, narrow: bool) -> Element<'_, Action> {
-    let small = |label: String| button(text(label).size(13)).padding([5, 12]).style(theme::secondary);
+    let small = |label: String| button(text(label).size(theme::LABEL)).padding(theme::CONTROL).style(theme::secondary);
     let queueable = app.queueable().count();
     let label = match queueable == app.browse.selection.len() {
-        true => "Queue selected".to_string(),
+        true => "Download selected".to_string(),
         // The others are on their way
-        false => format!("Queue {queueable} of them"),
+        false => format!("Download {queueable} of them"),
     };
     let clear = if narrow { "Clear" } else { "Clear selection" };
     let download = small(label).style(theme::primary).on_press_maybe((queueable > 0).then_some(Action::QueueSelected));
-    let count = text(format!("{} selected", app.browse.selection.len())).size(13);
-    row![count, download].align_y(Center).push(small(clear.into()).on_press(Action::ClearSelection)).spacing(8).into()
+    let count = text(format!("{} selected", app.browse.selection.len())).size(theme::LABEL);
+    row![count, download].align_y(Center).push(small(clear.into()).on_press(Action::ClearSelection)).spacing(theme::S).into()
 }
 
 #[cfg(test)]
@@ -1206,6 +1232,7 @@ mod tests {
         assert_eq!(says(&[(Paused, 2, 8), (Extracting, 9, 9)]), some("Processing", 1.0));
         assert_eq!(says(&[(Paused, 8, 8), (Downloading, 1, 4)]), some("25%", 0.25));
     }
+
     /// A selection after clicks with these modifiers on comics of `len`
     fn clicked(len: usize, clicks: &[(usize, Modifiers)]) -> Vec<usize> {
         let (comics, mut selection) = (comics(len), Selection::default());

@@ -1,12 +1,13 @@
 //! A title cut to a number of lines, with an ellipsis. iced's own text cannot do this.
 
 use super::state::Action;
+use super::theme;
 use iced::advanced::text::{self, Alignment, LineHeight, Paragraph as _, Shaping, Wrapping};
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Layout, Text, Widget, layout, mouse, renderer};
 use iced::{Element, Fill, Length, Pixels, Rectangle, Renderer, Shrink, Size, Theme, alignment};
 
-const SIZE: f32 = 14.0;
+const SIZE: f32 = theme::BODY;
 
 type Paragraph = <Renderer as text::Renderer>::Paragraph;
 

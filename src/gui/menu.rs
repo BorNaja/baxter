@@ -107,9 +107,14 @@ impl App {
 pub fn view(app: &App) -> Option<Element<'_, Action>> {
     let menu = app.browse.menu?;
     let items = app.menu_items(menu).into_iter().map(|(label, action)| {
-        button(text(label).size(13)).padding([6, 12]).width(Fill).style(theme::menu_item).on_press_maybe(action).into()
+        button(text(label).size(theme::LABEL))
+            .padding(theme::CONTROL)
+            .width(Fill)
+            .style(theme::menu_item)
+            .on_press_maybe(action)
+            .into()
     });
-    let content = container(column(items)).padding(4).width(WIDTH).style(theme::elevated).into();
+    let content = container(column(items)).padding(theme::XS).width(WIDTH).style(theme::elevated).into();
     Some(Element::new(Popup { content, at: menu.at }))
 }
 

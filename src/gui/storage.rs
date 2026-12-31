@@ -309,14 +309,19 @@ const QUESTION: &str = "Clear both caches, ended downloads, leftover staging fol
 type ButtonStyle = fn(&Theme, button::Status) -> button::Style;
 
 fn act<'a>(label: &'a str, style: ButtonStyle, edit: Option<Edit>) -> Element<'a, Action> {
-    let label = text(label).size(13).line_height(LABEL);
-    button(label).padding([6, 12]).style(style).on_press_maybe(edit.map(Action::Settings)).into()
+    let label = text(label).size(theme::LABEL).line_height(LABEL);
+    button(label).padding(theme::CONTROL).style(style).on_press_maybe(edit.map(Action::Settings)).into()
 }
 
-/// "Confirm" is where the button was that asks, so that the pointer is there already
+/// What clears it is where the button was that asks, so that the pointer is there already
 fn answers<'a>(target: Target) -> Element<'a, Action> {
-    let confirm = act("Confirm", theme::destructive, Some(Edit::Clear(target)));
-    row![act("Cancel", theme::secondary, Some(Edit::KeepAll)), confirm].spacing(8).into()
+    let label = match target {
+        Target::All => "Clear all",
+        Target::One(Item::Settings) => "Reset settings",
+        Target::One(_) => "Clear",
+    };
+    let confirm = act(label, theme::destructive, Some(Edit::Clear(target)));
+    row![act("Cancel", theme::secondary, Some(Edit::KeepAll)), confirm].spacing(theme::S).into()
 }
 
 pub fn view<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
@@ -325,24 +330,24 @@ pub fn view<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
         true => answers(Target::All),
         false => act("Clear all", theme::destructive, app.any_stored().then_some(Edit::AskClear(Target::All))),
     };
-    let title = text("Stored by baxter").size(16).line_height(LABEL).style(theme::accent).width(Fill);
-    let question = asked.then(|| text(QUESTION).size(12).style(theme::danger));
-    let header = Snapped(row![title, button].spacing(8).align_y(Center).into());
-    let header = column![Element::new(header)].push(question).spacing(8);
+    let title = text("Stored by baxter").size(theme::HEADING).line_height(LABEL).style(theme::accent).width(Fill);
+    let question = asked.then(|| text(QUESTION).size(theme::CAPTION).style(theme::danger));
+    let header = Snapped(row![title, button].spacing(theme::S).align_y(Center).into());
+    let header = column![Element::new(header)].push(question).spacing(theme::S);
 
     let comics = column![
-        text("Comics").size(14),
-        text("Where downloads go. Never cleared from here").size(12).style(theme::muted),
+        text("Comics").size(theme::BODY),
+        text("Where downloads go. Never cleared from here").size(theme::CAPTION).style(theme::muted),
         path(config::short(&app.config.output_path())),
     ];
     let limit = typed(form, Field::CoverCache, "Cover cache limit", "Most space for covers on disk, in MiB; 0 keeps none", "");
-    let reset = container(stored(app, Item::Settings)).padding(18).width(Fill).style(theme::danger_zone);
-    let lines = [comics.spacing(3).into(), limit].into_iter().chain(Item::swept().map(|item| stored(app, item)));
+    let reset = container(stored(app, Item::Settings)).padding(theme::L).width(Fill).style(theme::danger_zone);
+    let lines = [comics.spacing(theme::XS).into(), limit].into_iter().chain(Item::swept().map(|item| stored(app, item)));
     column![card_with(header.into(), lines), reset].spacing(GAP).into()
 }
 
 fn path<'a>(path: String) -> Element<'a, Action> {
-    text(path).size(12).font(Font::MONOSPACE).wrapping(text::Wrapping::WordOrGlyph).into()
+    text(path).size(theme::CAPTION).font(Font::MONOSPACE).wrapping(text::Wrapping::WordOrGlyph).into()
 }
 
 /// What an item is and where, how much there is of it, and the button that clears it
@@ -355,19 +360,19 @@ fn stored(app: &App, item: Item) -> Element<'_, Action> {
         true => (item.question(), theme::danger),
         false => (item.hint(), theme::on_card(reset)),
     };
-    let about = column![text(item.label()).size(14), text(hint).size(12).style(ink)];
+    let about = column![text(item.label()).size(theme::BODY), text(hint).size(theme::CAPTION).style(ink)];
     // The question is in the place of the amount too, as there may be no room for both
     let control = if asked {
         answers(target)
     } else {
-        let amount = text(amount).size(12).align_x(Alignment::End).width(Fill).style(theme::on_card(reset));
+        let amount = text(amount).size(theme::CAPTION).align_x(Alignment::End).width(Fill).style(theme::on_card(reset));
         let label = if reset { "Reset" } else { "Clear" };
         let clear = act(label, theme::secondary, any.then_some(Edit::AskClear(target)));
-        row![amount, clear].spacing(10).align_y(Center).width(CONTROL).into()
+        row![amount, clear].spacing(theme::S).align_y(Center).width(CONTROL).into()
     };
     // At the top, as another hint may take more lines and must not move the buttons from under the pointer
-    let line = row![about.spacing(3).width(Fill), control].spacing(12).align_y(Alignment::Start);
-    column![line].push(app.place(item).map(path)).spacing(3).into()
+    let line = row![about.spacing(theme::XS).width(Fill), control].spacing(theme::M).align_y(Alignment::Start);
+    column![line].push(app.place(item).map(path)).spacing(theme::XS).into()
 }
 
 /// Draws its content at whole pixels. Between two of them, iced moves a button to the nearest one

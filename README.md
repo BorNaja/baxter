@@ -64,7 +64,7 @@ Without one, the window does not open, so baxter does not set this itself. If a 
 
 ## Settings
 
-The GUI has a Settings tab, with the parts Downloads, Appearance, Integrations, and Data & Storage. What was edited in one stays while another is shown, and all is saved together. Saving applies at once, except to downloads that are already queued or running. A paused one takes the new settings when it is resumed, but keeps its download directory.
+The GUI has a Settings tab, with the parts Downloads, Appearance, Integrations, and Data & storage. What was edited in one stays while another is shown, and all is saved together. Saving applies at once, except to downloads that are already queued or running. A paused one takes the new settings when it is resumed, but keeps its download directory.
 
 Settings are kept in `~/.config/baxter/config.toml`; every key is optional. A `config.toml` from RustComic works as it is: keys that only its terminal UI used are ignored, and kept when the GUI saves. Comments are not kept. A file that is broken, or whose settings were changed while baxter ran, is first copied to `config.corrupt-*.toml` or `config.backup-*.toml` beside it.
 
@@ -76,7 +76,7 @@ rsync_destination = "nas:/comics"
 
 Below the switches for names and folders, an example shows where a comic would be saved with them, before anything is saved.
 
-Data & Storage, in the Settings tab, shows what baxter stores and clears it: the caches, the history of ended downloads, leftover staging folders, old copies of the settings, and the settings themselves. `Clear all` clears everything but the settings. It never touches your comics. Each asks first; `Esc` takes the question back. A reset of the settings is written at once.
+Data & storage, in the Settings tab, shows what baxter stores and clears it: the caches, the history of ended downloads, leftover staging folders, old copies of the settings, and the settings themselves. `Clear all` clears everything but the settings. It never touches your comics. Each asks first; `Esc` takes the question back. A reset of the settings is written at once.
 
 `theme` sets the colors of the GUI: `system` (follows the desktop), `dark` (the default), `light`, or one of RustComic's: `catppuccin`, `gruvbox`, `tokyo-night`, `nord`, `rose-pine`, `dracula`, `silver-age`, `halftone`, `newsprint`. Anything else, such as RustComic's `terminal`, is `dark`.
 
@@ -105,7 +105,7 @@ Data & Storage, in the Settings tab, shows what baxter stores and clears it: the
 
 In Browse, a click opens a comic beside the results: what its page says, its books, and the first pages once it is downloaded. The box in the corner of a comic selects it, as `Ctrl`+click does, and `Shift`+click selects all from the last one clicked. A drag draws a box that selects what it touches: `Shift` adds that to the selection, and `Ctrl` toggles it. A click between the comics clears the selection, and a right click opens a menu. The bar at the bottom queues what is selected. `Activity`, or what that bar says of the queue, opens the downloads below the results. `Filters` also has the order of what is loaded so far: by year or file size.
 
-In Downloads, a click on a download opens its inspector: how fast it was in the last minute, which step it is at, its mirrors, and what happened to it in this session. The arrows move a waiting download in the queue, and `▶` puts it first; this order is kept. `Force verify` reads every page of a finished `.cbz` again. With a Komga server set up, `Refresh Komga` below `Completed` asks it anew which comics it has and which were read; nothing is changed there.
+In Downloads, a click on a download opens its inspector: how fast it was in the last minute, which step it is at, its mirrors, and what happened to it in this session. For one that waits or is paused, `Move up` and `Move down` change its place in the queue, and `Download next` puts it first; this order is kept. `Check pages` reads every page of a finished `.cbz` again. With a Komga server set up, `Refresh Komga` below `Completed` asks it anew which comics it has and which were read; nothing is changed there. `Retry all failed` below `Failed` queues those again.
 
 On macOS it is `Cmd` instead of `Ctrl`. Quitting during a download or sync asks first, unless that is turned off in the settings.
 

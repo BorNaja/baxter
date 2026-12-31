@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 use iced::widget::{button, column, container, mouse_area, opaque, row, space, stack, text};
 use iced::{Element, Fill, Size, Subscription, Task, event, keyboard, system, window};
 use state::{Action, App, Message, Setup, View};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::sync::Once;
 use std::time::Duration;
@@ -92,6 +92,12 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
         });
     }
     task
+}
+
+/// Say what no window can, as there is none yet or it is closing. `eprintln` would panic if
+/// nothing takes it.
+fn report(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// What marks a window as one of baxter
@@ -161,14 +167,14 @@ fn view(app: &App) -> Element<'_, Message> {
         View::Downloads => dashboard::view(app),
         View::Settings => settings::view(app),
     };
-    let config_warning = app.config_warning.as_ref().map(|why| text(why).size(14).into());
+    let config_warning = app.config_warning.as_ref().map(|why| text(why).size(theme::BODY).into());
     let error = app.error.as_ref().map(|error| {
-        let dismiss = button(text("Dismiss").size(13)).style(theme::secondary).on_press(Action::DismissError);
-        row![text(error).size(14).width(Fill), dismiss].spacing(12).align_y(iced::Center).into()
+        let dismiss = button(text("Dismiss").size(theme::LABEL)).style(theme::secondary).on_press(Action::DismissError);
+        row![text(error).size(theme::BODY).width(Fill), dismiss].spacing(theme::M).align_y(iced::Center).into()
     });
     let base = column![header(app), error_bar(config_warning), error_bar(error), page];
     let detail = app.dialog().map(|detail| {
-        let panel = container(opaque(detail::view(app, detail))).center(Fill).padding(28).style(theme::scrim);
+        let panel = container(opaque(detail::view(app, detail))).center(Fill).padding(theme::XL).style(theme::scrim);
         opaque(mouse_area(panel).on_press(Action::CloseDetail))
     });
     let peek =
@@ -184,28 +190,29 @@ fn view(app: &App) -> Element<'_, Message> {
 /// Always there, if empty: the page would lose its focus and scroll position if it moved up
 fn error_bar(line: Option<Element<'_, Action>>) -> Element<'_, Action> {
     match line {
-        Some(line) => container(line).padding([8, 20]).width(Fill).style(theme::error_bar).into(),
+        Some(line) => container(line).padding([theme::S, theme::XL]).width(Fill).style(theme::error_bar).into(),
         None => container(space()).into(),
     }
 }
 
 fn header(app: &App) -> Element<'_, Action> {
     let tab = |label: &'static str, view: View, mark: Option<Element<'static, Action>>| {
-        let label = row![text(label).size(15)].push(mark).spacing(7).align_y(iced::Center);
-        button(label).padding([7, 14]).style(theme::nav(app.view == view)).on_press(Action::Show(view))
+        let label = row![text(label).size(theme::BODY)].push(mark).spacing(theme::S).align_y(iced::Center);
+        button(label).padding(theme::CONTROL).style(theme::nav(app.view == view)).on_press(Action::Show(view))
     };
     let unfinished = app.unfinished();
-    let count = container(text(unfinished).size(12)).padding([1, 7]).style(theme::count(!app.active.is_empty()));
+    let count =
+        container(text(unfinished).size(theme::CAPTION)).padding(theme::BADGE).style(theme::count(!app.active.is_empty()));
     // What is not saved yet is marked
-    let dot = app.settings.is_dirty().then(|| container(space()).width(7).height(7).style(theme::dot).into());
+    let dot = app.settings.is_dirty().then(|| container(space()).width(8).height(8).style(theme::dot).into());
     // Downloads has all of it, and Settings its own bar at the bottom
     let activity = (app.view == View::Browse).then(|| {
         let style = theme::toggle(app.activity, !app.active.is_empty());
-        button(text("Activity").size(13)).padding([5, 12]).style(style).on_press(Action::ToggleActivity)
+        button(text("Activity").size(theme::LABEL)).padding(theme::CONTROL).style(style).on_press(Action::ToggleActivity)
     });
-    let note = text(app.komga_note.as_deref().unwrap_or_default()).size(12).style(theme::muted);
+    let note = text(app.komga_note.as_deref().unwrap_or_default()).size(theme::CAPTION).style(theme::muted);
     let bar = row![
-        text("baxter").size(20).style(theme::accent),
+        text("baxter").size(theme::TITLE).style(theme::accent),
         space().width(12),
         tab("Browse", View::Browse, None),
         tab("Downloads", View::Downloads, (unfinished > 0).then(|| count.into())),
@@ -213,5 +220,9 @@ fn header(app: &App) -> Element<'_, Action> {
         container(note).align_right(Fill),
     ]
     .push(activity);
-    column![container(bar.spacing(6).align_y(iced::Center)).padding([8, 20]).width(Fill).style(theme::bar), theme::line()].into()
+    column![
+        container(bar.spacing(theme::S).align_y(iced::Center)).padding([theme::S, theme::XL]).width(Fill).style(theme::bar),
+        theme::line()
+    ]
+    .into()
 }

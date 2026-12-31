@@ -365,7 +365,7 @@ pub struct App {
 
     /// The last id given to a request or download
     pub last_id: u64,
-    /// Set while the user is asked whether to close: whether "Don't show this again" is ticked
+    /// Set while the user is asked whether to close: whether "Don't ask again" is ticked
     pub quitting: Option<bool>,
     /// The window closes once the downloads have stopped
     pub closing: bool,
