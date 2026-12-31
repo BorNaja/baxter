@@ -1,6 +1,7 @@
 //! The Browse view: feeds, search, filters and the results, as a list, pages of
 //! covers, or one grid that grows as it is scrolled.
 
+use super::detail;
 use super::downloads;
 use super::marquee::{Drag, Marquee};
 use super::menu::Menu;
@@ -16,10 +17,10 @@ use crate::sort::SortBy;
 use anyhow::Result;
 use iced::keyboard::Modifiers;
 use iced::widget::{
-    Container, Row, button, center, column, container, grid, image, operation, pick_list, progress_bar, responsive, row,
-    scrollable, sensor, space, stack, text, text_input, tooltip,
+    Container, Row, button, center, checkbox, column, container, grid, hover, image, opaque, operation, pick_list, progress_bar,
+    responsive, row, scrollable, sensor, space, stack, text, text_input, tooltip,
 };
-use iced::{Center, ContentFit, Element, Fill, FillPortion, Padding, Task, Theme, task};
+use iced::{Center, ContentFit, Element, Fill, FillPortion, Padding, Task, Theme, padding, task};
 use std::collections::HashSet;
 use std::fmt::{self, Display};
 use std::ops::Range;
@@ -47,8 +48,16 @@ const BELOW_LINE: f32 = 6.0;
 const LINE_PADDING: Padding = Padding { top: 6.0, right: 12.0, bottom: 0.0, left: 12.0 };
 /// How wide the status of a download is in the list, whatever it says, so that nothing moves as that changes
 const STATUS: f32 = 90.0;
-/// A second click on a comic within this time opens it
-const OPENS: Duration = Duration::from_millis(400);
+/// The least width of a card, the space between two, and that beside all of them
+const CARD: f32 = 180.0;
+const GAP: f32 = 14.0;
+const SIDE: f32 = 20.0;
+/// The space above and below all of them, and how high the end of the scrolled results is
+const EDGE: f32 = 4.0;
+const MORE: f32 = 56.0;
+/// How wide the open comic is. It is beside the results if two cards fit there, or else over them.
+pub const INSPECTOR: f32 = 340.0;
+const BESIDE: f32 = INSPECTOR + 2.0 * (CARD + SIDE) + GAP;
 /// A second click within this time belongs to the first, and must not press what that one brought up
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
@@ -73,8 +82,6 @@ pub struct Selection {
     urls: HashSet<String>,
     /// The comic that Shift+click selects a range from
     anchor: Option<String>,
-    /// When a plain click last selected a comic
-    clicked: Option<Instant>,
     drag: Option<Dragged>,
 }
 
@@ -101,12 +108,10 @@ impl Selection {
 
     fn select_all(&mut self, comics: &[ComicResult]) {
         self.urls = comics.iter().map(|c| c.page_url.clone()).collect();
-        self.clicked = None;
     }
 
     /// A right click on the one of `comics` at `index`, which leaves a selection that it is part of
     pub fn point(&mut self, comics: &[ComicResult], index: usize) {
-        self.clicked = None;
         if let Some(comic) = comics.get(index).filter(|c| !self.has(c)) {
             self.urls = HashSet::from([comic.page_url.clone()]);
             self.anchor = Some(comic.page_url.clone());
@@ -116,7 +121,6 @@ impl Selection {
     /// Select what is in a box: only that, with Shift that too, or with Ctrl the other way around
     /// than before
     fn drag(&mut self, comics: &[ComicResult], drag: Drag, modifiers: Modifiers) {
-        self.clicked = None;
         if drag == Drag::Start {
             self.drag = Some(Dragged { before: self.urls.clone(), modifiers });
         }
@@ -147,12 +151,11 @@ impl Selection {
         };
     }
 
-    /// A click at `now` on the one of `comics` at `index`. Returns whether it is the second click
-    /// of a double click, which opens the comic.
-    fn click(&mut self, comics: &[ComicResult], index: usize, modifiers: Modifiers, now: Instant) -> bool {
+    /// A click on the one of `comics` at `index`. Returns whether it is a plain one, which opens the
+    /// comic and leaves the selection as it is.
+    fn click(&mut self, comics: &[ComicResult], index: usize, modifiers: Modifiers) -> bool {
         let Some(comic) = comics.get(index) else { return false };
         let url = &comic.page_url;
-        let last = self.clicked.take();
         let anchor = self.anchor.as_ref().filter(|_| modifiers.shift());
         if let Some(from) = anchor.and_then(|anchor| comics.iter().position(|c| c.page_url == *anchor)) {
             self.urls = comics[from.min(index)..=from.max(index)].iter().map(|c| c.page_url.clone()).collect();
@@ -163,14 +166,10 @@ impl Selection {
             if !self.urls.remove(url) {
                 self.urls.insert(url.clone());
             }
-            return false;
+        } else if modifiers.shift() {
+            self.urls = HashSet::from([url.clone()]);
         }
-        let plain = modifiers.is_empty();
-        let double = plain && self.len() == 1 && self.has(comic) && last.is_some_and(|at| now.duration_since(at) < OPENS);
-        self.urls = HashSet::from([url.clone()]);
-        // A third click starts anew
-        self.clicked = (plain && !double).then_some(now);
-        double
+        !modifiers.command() && !modifiers.shift()
     }
 }
 
@@ -207,8 +206,12 @@ pub struct Browse {
     pub filters_open: bool,
     /// Only of `comics`
     pub selection: Selection,
-    /// When a dialog over the results was last answered
+    /// When a dialog over the results, or the comic beside them, was last closed
     pub uncovered: Option<Instant>,
+    /// When a click last opened the comic beside the results, which moves them
+    pub opened: Option<Instant>,
+    /// How many comics were beside each other, and how high the results were, when that was last known
+    laid_out: Option<(usize, f32)>,
     pub menu: Option<Menu>,
     /// Set for a while after a link was copied
     pub copied: Option<u64>,
@@ -237,6 +240,8 @@ impl Browse {
             filters_open: false,
             selection: Selection::default(),
             uncovered: None,
+            opened: None,
+            laid_out: None,
             menu: None,
             copied: None,
         }
@@ -269,9 +274,27 @@ impl Browse {
         }
     }
 
-    /// Whether a click may be the second one of a double click that closed a dialog over the results
-    pub fn is_just_uncovered(&self) -> bool {
-        self.uncovered.is_some_and(|at| at.elapsed() < DOUBLE_CLICK)
+    /// How far down to show the results, `height` of all their `content`, now that there are
+    /// `columns`: the comic that was last clicked stays where it is on screen, or else the top one.
+    /// None if there are as many as before.
+    fn reflowed(&self, height: f32, content: f32, columns: usize) -> Option<f32> {
+        let (old, was) = self.laid_out.filter(|(old, _)| *old != columns)?;
+        let (shown, waiting) = self.drawn();
+        let rows = |columns: usize| (shown.len() + waiting).div_ceil(columns).max(1) as f32;
+        // What is above and below the cards, but for the space that the last row lacks
+        let end = if self.view == ViewMode::Scroll && waiting == 0 { MORE } else { 0.0 };
+        let high = |columns: usize, content: f32| (content - 2.0 * EDGE - end + GAP) / rows(columns);
+        let row = |index: usize, columns: usize, content: f32| {
+            EDGE + (index.saturating_sub(shown.start) / columns) as f32 * high(columns, content)
+        };
+        let clicked = self.selection.anchor.as_ref().and_then(|url| self.comics.iter().position(|c| c.page_url == *url));
+        let on_screen = |index: &usize| {
+            let middle = row(*index, old, was) + high(old, was) / 2.0;
+            shown.contains(index) && (self.offset..self.offset + height).contains(&middle)
+        };
+        let index = clicked.filter(on_screen).unwrap_or(self.top);
+        let most = (content - height).max(0.0);
+        Some((row(index, columns, content) - row(index, old, was) + self.offset).clamp(0.0, most))
     }
 
     /// The feed on its way, or else the one shown
@@ -345,6 +368,11 @@ impl Browse {
     }
 }
 
+/// How many cards are beside each other in this width
+fn columns(width: f32) -> usize {
+    (((width - 2.0 * SIDE + GAP) / (CARD + GAP)) as usize).max(1)
+}
+
 /// Which of `len` comics in rows of one height are on screen, or up to a screen away.
 /// The results are `content` high, and `height` of that shows from `y` on.
 fn near(y: f32, height: f32, content: f32, len: usize) -> Range<usize> {
@@ -357,10 +385,18 @@ impl App {
     /// A click on the comic at `index`, with the modifiers that are held
     pub fn click_comic(&mut self, index: usize) -> Task<Message> {
         let browse = &mut self.browse;
-        match browse.selection.click(&browse.comics, index, self.modifiers, Instant::now()) {
-            true => self.open_comic(index),
-            false => Task::none(),
+        if !browse.selection.click(&browse.comics, index, self.modifiers) {
+            return Task::none();
         }
+        if self.detail.is_none() {
+            self.browse.opened = Some(Instant::now());
+        }
+        self.open_comic(index)
+    }
+
+    /// The box of a comic does what Ctrl+click does, and with Shift selects a range too
+    pub fn check_comic(&mut self, index: usize) {
+        self.browse.selection.click(&self.browse.comics, index, self.modifiers | Modifiers::COMMAND);
     }
 
     /// A click between the comics selects none, unless keys are held to keep what is selected
@@ -487,14 +523,18 @@ impl App {
     }
 
     /// The results show from `y` on, `height` of all their `content`
-    pub fn scrolled(&mut self, y: f32, height: f32, content: f32) -> Task<Message> {
+    pub fn scrolled(&mut self, y: f32, height: f32, content: f32, columns: usize) -> Task<Message> {
         let browse = &mut self.browse;
         let (shown, waiting) = browse.drawn();
         if shown.is_empty() {
             // Only placeholders, or nothing: the comics come back to where they were
             return Task::none();
         }
+        let moved = browse.reflowed(height, content, columns);
+        browse.laid_out = Some((columns, content));
+        let y = moved.unwrap_or(y);
         browse.offset = y;
+        let there = if moved.is_some() { browse.scroll_back() } else { Task::none() };
         let near = |height| {
             let near = near(y, height, content, shown.len() + waiting);
             (shown.start + near.start).min(shown.end)..(shown.start + near.end).min(shown.end)
@@ -502,10 +542,10 @@ impl App {
         browse.top = near(0.0).start;
         let near = near(height);
         if near == browse.near {
-            return Task::none();
+            return there;
         }
         browse.near = near;
-        self.load_covers()
+        Task::batch([there, self.load_covers()])
     }
 
     /// Fetch comics until `page` is whole, instead of what is on its way. If `fresh`,
@@ -598,13 +638,22 @@ impl App {
     /// Look up anew which comics are owned
     pub fn mark_owned(&mut self) {
         self.browse.owned = self.browse.comics.iter().map(|c| self.owned(&c.title, &c.page_url)).collect();
+        let open = self.detail.as_ref().map(|d| self.owned(&d.comic.title, &d.comic.page_url));
+        if let (Some(detail), Some(owned)) = (&mut self.detail, open) {
+            detail.owned = owned;
+        }
     }
 }
 
 pub fn view(app: &App) -> Element<'_, Action> {
     responsive(|size| {
         let narrow = size.width < NARROW;
-        let results = container(results(app)).height(Fill);
+        let beside = if app.detail.is_some() && size.width >= BESIDE { INSPECTOR } else { 0.0 };
+        let results = container(results(app, size.width - beside)).padding(padding::right(beside)).height(Fill);
+        // On top in any case, so that the results keep their place in the tree, and so how far they are scrolled
+        let inspector = app.detail.as_ref().map(|detail| container(opaque(detail::inspector(app, detail))).align_right(Fill));
+        let inspector = inspector.map(|inspector| inspector.width(Fill).height(Fill));
+        let results = stack![results].push(inspector);
         // Always there, so that what follows keeps its place
         let activity = container(app.activity.then(|| downloads::activity(app, (size.height * 0.4).min(ACTIVITY))));
         column![controls(&app.browse, narrow), results, activity, status(app, narrow)].into()
@@ -700,7 +749,8 @@ fn filters(browse: &Browse) -> Element<'_, Action> {
     .into()
 }
 
-fn results(app: &App) -> Element<'_, Action> {
+/// The results in this width
+fn results(app: &App, width: f32) -> Element<'_, Action> {
     let browse = &app.browse;
     let (shown, waiting) = browse.drawn();
     if browse.comics.is_empty() && waiting == 0 {
@@ -713,6 +763,7 @@ fn results(app: &App) -> Element<'_, Action> {
         return center(column![text(note).style(theme::muted)].push(act).spacing(12).align_x(Center)).into();
     }
     let comics = browse.comics.iter().zip(&browse.owned).enumerate().skip(shown.start).take(shown.len());
+    let columns = if browse.view == ViewMode::List { 1 } else { columns(width) };
     let mut content = match browse.view {
         ViewMode::List => {
             let lines = comics.map(|(index, (comic, owned))| line(app, index, comic, owned));
@@ -721,18 +772,19 @@ fn results(app: &App) -> Element<'_, Action> {
         _ => {
             let cards = comics.map(|(index, (comic, owned))| card(app, index, comic, owned));
             let cards = cards.chain((0..waiting).map(|_| waiting_card()));
-            column![grid(cards).fluid(220).spacing(14).height(grid::aspect_ratio(220, 390))]
+            column![grid(cards).columns(columns).spacing(GAP).height(grid::aspect_ratio(220, 390))]
         }
     };
     if browse.view == ViewMode::Scroll && waiting == 0 {
         content = content.push(more(browse));
     }
-    scrollable(Marquee::new(content.padding([4, 20]), shown))
+    scrollable(Marquee::new(content.padding([EDGE, SIDE]), shown))
         .id(RESULTS)
-        .on_scroll(|v| Action::Scrolled {
+        .on_scroll(move |v| Action::Scrolled {
             y: v.absolute_offset().y,
             height: v.bounds().height,
             content: v.content_bounds().height,
+            columns,
         })
         .width(Fill)
         .height(Fill)
@@ -748,13 +800,40 @@ fn more(browse: &Browse) -> Element<'_, Action> {
         (None, true) => note("That is all"),
         (None, false) => button(text("Load more").size(13)).style(theme::secondary).on_press(Action::NextPage).into(),
     };
-    sensor(container(end).center_x(Fill).center_y(56)).key(browse.grown).anticipate(NEAR_END).on_show(|_| Action::NextPage).into()
+    sensor(container(end).center_x(Fill).center_y(MORE))
+        .key(browse.grown)
+        .anticipate(NEAR_END)
+        .on_show(|_| Action::NextPage)
+        .into()
 }
 
 /// The year and size, as far as they are known
-fn facts(comic: &ComicResult, selected: bool) -> Element<'_, Action> {
+pub fn known(comic: &ComicResult) -> String {
     let facts: Vec<&str> = [&comic.year, &comic.size].into_iter().flatten().map(String::as_str).collect();
-    text(facts.join("  |  ")).size(12).style(theme::on_card(selected)).into()
+    facts.join("  |  ")
+}
+
+fn facts(comic: &ComicResult, selected: bool) -> Element<'_, Action> {
+    text(known(comic)).size(12).style(theme::on_card(selected)).into()
+}
+
+/// Whether this comic is open beside the results
+fn is_open(app: &App, comic: &ComicResult) -> bool {
+    app.detail.as_ref().is_some_and(|d| d.comic.page_url == comic.page_url)
+}
+
+/// A comic with the box to select it, so far from its top and left edge. The box is there while
+/// the mouse is over the comic, or while any is selected.
+fn with_tick<'a>(
+    app: &App,
+    index: usize,
+    comic: &ComicResult,
+    base: Element<'a, Action>,
+    padding: [f32; 2],
+) -> Element<'a, Action> {
+    let tick = checkbox(app.browse.selection.has(comic)).size(20).style(theme::tick).on_toggle(move |_| Action::Check(index));
+    let tick = container(tick).padding(padding);
+    if app.browse.selection.len() > 0 { stack![base, tick].into() } else { hover(base, tick) }
 }
 
 fn card<'a>(app: &'a App, index: usize, comic: &'a ComicResult, owned: &'a Option<Owned>) -> Element<'a, Action> {
@@ -770,13 +849,13 @@ fn card<'a>(app: &'a App, index: usize, comic: &'a ComicResult, owned: &'a Optio
         container(title(&comic.title, 2)).height(38),
         row![facts(comic, selected), space().width(Fill)].push(owned.as_ref().map(badge)).height(20).align_y(Center),
     ];
-    button(content.spacing(6))
+    let card = button(content.spacing(6))
         .padding(8)
         .width(Fill)
         .height(Fill)
-        .style(theme::card(selected))
-        .on_press(Action::Click(index))
-        .into()
+        .style(theme::card(selected, is_open(app, comic)))
+        .on_press(Action::Click(index));
+    with_tick(app, index, comic, card.into(), [14.0, 14.0])
 }
 
 /// A comic in the list
@@ -789,12 +868,14 @@ fn line<'a>(app: &App, index: usize, comic: &'a ComicResult, owned: &'a Option<O
     let label = download.map(|d| d.label().center_x(STATUS));
     let content = row![number, title(&comic.title, 1)].push(label).push(owned.as_ref().map(badge)).push(facts(comic, selected));
     let content = column![content.spacing(12).height(LINE).align_y(Center), bar];
-    button(content).padding(LINE_PADDING).width(Fill).style(theme::card(selected)).on_press(Action::Click(index)).into()
+    let style = theme::card(selected, is_open(app, comic));
+    let line = button(content).padding(LINE_PADDING).width(Fill).style(style).on_press(Action::Click(index));
+    with_tick(app, index, comic, line.into(), [8.0, 12.0])
 }
 
 /// How far the downloads of a comic are, as its card or line shows it
 #[derive(Debug, PartialEq)]
-struct Shown {
+pub struct Shown {
     label: String,
     /// The part that is done, as far as that is known
     part: f32,
@@ -802,18 +883,18 @@ struct Shown {
 }
 
 impl Shown {
-    fn label<'a>(&self) -> Container<'a, Action> {
+    pub fn label<'a>(&self) -> Container<'a, Action> {
         container(text(self.label.clone()).size(11)).padding([1, 6]).style(theme::status_badge(self.paused))
     }
 
-    fn bar<'a>(&self, height: f32) -> Element<'a, Action> {
+    pub fn bar<'a>(&self, height: f32) -> Element<'a, Action> {
         let style = if self.paused { theme::paused_progress } else { theme::progress };
         progress_bar(0.0..=1.0, self.part).girth(height).style(style).into()
     }
 }
 
 /// What there is to show of the downloads of this comic, unless all are over
-fn shown_download(app: &App, comic: &ComicResult) -> Option<Shown> {
+pub fn shown_download(app: &App, comic: &ComicResult) -> Option<Shown> {
     let tasks: Vec<_> = app.unfinished_of(&comic.page_url).collect();
     first(&tasks).map(|first| summary(first, &tasks))
 }
@@ -948,14 +1029,8 @@ fn selection_buttons(app: &App) -> Element<'_, Action> {
         false => format!("Download ({queueable})"),
     };
     let download = small(label).style(theme::primary).on_press_maybe((queueable > 0).then_some(Action::QueueSelected));
-    let details = app.browse.only_selected().map(|index| small("Details".into()).on_press(Action::Open(index)));
     let count = text(format!("{} selected", app.browse.selection.len())).size(13).style(theme::accent);
-    row![count, download]
-        .align_y(Center)
-        .push(details)
-        .push(small("Clear".into()).on_press(Action::ClearSelection))
-        .spacing(8)
-        .into()
+    row![count, download].align_y(Center).push(small("Clear".into()).on_press(Action::ClearSelection)).spacing(8).into()
 }
 
 #[cfg(test)]
@@ -1021,12 +1096,12 @@ mod tests {
         assert_eq!(says(&[(Paused, 2, 8), (Extracting, 9, 9)]), some("Processing", 1.0));
         assert_eq!(says(&[(Paused, 8, 8), (Downloading, 1, 4)]), some("25%", 0.25));
     }
-    /// A selection after clicks with these modifiers on comics of `len`, each long after the last
+    /// A selection after clicks with these modifiers on comics of `len`
     fn clicked(len: usize, clicks: &[(usize, Modifiers)]) -> Vec<usize> {
-        let (comics, mut selection, mut now) = (comics(len), Selection::default(), Instant::now());
+        let (comics, mut selection) = (comics(len), Selection::default());
         for (index, modifiers) in clicks {
-            now += OPENS;
-            assert!(!selection.click(&comics, *index, *modifiers, now));
+            let opens = selection.click(&comics, *index, *modifiers);
+            assert_eq!(opens, modifiers.is_empty() && *index < len);
         }
         (0..len).filter(|i| selection.has(&comics[*i])).collect()
     }
@@ -1040,15 +1115,13 @@ mod tests {
     const SHIFT: Modifiers = Modifiers::SHIFT;
 
     #[test]
-    fn clicks_select_as_on_a_desktop() {
-        assert_eq!(clicked(9, &[(2, PLAIN)]), [2]);
-        assert_eq!(clicked(9, &[(2, PLAIN), (5, PLAIN)]), [5]);
-        assert_eq!(clicked(9, &[(2, PLAIN), (5, CTRL), (7, CTRL)]), [2, 5, 7]);
-        assert_eq!(clicked(9, &[(2, PLAIN), (5, CTRL), (2, CTRL)]), [5]);
-        assert!(clicked(9, &[(2, CTRL), (2, CTRL)]).is_empty());
-        assert_eq!(clicked(9, &[(2, CTRL), (5, CTRL), (5, PLAIN)]), [5]);
+    fn a_plain_click_leaves_the_selection() {
+        assert!(clicked(9, &[(2, PLAIN)]).is_empty());
+        assert_eq!(clicked(9, &[(2, CTRL), (5, PLAIN)]), [2]);
+        assert_eq!(clicked(9, &[(2, CTRL), (5, CTRL), (7, CTRL)]), [2, 5, 7]);
+        assert_eq!(clicked(9, &[(2, CTRL), (5, CTRL), (2, CTRL)]), [5]);
         // Not there
-        assert_eq!(clicked(9, &[(2, PLAIN), (9, PLAIN)]), [2]);
+        assert_eq!(clicked(9, &[(2, CTRL), (9, PLAIN)]), [2]);
     }
 
     #[test]
@@ -1059,29 +1132,43 @@ mod tests {
         // The start stays
         assert_eq!(clicked(9, &[(5, PLAIN), (8, SHIFT), (4, SHIFT)]), [4, 5]);
         assert_eq!(clicked(9, &[(0, PLAIN), (5, CTRL), (7, SHIFT)]), [5, 6, 7]);
-        // Without one, it is a plain click, and the start of the next range
+        // The box of a comic counts Ctrl too
+        assert_eq!(clicked(9, &[(5, CTRL), (7, SHIFT | CTRL)]), [5, 6, 7]);
+        // Without one, it selects only that, and is the start of the next range
         assert_eq!(clicked(9, &[(3, SHIFT)]), [3]);
         assert_eq!(clicked(9, &[(3, SHIFT), (4, SHIFT)]), [3, 4]);
     }
 
     #[test]
-    fn only_a_quick_second_plain_click_opens() {
-        let (comics, start) = (comics(3), Instant::now());
-        let opens = |clicks: &[(usize, Modifiers, u64)]| {
-            let mut selection = Selection::default();
-            let click = |(index, modifiers, at): &(usize, Modifiers, u64)| {
-                selection.click(&comics, *index, *modifiers, start + Duration::from_millis(*at))
-            };
-            clicks.iter().map(click).collect::<Vec<_>>()
-        };
-        assert_eq!(opens(&[(1, PLAIN, 0), (1, PLAIN, 399)]), [false, true]);
-        assert_eq!(opens(&[(1, PLAIN, 0), (1, PLAIN, 400), (1, PLAIN, 700)]), [false, false, true]);
-        // A third click does not open it again
-        assert_eq!(opens(&[(1, PLAIN, 0), (1, PLAIN, 100), (1, PLAIN, 200)]), [false, true, false]);
-        assert_eq!(opens(&[(1, PLAIN, 0), (2, PLAIN, 100), (1, PLAIN, 200)]), [false; 3]);
-        for modifiers in [CTRL, SHIFT, Modifiers::ALT] {
-            assert_eq!(opens(&[(1, PLAIN, 0), (1, modifiers, 100)]), [false; 2]);
-            assert_eq!(opens(&[(1, modifiers, 0), (1, PLAIN, 100)]), [false; 2]);
+    fn cards_are_never_squeezed() {
+        assert_eq!([1200.0, 1200.0 - INSPECTOR, 640.0, 200.0].map(columns), [6, 4, 3, 1]);
+        for width in 220..4000 {
+            let (width, n) = (width as f32, columns(width as f32) as f32);
+            assert!((width - 2.0 * SIDE - (n - 1.0) * GAP) / n >= CARD, "{width}");
         }
+        assert_eq!(columns(BESIDE - INSPECTOR), 2);
+    }
+
+    #[test]
+    fn a_clicked_comic_stays_in_place_as_the_columns_change() {
+        let mut browse = Browse::new(&AppConfig::default());
+        browse.comics = comics(60);
+        let reflowed = |browse: &Browse, content, columns| browse.reflowed(300.0, content, columns).map(f32::round);
+        // 10 rows of 100 pixels, of which 300 show from the sixth on
+        let content = |rows: f32| 2.0 * EDGE + rows * 100.0 - GAP + MORE;
+        (browse.offset, browse.top, browse.laid_out) = (EDGE + 500.0, 30, Some((6, content(10.0))));
+        assert_eq!(reflowed(&browse, content(10.0), 6), None);
+        // The top comic is in row 7 of 15 then
+        assert_eq!(reflowed(&browse, content(15.0), 4), Some(EDGE + 700.0));
+        // The clicked one was 100 below the top, and is in row 9
+        browse.selection.click(&comics(60), 38, PLAIN);
+        assert_eq!(reflowed(&browse, content(15.0), 4), Some(EDGE + 800.0));
+        // One that is not on screen does not count
+        browse.selection.click(&comics(60), 0, PLAIN);
+        assert_eq!(reflowed(&browse, content(15.0), 4), Some(EDGE + 700.0));
+        // Nor is it scrolled past the end
+        browse.selection.click(&comics(60), 59, PLAIN);
+        (browse.offset, browse.top) = (content(10.0) - 300.0, 42);
+        assert_eq!(reflowed(&browse, content(3.0), 20), Some(content(3.0) - 300.0));
     }
 }

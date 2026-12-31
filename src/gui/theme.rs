@@ -5,7 +5,7 @@ use crate::config::ThemeName;
 use iced::overlay::menu;
 use iced::theme::palette::{Extended, Pair};
 use iced::theme::{self, Base, Mode};
-use iced::widget::{Container, button, container, pick_list, progress_bar, space, text, text_input};
+use iced::widget::{Container, button, checkbox, container, pick_list, progress_bar, space, text, text_input};
 use iced::{Border, Color, Fill, Shadow, Theme, border, color};
 use std::sync::LazyLock;
 
@@ -471,18 +471,38 @@ pub fn marquee(theme: &Theme) -> (Color, Border) {
 /// How much of the accent is in the ground of what is selected, so that text is legible on it
 const TINT: f32 = 0.12;
 
-/// A comic of the results, all of which can be pressed. The accent is for those that are selected.
-pub fn card(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// A comic of the results, all of which can be pressed. Those that are selected are tinted, and the
+/// one that is `open` beside them has a thicker frame.
+pub fn card(selected: bool, open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
         let p = colors(theme);
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         if selected {
             let line = if hovered { p.accent_hover } else { p.accent };
             let mut style = filled(mix(p.accent, p.card, TINT), p.text, line);
-            style.border.width = 2.0;
+            style.border.width = if open { 3.0 } else { 1.0 };
+            return style;
+        }
+        if open {
+            let mut style = filled(if hovered { p.raised } else { p.card }, p.text, p.accent);
+            style.border.width = 3.0;
             return style;
         }
         if hovered { filled(p.raised, p.text, p.text_muted) } else { filled(p.card, p.text, p.border) }
+    }
+}
+
+/// What selects a comic, also over its cover
+pub fn tick(theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    use checkbox::Status::{Active, Disabled, Hovered};
+    let p = colors(theme);
+    let (Active { is_checked } | Hovered { is_checked } | Disabled { is_checked }) = status;
+    let line = if is_checked || matches!(status, Hovered { .. }) { p.accent } else { p.text_muted };
+    checkbox::Style {
+        background: if is_checked { p.accent } else { p.window }.into(),
+        icon_color: p.on_accent,
+        border: border::rounded(5).width(1).color(line),
+        text_color: None,
     }
 }
 
@@ -759,7 +779,7 @@ mod tests {
         for name in ThemeName::ALL {
             let (theme, p) = (theme(name), palette(name));
             for status in [Active, Hovered, Pressed] {
-                let style = card(true)(&theme, status);
+                let style = card(true, false)(&theme, status);
                 let Some(iced::Background::Color(fill)) = style.background else { panic!("{name}: no fill") };
                 // The facts too, as muted text would be too faint on the tint
                 assert_eq!(on_card(true)(&theme).color, None);
@@ -767,7 +787,15 @@ mod tests {
                 assert!(contrast >= 4.5, "{name}: {status:?} has {contrast}");
                 let (line, tint) = (style.border.color.relative_contrast(fill), fill.relative_contrast(p.card));
                 assert!(line >= 3.0 && tint >= 1.05, "{name}: {status:?} has {line}, {tint}");
-                assert_ne!(style.border.color, card(false)(&theme, status).border.color, "{name}: {status:?}");
+                assert_ne!(style.border.color, card(false, false)(&theme, status).border.color, "{name}: {status:?}");
+                // The open one stands out whether it is selected or not
+                for selected in [false, true] {
+                    let (open, other) = (card(selected, true)(&theme, status), card(selected, false)(&theme, status));
+                    let Some(iced::Background::Color(fill)) = open.background else { panic!("{name}: no fill") };
+                    assert!(open.border.width > other.border.width, "{name}: {status:?}");
+                    let line = open.border.color.relative_contrast(fill);
+                    assert!(line >= 2.0, "{name}: {status:?} has {line}");
+                }
             }
             for paused in [false, true] {
                 let style = status_badge(paused)(&theme);

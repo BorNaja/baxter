@@ -161,7 +161,7 @@ fn view(app: &App) -> Element<'_, Message> {
         row![text(error).size(14).width(Fill), dismiss].spacing(12).align_y(iced::Center).into()
     });
     let base = column![header(app), error_bar(config_warning), error_bar(error), page];
-    let detail = app.detail.as_ref().map(|detail| {
+    let detail = app.dialog().map(|detail| {
         let panel = container(opaque(detail::view(app, detail))).center(Fill).padding(28).style(theme::scrim);
         opaque(mouse_area(panel).on_press(Action::CloseDetail))
     });

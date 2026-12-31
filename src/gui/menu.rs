@@ -39,30 +39,16 @@ impl App {
         self.browse.comics.get(index)
     }
 
-    pub fn pause_comic(&mut self, index: usize) {
-        if let Some(url) = self.comic(index).map(|c| c.page_url.clone()) {
-            self.pause(|t| t.url == url);
-        }
-    }
-
-    pub fn resume_comic(&mut self, index: usize) -> Task<Message> {
-        let Some(url) = self.comic(index).map(|c| c.page_url.clone()) else { return Task::none() };
-        self.resume(|t| t.url == url)
-    }
-
-    pub fn open_comic_page(&self, index: usize) -> Task<Message> {
-        let Some(url) = self.comic(index).map(|c| c.page_url.clone()) else { return Task::none() };
+    pub fn open_comic_page(&self, url: String) -> Task<Message> {
         Task::future(async move { Message::Opened(process::open_page(&url).await) })
     }
 
-    pub fn show_comic_folder(&self, index: usize) -> Task<Message> {
-        let folder = self.comic(index).and_then(|c| self.finished_folder(&c.page_url));
-        let Some(folder) = folder.map(Into::into) else { return Task::none() };
+    pub fn show_comic_folder(&self, url: &str) -> Task<Message> {
+        let Some(folder) = self.finished_folder(url).map(Into::into) else { return Task::none() };
         Task::future(async move { Message::Opened(process::open_folder(folder).await) })
     }
 
-    pub fn copy_link(&mut self, index: usize) -> Task<Message> {
-        let Some(url) = self.comic(index).map(|c| c.page_url.clone()) else { return Task::none() };
+    pub fn copy_link(&mut self, url: String) -> Task<Message> {
         let id = self.next_id();
         self.browse.copied = Some(id);
         let over = Task::future(async move {
@@ -91,22 +77,27 @@ impl App {
             return vec![(format!("Download ({queueable})"), download), ("Clear selection".into(), Some(Action::ClearSelection))];
         }
         let Some(comic) = self.comic(index) else { return Vec::new() };
+        let mut items = vec![("Download".to_string(), download), ("Details".into(), Some(Action::Open(index)))];
+        items.extend(self.comic_actions(&comic.page_url).into_iter().map(|(label, action)| (label.to_string(), action)));
+        items
+    }
+
+    /// What can be done with the comic at `url` beside downloading it, unless it cannot now
+    pub(super) fn comic_actions(&self, url: &str) -> Vec<(&'static str, Option<Action>)> {
         let mut items = vec![
-            ("Download".to_string(), download),
-            ("Details".into(), Some(Action::Open(index))),
-            ("Open page".into(), Some(Action::OpenComicPage(index))),
-            ("Copy link".into(), Some(Action::CopyLink(index))),
+            ("Open page", Some(Action::OpenComicPage(url.to_string()))),
+            ("Copy link", Some(Action::CopyLink(url.to_string()))),
         ];
-        if self.finished_folder(&comic.page_url).is_some() {
-            items.push(("Show folder".into(), Some(Action::ShowComicFolder(index))));
+        if self.finished_folder(url).is_some() {
+            items.push(("Show folder", Some(Action::ShowComicFolder(url.to_string()))));
         }
-        if self.unfinished_of(&comic.page_url).any(|t| t.can_pause()) {
-            items.push(("Pause".into(), Some(Action::PauseComic(index))));
+        if self.unfinished_of(url).any(|t| t.can_pause()) {
+            items.push(("Pause", Some(Action::PauseComic(url.to_string()))));
         }
-        if self.unfinished_of(&comic.page_url).any(|t| t.is_paused()) {
+        if self.unfinished_of(url).any(|t| t.is_paused()) {
             // Not before it has stopped
-            let resume = self.unfinished_of(&comic.page_url).any(|t| self.can_resume(t));
-            items.push(("Resume".into(), resume.then_some(Action::ResumeComic(index))));
+            let resume = self.unfinished_of(url).any(|t| self.can_resume(t));
+            items.push(("Resume", resume.then(|| Action::ResumeComic(url.to_string()))));
         }
         items
     }

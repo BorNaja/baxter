@@ -96,12 +96,17 @@ fn group(title: &str) -> DownloadGroup {
 
 /// Open the comic on the page and answer with what its page has
 fn open(app: &mut App, groups: &[&str]) {
+    if app.detail.is_some() {
+        act(app, Action::CloseDetail);
+    }
     act(app, Action::Open(0));
     let details = ComicDetails { title: "Saga".into(), groups: groups.iter().map(|g| group(g)).collect(), ..Default::default() };
     let _ = app.update(Message::Details { id: app.last_id, result: Ok(details) });
 }
 
 fn click(app: &mut App, index: usize, modifiers: Modifiers) {
+    // No click is the second one of a double click
+    (app.browse.uncovered, app.browse.opened) = (None, None);
     let _ = app.update(Message::Modifiers(modifiers));
     act(app, Action::Click(index));
     let _ = app.update(Message::Modifiers(Modifiers::empty()));
@@ -117,7 +122,7 @@ fn queue(app: &mut App, indices: &[usize]) {
     act(app, Action::ClearSelection);
     indices.iter().for_each(|index| click(app, *index, Modifiers::COMMAND));
     // Not a double click that closed a dialog
-    app.browse.uncovered = None;
+    (app.browse.uncovered, app.browse.opened) = (None, None);
     act(app, Action::QueueSelected);
 }
 
@@ -197,13 +202,13 @@ fn placeholders_stand_for_the_comics_on_their_way() {
         assert_eq!(a.browse.drawn(), (0..0, page), "{view:?}");
         bring(&mut a, 0..page as u32, 2, false);
         assert_eq!(a.browse.drawn(), (0..page, 0), "{view:?}");
-        let _ = a.update(Message::Action(Action::Scrolled { y: 50.0, height: 100.0, content: 1000.0 }));
+        let _ = a.update(Message::Action(Action::Scrolled { y: 50.0, height: 100.0, content: 1000.0, columns: 6 }));
 
         // Another feed: not under its name what is of the old one, unless it fails
         act(&mut a, Action::Feed(FeedSource::Marvel));
         assert_eq!(a.browse.drawn(), (0..0, page), "{view:?}");
         let top = a.browse.covers().count();
-        act(&mut a, Action::Scrolled { y: 0.0, height: 100.0, content: 100.0 });
+        act(&mut a, Action::Scrolled { y: 0.0, height: 100.0, content: 100.0, columns: 6 });
         assert_eq!(a.browse.covers().count(), top);
         let _ = a.update(Message::Feed { id: a.last_id, result: Err(anyhow::anyhow!("offline")) });
         assert_eq!(a.browse.drawn(), (0..page, 0), "{view:?}");
@@ -264,7 +269,7 @@ fn only_covers_near_the_screen_are_loaded() {
     let mut a = app(&dir, AppConfig::default());
     let comics = (0..100).map(|n| ComicResult { thumbnail_url: Some(n.to_string()), ..comic(n) }).collect();
     let _ = a.update(Message::Feed { id: a.last_id, result: Ok(Batch { comics, next: 2, end: true }) });
-    act(&mut a, Action::Scrolled { y: 5000.0, height: 1000.0, content: 10_000.0 });
+    act(&mut a, Action::Scrolled { y: 5000.0, height: 1000.0, content: 10_000.0, columns: 6 });
     let covers: Vec<&str> = a.browse.covers().collect();
     assert_eq!((covers[0], covers.len()), ("40", 30));
     assert!(a.cover("50").is_some() && a.cover("0").is_none());
@@ -281,7 +286,7 @@ fn switching_the_view_stays_near_the_same_comic() {
     let mut a = app(&dir, AppConfig::default());
     bring(&mut a, 0..50, 5, false);
     // Comic 30 is on top
-    act(&mut a, Action::Scrolled { y: 3000.0, height: 1000.0, content: 5000.0 });
+    act(&mut a, Action::Scrolled { y: 3000.0, height: 1000.0, content: 5000.0, columns: 6 });
     act(&mut a, Action::ViewAs(ViewMode::Grid));
     assert_eq!((a.browse.shown(), a.browse.loading.is_some()), (24..36, false));
     act(&mut a, Action::ViewAs(ViewMode::List));
@@ -615,7 +620,8 @@ fn ticked_books_are_queued_up_to_the_limit() {
     act(&mut a, Action::TickAll);
     act(&mut a, Action::Tick(1));
     act(&mut a, Action::Download);
-    assert!(a.detail.is_none());
+    // Beside the results it stays open, with nothing ticked
+    assert!(a.detail.as_ref().unwrap().picker.as_ref().unwrap().chosen().is_empty());
     let books: Vec<_> = a.downloads.iter().map(|t| t.options.book.as_deref()).collect();
     assert_eq!(books, [Some("Book 1"), Some("Book 3")]);
     assert_eq!(statuses(&a), [Downloading, Pending]);
@@ -643,6 +649,7 @@ fn ticked_books_are_queued_up_to_the_limit() {
     let _ = a.update(Message::Details { id: a.last_id, result: Ok(details) });
     act(&mut a, Action::Tick(1));
     act(&mut a, Action::Download);
+    assert!(a.detail.is_none(), "a dialog closes");
     assert_eq!((a.downloads.len(), a.downloads[2].id), (3, id));
     assert_eq!(a.downloads[2].options.book.as_deref(), Some("Book 2"));
     drop(a);
@@ -1340,14 +1347,19 @@ fn shortcuts_follow_what_is_on_screen() {
     assert!(a.browse.loading.is_none() && a.view == View::Downloads);
     ctrl(&mut a, "1");
     open(&mut a, &["Saga"]);
-    ctrl(&mut a, "r");
-    assert!(a.browse.loading.is_none(), "not below an overlay");
-    // Another view is not left covered
-    ctrl(&mut a, "1");
-    assert!(a.detail.is_none());
+    // Beside the results, a comic covers nothing
+    ctrl(&mut a, "l");
+    assert!(a.detail.is_some() && a.dialog().is_none());
     press(&mut a, Modifiers::empty(), Key::Named(key::Named::F5));
-    assert!(a.browse.loading.is_some());
+    assert!(a.browse.loading.is_some() && a.detail.is_some());
     show(&mut a, 1, 2, true);
+    // Another view is not left covered
+    ctrl(&mut a, "2");
+    assert!(a.detail.is_none());
+    act(&mut a, Action::Open(0));
+    assert!(a.dialog().is_some());
+    ctrl(&mut a, "l");
+    assert!(a.detail.is_none());
 
     // Only valid changes are saved, and only from the settings
     let path = dir.join("config.toml");
@@ -1589,6 +1601,7 @@ fn clearing_the_history_spares_what_goes_on() {
 
     // Nothing goes without the question, or for another answer
     let left = |a: &App| a.downloads.iter().map(|t| t.title.clone()).collect::<Vec<_>>();
+    act(&mut a, Action::Show(View::Settings));
     edit(&mut a, Edit::Clear(Target::One(Item::History)));
     ask(&mut a, Target::One(Item::Covers));
     edit(&mut a, Edit::Clear(Target::One(Item::History)));
@@ -1675,6 +1688,7 @@ fn clearing_all_spares_the_settings_and_what_is_needed() {
 
     // Neither a double click nor the answer to another question clears anything
     let titles = |a: &App| a.downloads.iter().map(|t| t.title.clone()).collect::<Vec<_>>();
+    act(&mut a, Action::Show(View::Settings));
     edit(&mut a, Edit::AskClear(Target::All));
     edit(&mut a, Edit::Clear(Target::All));
     assert!(a.storage.asking.is_some_and(|(target, _)| target == Target::All));
@@ -2291,15 +2305,77 @@ fn held_keys_reach_the_clicks() {
     let dir = temp_dir();
     let mut a = app(&dir, AppConfig::default());
     bring(&mut a, 0..5, 2, true);
-    act(&mut a, Action::Click(3));
-    for (modifiers, index, now) in [(Modifiers::SHIFT, 1, vec![1, 2, 3]), (Modifiers::empty(), 4, vec![4])] {
+    act(&mut a, Action::Check(3));
+    for (modifiers, index, now) in [(Modifiers::SHIFT, 1, vec![1, 2, 3]), (Modifiers::COMMAND, 2, vec![1, 3])] {
         let _ = a.update(held(modifiers).unwrap());
         act(&mut a, Action::Click(index));
         assert_eq!(selected(&a), now);
+        assert!(a.detail.is_none());
     }
-    // The second click opens it
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_click_opens_a_comic_beside_the_results() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..5, 2, true);
+    let is_open = |a: &App| a.detail.as_ref().map(|d| d.comic.page_url.clone());
+    act(&mut a, Action::Check(3));
+    act(&mut a, Action::Click(1));
+    assert_eq!((is_open(&a), selected(&a)), (Some(comic(1).page_url), vec![3]));
+    // The second click of a double click hits what the first one moved below the mouse
+    let request = a.last_id;
+    for action in [Action::Click(2), Action::Check(2), Action::QueueSelected, Action::CloseDetail] {
+        act(&mut a, action);
+    }
+    assert_eq!((is_open(&a), selected(&a), a.last_id), (Some(comic(1).page_url), vec![3], request));
+    // Nor is what is open loaded again
+    click(&mut a, 1, Modifiers::empty());
+    assert_eq!(a.last_id, request);
+    // With one open nothing moves, so the next click counts at once
+    act(&mut a, Action::Click(2));
     act(&mut a, Action::Click(4));
-    assert_eq!(a.detail.as_ref().map(|d| d.comic.page_url.clone()), Some(comic(4).page_url));
+    assert_eq!(is_open(&a), Some(comic(4).page_url));
+    act(&mut a, Action::CloseDetail);
+    act(&mut a, Action::Click(0));
+    assert_eq!(is_open(&a), None, "a second click on the button that closed it");
+    // Keys always count
+    click(&mut a, 0, Modifiers::empty());
+    press(&mut a, Modifiers::empty(), ESCAPE);
+    act(&mut a, Action::Click(1));
+    assert_eq!(is_open(&a), Some(comic(1).page_url));
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_finished_comic_shows_its_first_pages_beside_the_results() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    bring(&mut a, 0..2, 2, true);
+    let strip = |a: &App| a.detail.as_ref().unwrap().strip.as_ref().map(|s| (s.download, s.pages.as_ref().map(Vec::len)));
+    queue(&mut a, &[0]);
+    act(&mut a, Action::Open(0));
+    assert_eq!(strip(&a), None);
+    // As soon as it is known that it has pages
+    let id = a.downloads[0].id;
+    let _ = a.update(Message::Download { id, event: saved(&dir) });
+    assert!(a.detail.as_ref().unwrap().owned.is_some());
+    let _ = a.update(Message::Peekable([id].into()));
+    assert_eq!(strip(&a), Some((id, None)));
+    let _ = a.update(Message::Strip { download: id + 1, pages: Vec::new() });
+    assert_eq!(strip(&a), Some((id, None)));
+    let _ = a.update(Message::Strip { download: id, pages: Vec::new() });
+    assert_eq!(strip(&a), Some((id, Some(0))));
+    act(&mut a, Action::Open(1));
+    assert_eq!(strip(&a), None);
+    act(&mut a, Action::Open(0));
+    assert_eq!(strip(&a), Some((id, None)));
+    // Its files are gone
+    let _ = a.update(Message::Peekable([].into()));
+    assert_eq!(strip(&a), None);
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -2320,10 +2396,9 @@ fn keys_select_and_open_only_in_browse() {
     press(&mut a, Modifiers::empty(), ESCAPE);
     assert!(selected(&a).is_empty());
 
-    click(&mut a, 2, Modifiers::empty());
+    act(&mut a, Action::Check(2));
     enter(&mut a);
     assert_eq!(a.detail.as_ref().map(|d| d.comic.page_url.clone()), Some(comic(2).page_url));
-    all(&mut a);
     // It closes the comic first
     press(&mut a, Modifiers::empty(), ESCAPE);
     assert_eq!((selected(&a), a.detail.is_none()), (vec![2], true));
@@ -2368,7 +2443,7 @@ fn all_is_the_page_or_what_was_loaded_if_it_scrolls() {
     let dir = temp_dir();
     let mut a = app(&dir, config(ViewMode::Grid));
     bring(&mut a, 0..12, 2, false);
-    click(&mut a, 3, Modifiers::empty());
+    act(&mut a, Action::Check(3));
     act(&mut a, Action::NextPage);
     assert_eq!((a.browse.drawn().0, all(&mut a)), (0..0, vec![3]));
     drop(a);
@@ -2380,7 +2455,7 @@ fn a_selection_lasts_as_long_as_its_results() {
     let dir = temp_dir();
     let mut a = app(&dir, config(ViewMode::Scroll));
     bring(&mut a, 0..12, 2, false);
-    click(&mut a, 1, Modifiers::empty());
+    click(&mut a, 1, Modifiers::COMMAND);
     click(&mut a, 3, Modifiers::COMMAND);
     // Other views of the same comics, and more of them
     for view in [ViewMode::List, ViewMode::Grid, ViewMode::Scroll] {
@@ -2451,7 +2526,7 @@ fn another_order_starts_at_the_first_page_with_nothing_selected() {
     bring_years(&mut a, 0, &[2020; 12], false);
     act(&mut a, Action::NextPage);
     bring_years(&mut a, 12, &[2021; 12], false);
-    click(&mut a, 13, Modifiers::empty());
+    click(&mut a, 13, Modifiers::COMMAND);
     // The third page is on its way
     act(&mut a, Action::NextPage);
     act(&mut a, Action::Sort(SortBy::YearNewest));
@@ -2524,7 +2599,7 @@ fn selected_comics_are_queued_as_listed_but_for_those_on_their_way() {
     act(&mut a, Action::CloseDetail);
     act(&mut a, Action::QueueSelected);
     assert_eq!(a.downloads.len(), 2);
-    a.browse.uncovered = None;
+    (a.browse.uncovered, a.browse.opened) = (None, None);
     act(&mut a, Action::QueueSelected);
     assert_eq!(pages(&a), [1, 4, 0, 2, 3, 5].map(|n| comic(n).page_url));
     assert!(selected(&a).is_empty());
@@ -2757,7 +2832,7 @@ fn a_box_selects_as_the_keys_say() {
     ];
     for (modifiers, over, expected) in cases {
         act(&mut a, Action::ClearSelection);
-        click(&mut a, 0, plain);
+        click(&mut a, 0, ctrl);
         click(&mut a, 1, ctrl);
         drag(&mut a, modifiers, over);
         assert_eq!(selected(&a), expected, "{modifiers:?} {over:?}");
@@ -2766,7 +2841,7 @@ fn a_box_selects_as_the_keys_say() {
 
         // Cancelled, all is as before, also where a range starts
         act(&mut a, Action::ClearSelection);
-        click(&mut a, 0, plain);
+        click(&mut a, 0, ctrl);
         click(&mut a, 1, ctrl);
         drag(&mut a, modifiers, over);
         act(&mut a, Action::Drag(Drag::Cancel));
@@ -2798,13 +2873,6 @@ fn a_range_goes_on_from_a_box() {
     click(&mut a, 7, Modifiers::SHIFT);
     assert_eq!(selected(&a), [7]);
 
-    // A click right before and after a box is no double click
-    click(&mut a, 2, Modifiers::empty());
-    drag(&mut a, Modifiers::empty(), &[&[2]]);
-    act(&mut a, Action::Drag(Drag::End(Some(2))));
-    click(&mut a, 2, Modifiers::empty());
-    assert!(a.detail.is_none());
-
     // Other results come up meanwhile
     drag(&mut a, Modifiers::empty(), &[&[2]]);
     act(&mut a, Action::ApplyFilters);
@@ -2821,7 +2889,7 @@ fn a_click_between_comics_selects_nothing_unless_keys_are_held() {
     let dir = temp_dir();
     let mut a = app(&dir, AppConfig::default());
     bring(&mut a, 0..5, 2, true);
-    click(&mut a, 1, Modifiers::empty());
+    act(&mut a, Action::Check(1));
     act(&mut a, Action::OpenMenu { at: Point::ORIGIN, on: None });
     for held in [Modifiers::SHIFT, Modifiers::COMMAND] {
         let _ = a.update(Message::Modifiers(held));
@@ -2872,12 +2940,6 @@ fn a_right_click_selects_only_what_is_not_selected_yet() {
     assert_eq!(selected(&a), [0]);
     assert_eq!(menu(&mut a, Some(0)), single);
 
-    // It does not make a double click of the next one
-    click(&mut a, 1, Modifiers::empty());
-    menu(&mut a, Some(1));
-    click(&mut a, 1, Modifiers::empty());
-    assert!(a.detail.is_none());
-
     menu(&mut a, None);
     pick(&mut a, "Select all");
     assert_eq!(selected(&a).len(), 6);
@@ -2906,7 +2968,7 @@ fn a_menu_closes_with_whatever_else_is_done() {
         Action::CloseMenu,
         Action::Click(1),
         Action::ClickGap,
-        Action::Scrolled { y: 60.0, height: 100.0, content: 1000.0 },
+        Action::Scrolled { y: 60.0, height: 100.0, content: 1000.0, columns: 6 },
         Action::Show(View::Downloads),
         Action::Show(View::Browse),
         Action::Open(0),
@@ -2962,7 +3024,8 @@ fn a_menu_offers_what_the_downloads_of_the_comic_allow() {
     // Of several, those that are on their way do not count
     act(&mut a, Action::SelectAll);
     assert_eq!(menu(&mut a, Some(0)), ["Download (2)", "Clear selection"]);
-    click(&mut a, 0, Modifiers::empty());
+    act(&mut a, Action::ClearSelection);
+    click(&mut a, 0, Modifiers::COMMAND);
     click(&mut a, 1, Modifiers::COMMAND);
     assert_eq!(menu(&mut a, Some(0)), ["[Download (0)]", "Clear selection"]);
 

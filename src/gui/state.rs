@@ -1,6 +1,6 @@
 //! What the GUI knows, and how it changes.
 
-use super::browse::Browse;
+use super::browse::{Browse, DOUBLE_CLICK};
 use super::detail::Detail;
 use super::downloads::{Active, Found, Recovery, SHUTDOWN_TIMEOUT};
 use super::keys::Shortcut;
@@ -68,13 +68,17 @@ pub enum Action {
         y: f32,
         height: f32,
         content: f32,
+        /// How many comics are beside each other
+        columns: usize,
     },
     PreviousPage,
     NextPage,
     /// Open the comic at this index
     Open(usize),
-    /// Select the comic at this index, as the modifiers say, or open it with a second click
+    /// Open the comic at this index beside the results, or select as the modifiers say
     Click(usize),
+    /// Tick the box of the comic at this index, or take the tick away
+    Check(usize),
     /// A click where no comic is
     ClickGap,
     /// Select with a box
@@ -85,12 +89,12 @@ pub enum Action {
         on: Option<usize>,
     },
     CloseMenu,
-    /// What the menu does with the comic at this index: with its page, or its downloads
-    OpenComicPage(usize),
-    CopyLink(usize),
-    ShowComicFolder(usize),
-    PauseComic(usize),
-    ResumeComic(usize),
+    /// What can be done with the comic whose page is at this address: with the page, or its downloads
+    OpenComicPage(String),
+    CopyLink(String),
+    ShowComicFolder(String),
+    PauseComic(String),
+    ResumeComic(String),
     SelectAll,
     ClearSelection,
     /// Download the selected comics without opening them
@@ -184,6 +188,11 @@ pub enum Message {
     PeekOpened {
         id: u64,
         result: Result<Peek>,
+    },
+    /// The first pages of this download, small, for the open comic
+    Strip {
+        download: u64,
+        pages: Vec<image::Handle>,
     },
     PeekPage {
         id: u64,
@@ -428,6 +437,12 @@ impl App {
             }
             Message::Peekable(found) => {
                 self.found_peekable(found);
+                self.load_strip()
+            }
+            Message::Strip { download, pages } => {
+                if let Some(strip) = self.detail.as_mut().and_then(|d| d.strip.as_mut()).filter(|s| s.download == download) {
+                    strip.pages = Some(pages);
+                }
                 Task::none()
             }
             Message::PeekFound { id, result } => self.peek_found(id, result),
@@ -458,7 +473,16 @@ impl App {
     }
 
     pub fn act(&mut self, action: Action) -> Task<Message> {
-        if matches!(action, Action::CloseDetail | Action::Download | Action::KeepOpen) {
+        if self.is_second_click(&action) {
+            return Task::none();
+        }
+        // Beside the results, a download does not close the comic
+        let closes = match action {
+            Action::CloseDetail | Action::KeepOpen => true,
+            Action::Download => self.dialog().is_some(),
+            _ => false,
+        };
+        if closes {
             self.browse.uncovered = Some(Instant::now());
         }
         // Whatever is done, it was picked from the menu or beside it
@@ -468,7 +492,10 @@ impl App {
                 self.settings.leave();
                 self.storage.asking = None;
                 // By a shortcut, they may still cover the view
-                (self.detail, self.peek) = (None, None);
+                self.peek = None;
+                if (self.view, view) != (View::Browse, View::Browse) {
+                    self.detail = None;
+                }
                 self.view = view;
                 return match view {
                     View::Browse => self.browse.scroll_back(),
@@ -495,20 +522,21 @@ impl App {
             Action::ToggleActivity => self.activity = !self.activity,
             Action::Sort(sort) => return self.sort_by(sort),
             Action::ViewAs(view) => return self.set_view(view),
-            Action::Scrolled { y, height, content } => return self.scrolled(y, height, content),
+            Action::Scrolled { y, height, content, columns } => return self.scrolled(y, height, content, columns),
             Action::PreviousPage => return self.previous_page(),
             Action::NextPage => return self.next_page(),
             Action::Open(index) => return self.open_comic(index),
             Action::Click(index) => return self.click_comic(index),
+            Action::Check(index) => self.check_comic(index),
             Action::ClickGap => self.click_gap(),
             Action::Drag(drag) => self.drag(drag),
             Action::OpenMenu { at, on } => self.open_menu(at, on),
             Action::CloseMenu => {}
-            Action::OpenComicPage(index) => return self.open_comic_page(index),
-            Action::CopyLink(index) => return self.copy_link(index),
-            Action::ShowComicFolder(index) => return self.show_comic_folder(index),
-            Action::PauseComic(index) => self.pause_comic(index),
-            Action::ResumeComic(index) => return self.resume_comic(index),
+            Action::OpenComicPage(url) => return self.open_comic_page(url),
+            Action::CopyLink(url) => return self.copy_link(url),
+            Action::ShowComicFolder(url) => return self.show_comic_folder(&url),
+            Action::PauseComic(url) => self.pause(|t| t.url == url),
+            Action::ResumeComic(url) => return self.resume(|t| t.url == url),
             Action::SelectAll => self.browse.select_all(),
             Action::ClearSelection => self.browse.selection.clear(),
             Action::QueueSelected => return self.queue_selected(),
@@ -553,6 +581,27 @@ impl App {
             Action::DontAskAgain(tick) => self.quitting = self.quitting.map(|_| tick),
         }
         Task::none()
+    }
+
+    /// Whether this may be the second click of a double click whose first one opened or closed
+    /// something, so that it hits what was not there before
+    fn is_second_click(&self, action: &Action) -> bool {
+        use Action::{
+            Check, Click, CloseDetail, CopyLink, Download, OpenComicPage, PauseComic, Peek, QueueSelected, ResumeComic,
+            ShowComicFolder,
+        };
+        let just = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < DOUBLE_CLICK);
+        match action {
+            Click(_) | Check(_) | QueueSelected => just(self.browse.uncovered) || just(self.browse.opened),
+            CloseDetail | CopyLink(_) | Download | OpenComicPage(_) | PauseComic(_) | Peek(_) | ResumeComic(_)
+            | ShowComicFolder(_) => just(self.browse.opened),
+            _ => false,
+        }
+    }
+
+    /// The open comic, if it covers the view. In Browse, it is beside the results.
+    pub fn dialog(&self) -> Option<&Detail> {
+        self.detail.as_ref().filter(|_| self.view != View::Browse)
     }
 
     /// The colors to draw with: those picked in the settings, even if not saved yet

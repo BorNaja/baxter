@@ -127,7 +127,7 @@ impl App {
         if self.quitting.is_some() {
             return if shortcut == Shortcut::Dismiss { self.act(Action::KeepOpen) } else { Task::none() };
         }
-        let covered = self.detail.is_some() || self.peek.is_some();
+        let covered = self.dialog().is_some() || self.peek.is_some();
         let action = match shortcut {
             Shortcut::Quit => return self.request_quit(),
             Shortcut::Show(view) => Action::Show(view),
@@ -153,7 +153,11 @@ impl App {
                 return Task::none();
             }
         };
-        self.act(action)
+        // A key is no second click, nor the first of two
+        self.browse.opened = None;
+        let task = self.act(action);
+        self.browse.uncovered = None;
+        task
     }
 }
 

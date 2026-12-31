@@ -1,20 +1,27 @@
-//! The overlay with one comic: what its page and ComicVine say, and which of its
-//! books to download.
+//! One comic, beside the results in Browse or else in a dialog: what its page and ComicVine say,
+//! and which of its books to download.
 
 use super::browse;
-use super::state::{Action, App, Message};
+use super::state::{Action, App, Message, View};
 use super::theme;
 use crate::books::{self, BookPicker};
 use crate::comicvine::Confidence;
 use crate::download::{DownloadOptions, DownloadTask};
 use crate::info::{self, VineState};
 use crate::ownership::Owned;
+use crate::peek::{self, Peek};
 use crate::scraper::{self, ComicDetails, ComicResult};
 use anyhow::Result;
-use iced::widget::{button, checkbox, column, container, row, scrollable, space, text};
-use iced::{Center, Element, Fill, Task};
+use iced::widget::{Button, Column, button, checkbox, column, container, image, row, scrollable, space, text};
+use iced::{Center, ContentFit, Element, Fill, Length, Shrink, Task, task};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::task::spawn_blocking;
+
+/// How many pages the strip has, and how high they are
+const STRIP: usize = 4;
+const STRIP_HEIGHT: u32 = 110;
 
 pub enum Page {
     Loading,
@@ -24,7 +31,7 @@ pub enum Page {
 
 pub struct Detail {
     pub comic: ComicResult,
-    owned: Option<Owned>,
+    pub owned: Option<Owned>,
     page: Page,
     /// Set if the page has several books
     pub picker: Option<BookPicker>,
@@ -33,6 +40,35 @@ pub struct Detail {
     request: u64,
     /// The download that waits for the choice of books
     waiting: Option<u64>,
+    /// Set if it was downloaded and its pages can be looked at
+    pub strip: Option<Strip>,
+    /// Dropping them stops the requests, as another comic is opened with every click
+    _lookup: Option<task::Handle>,
+    _fetch: Option<task::Handle>,
+}
+
+/// The first pages of a finished download
+pub struct Strip {
+    pub download: u64,
+    /// None until they are read
+    pub pages: Option<Vec<image::Handle>>,
+    _task: task::Handle,
+}
+
+/// The first pages of the first of `files` that is there, as far as they decode
+async fn first_pages(files: Vec<PathBuf>) -> Vec<image::Handle> {
+    let files = spawn_blocking(move || peek::present(files)).await.ok().and_then(Result::ok).unwrap_or_default();
+    let Some(file) = files.into_iter().next() else { return Vec::new() };
+    let Ok(book) = Peek::open(file).await else { return Vec::new() };
+    let mut pages = Vec::new();
+    for index in 0..STRIP {
+        // Twice as large as shown, for screens that are scaled
+        if let Some(page) = book.thumbnail(index, 2 * STRIP_HEIGHT, 2 * STRIP_HEIGHT).await {
+            let pixels = page.into_rgba8();
+            pages.push(image::Handle::from_rgba(pixels.width(), pixels.height(), pixels.into_raw()));
+        }
+    }
+    pages
 }
 
 impl Detail {
@@ -47,10 +83,12 @@ impl Detail {
 
 impl App {
     pub fn open_comic(&mut self, index: usize) -> Task<Message> {
-        match self.browse.comics.get(index).cloned() {
-            Some(comic) => self.open_detail(comic, None),
-            None => Task::none(),
+        let Some(comic) = self.browse.comics.get(index).cloned() else { return Task::none() };
+        let open = self.detail.as_ref().filter(|d| !matches!(d.page, Page::Failed(_)));
+        if open.is_some_and(|d| d.comic.page_url == comic.page_url) {
+            return Task::none();
         }
+        self.open_detail(comic, None)
     }
 
     pub fn choose_books(&mut self, id: u64) -> Task<Message> {
@@ -61,15 +99,47 @@ impl App {
 
     fn open_detail(&mut self, comic: ComicResult, waiting: Option<u64>) -> Task<Message> {
         let mut vine = VineState::default();
-        let mut lookup = Task::none();
+        let (mut lookup, mut handle) = (Task::none(), None);
         if let Some(client) = self.vine.clone() {
             let (id, comic) = (self.next_id(), comic.clone());
             vine.start(id);
-            lookup = Task::future(async move { Message::Vine { id, result: info::lookup(&client, &comic).await } });
+            let look = async move { Message::Vine { id, result: info::lookup(&client, &comic).await } };
+            let (task, look) = Task::future(look).abortable();
+            (lookup, handle) = (task, Some(look.abort_on_drop()));
         }
         let owned = self.owned(&comic.title, &comic.page_url);
-        self.detail = Some(Detail { comic, owned, page: Page::Loading, picker: None, vine, request: 0, waiting });
-        Task::batch([self.fetch_details(), lookup])
+        self.detail = Some(Detail {
+            comic,
+            owned,
+            page: Page::Loading,
+            picker: None,
+            vine,
+            request: 0,
+            waiting,
+            strip: None,
+            _lookup: handle,
+            _fetch: None,
+        });
+        Task::batch([self.fetch_details(), lookup, self.load_strip()])
+    }
+
+    /// Read the first pages of the open comic, if it was downloaded, unless they are there. Called
+    /// again as it becomes known which downloads have pages.
+    pub fn load_strip(&mut self) -> Task<Message> {
+        let Some(detail) = &mut self.detail else { return Task::none() };
+        let has_pages = |t: &&DownloadTask| t.url == detail.comic.page_url && self.peekable.contains(&t.id);
+        let last = self.downloads.iter().rev().find(has_pages).and_then(|t| Some((t.id, peek::files(t).ok()?)));
+        let Some((download, files)) = last else {
+            detail.strip = None;
+            return Task::none();
+        };
+        if detail.strip.as_ref().is_some_and(|s| s.download == download) {
+            return Task::none();
+        }
+        let read = async move { Message::Strip { download, pages: first_pages(files).await } };
+        let (task, handle) = Task::future(read).abortable();
+        detail.strip = Some(Strip { download, pages: None, _task: handle.abort_on_drop() });
+        task
     }
 
     pub fn fetch_details(&mut self) -> Task<Message> {
@@ -78,7 +148,10 @@ impl App {
         detail.page = Page::Loading;
         detail.request = id;
         let (client, url) = (self.client.clone(), detail.comic.page_url.clone());
-        Task::future(async move { Message::Details { id, result: scraper::get_details(&client, &url).await } })
+        let fetch = async move { Message::Details { id, result: scraper::get_details(&client, &url).await } };
+        let (task, handle) = Task::future(fetch).abortable();
+        detail._fetch = Some(handle.abort_on_drop());
+        task
     }
 
     pub fn show_details(&mut self, id: u64, result: Result<ComicDetails>) -> Task<Message> {
@@ -125,7 +198,7 @@ impl App {
     /// one has several books, its download asks for a choice.
     pub fn queue_selected(&mut self) -> Task<Message> {
         let comics: Vec<_> = self.queueable().cloned().collect();
-        if comics.is_empty() || self.browse.is_just_uncovered() {
+        if comics.is_empty() {
             return Task::none();
         }
         for comic in comics {
@@ -143,20 +216,20 @@ impl App {
         DownloadTask::queued(id, title, page_url, options)
     }
 
-    /// Queue the open comic, or its ticked books
+    /// Queue the open comic, or its ticked books. In Browse it stays open, with nothing ticked.
     pub fn download(&mut self) -> Task<Message> {
         if self.detail.as_ref().is_none_or(|d| self.chosen(d) == 0) {
             return Task::none();
         }
-        let Some(detail) = self.detail.take() else { return Task::none() };
-        let books = detail.picker.map(|picker| self.books(&detail.comic.page_url, &picker));
+        let Some(mut detail) = self.detail.take() else { return Task::none() };
+        let books = detail.picker.as_ref().map(|picker| self.books(&detail.comic.page_url, picker));
         // One that was cancelled or removed since is no longer waiting. Opened from the results,
         // this is also the choice that a download of the same page waits for.
         let choosing = |t: &DownloadTask| t.is_choosing() && t.url == detail.comic.page_url;
         let waiting = self.downloads.iter().position(|t| Some(t.id) == detail.waiting && t.is_choosing());
         let page = match waiting.or_else(|| self.downloads.iter().position(choosing)) {
             Some(index) => self.downloads.remove(index),
-            None => self.new_download(detail.comic),
+            None => self.new_download(detail.comic.clone()),
         };
         match books {
             Some(books) => {
@@ -170,6 +243,13 @@ impl App {
                 self.downloads.push(DownloadTask::queued(page.id, page.title, page.url, options));
             }
         }
+        if self.view == View::Browse {
+            if let Some(picker) = &mut detail.picker {
+                picker.ticked.fill(false);
+            }
+            detail.waiting = None;
+            self.detail = Some(detail);
+        }
         self.record(&[]);
         self.start_downloads()
     }
@@ -180,31 +260,69 @@ impl App {
     }
 }
 
+/// In a dialog
 pub fn view<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
-    let mut facts = column![text(&detail.comic.title).size(22)].spacing(14);
-    if let Some(owned) = &detail.owned {
-        let reason = text(&owned.reason).size(13).style(theme::muted);
-        facts = facts.push(row![browse::badge(owned), reason].spacing(8).align_y(Center));
-    }
-    facts = match &detail.page {
-        // The facts, and a synopsis
-        Page::Loading => facts.push(waiting(&[6, 9, 9, 7])),
-        Page::Failed(why) => {
-            let retry = button(text("Try again").size(13)).style(theme::secondary).on_press(Action::RetryDetails);
-            facts.push(text(format!("Cannot load the page: {why}")).size(14).style(theme::danger)).push(retry)
-        }
-        Page::Ready(details) => facts.push(about(details)),
-    };
-    facts = facts.push(comicvine(app, &detail.vine));
-    if let Some(picker) = &detail.picker {
-        facts = facts.push(checklist(app, &detail.comic.page_url, picker));
-    }
-
     let cover = container(browse::cover(app, detail.cover_url())).width(230).height(350);
+    let facts = column![text(&detail.comic.title).size(22), facts(app, detail)].spacing(14);
     // Room for the scrollbar
     let facts = scrollable(container(facts).padding(iced::padding::right(16))).width(Fill).height(Fill);
     let body = row![cover, facts].spacing(20).height(Fill);
+    let buttons = row![
+        space().width(Fill),
+        button(text("Close").size(15)).padding([8, 18]).style(theme::secondary).on_press(Action::CloseDetail),
+        start(app, detail, Shrink),
+    ];
+    container(column![body, buttons.spacing(10)].spacing(16))
+        .padding(20)
+        .max_width(940)
+        .max_height(720)
+        .style(theme::elevated)
+        .into()
+}
 
+/// Beside the results
+pub fn inspector<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
+    let comic = &detail.comic;
+    let close = button(text("×").size(16)).padding([1, 9]).style(theme::secondary).on_press(Action::CloseDetail);
+    let header = row![text("Details").size(13).style(theme::muted).width(Fill), close].align_y(Center);
+
+    let cover = container(browse::cover(app, detail.cover_url())).width(Fill).height(280);
+    let mut about = column![cover, text(&comic.title).size(17)].spacing(12);
+    if let Some(download) = browse::shown_download(app, comic) {
+        about = about.push(column![row![download.label()], download.bar(6.0)].spacing(6));
+    }
+    about = about.push(detail.strip.as_ref().map(strip)).push(facts(app, detail));
+    // Room for the scrollbar
+    let about = scrollable(container(about).padding(iced::padding::right(14))).width(Fill).height(Fill);
+
+    let more = app.comic_actions(&comic.page_url).into_iter().map(|(label, action)| {
+        button(text(label).size(13)).padding([5, 10]).style(theme::secondary).on_press_maybe(action).into()
+    });
+    let buttons = column![start(app, detail, Fill), row(more).spacing(6).wrap().vertical_spacing(6)].spacing(8);
+    let panel = container(column![header, about, buttons].spacing(10)).padding(14).height(Fill).style(theme::bar);
+    row![theme::line().width(1).height(Fill), panel].width(browse::INSPECTOR).into()
+}
+
+/// The first pages, and the way to all of them
+fn strip(strip: &Strip) -> Element<'_, Action> {
+    let height = STRIP_HEIGHT as f32;
+    let pages: Element<'_, Action> = match &strip.pages {
+        None => {
+            let page = || container(space()).width(Fill).height(height).style(theme::skeleton).into();
+            row((0..STRIP).map(|_| page())).spacing(6).into()
+        }
+        Some(pages) => {
+            let page = |page| image(page).content_fit(ContentFit::Contain).border_radius(4).width(Fill).height(height).into();
+            row(pages.iter().map(page)).spacing(6).into()
+        }
+    };
+    let open = button(text("Open").size(12)).padding([3, 10]).style(theme::secondary).on_press(Action::Peek(strip.download));
+    let title = row![heading("Page Peek").width(Fill), open].align_y(Center);
+    column![title, pages].spacing(6).into()
+}
+
+/// The button that starts the download, or says why there is nothing to start
+fn start<'a>(app: &App, detail: &Detail, width: Length) -> Button<'a, Action> {
     let chosen = app.chosen(detail);
     let queued = app.in_progress(&detail.comic.page_url, None);
     let label = match (chosen, &detail.picker) {
@@ -215,17 +333,32 @@ pub fn view<'a>(app: &'a App, detail: &'a Detail) -> Element<'a, Action> {
         _ => "Download".to_string(),
     };
     let start = (chosen > 0).then_some(Action::Download);
-    let buttons = row![
-        space().width(Fill),
-        button(text("Close").size(15)).padding([8, 18]).style(theme::secondary).on_press(Action::CloseDetail),
-        button(text(label).size(15)).padding([8, 18]).style(theme::primary).on_press_maybe(start),
-    ];
-    container(column![body, buttons.spacing(10)].spacing(16))
-        .padding(20)
-        .max_width(940)
-        .max_height(720)
-        .style(theme::elevated)
-        .into()
+    button(text(label).size(15).width(width).align_x(Center)).padding([8, 18]).style(theme::primary).on_press_maybe(start)
+}
+
+/// All that is known of it beside its title
+fn facts<'a>(app: &'a App, detail: &'a Detail) -> Column<'a, Action> {
+    let mut facts = column![].spacing(14);
+    if let Some(owned) = &detail.owned {
+        let reason = text(&owned.reason).size(13).style(theme::muted);
+        facts = facts.push(row![browse::badge(owned), reason].spacing(8).align_y(Center));
+    }
+    let listed = Some(browse::known(&detail.comic)).filter(|known| !known.is_empty()).map(muted);
+    facts = match &detail.page {
+        // The facts, and a synopsis
+        Page::Loading => facts.push(listed).push(waiting(&[6, 9, 9, 7])),
+        Page::Failed(why) => {
+            let retry = button(text("Try again").size(13)).style(theme::secondary).on_press(Action::RetryDetails);
+            let why = text(format!("Cannot load the page: {why}")).size(14).style(theme::danger);
+            facts.push(listed).push(why).push(retry)
+        }
+        Page::Ready(details) => facts.push(about(details)),
+    };
+    facts = facts.push(comicvine(app, &detail.vine));
+    if let Some(picker) = &detail.picker {
+        facts = facts.push(checklist(app, &detail.comic.page_url, picker));
+    }
+    facts
 }
 
 fn muted<'a>(line: impl text::IntoFragment<'a>) -> text::Text<'a> {

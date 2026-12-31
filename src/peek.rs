@@ -68,6 +68,12 @@ impl Peek {
         let book = self.book.clone();
         spawn_blocking(move || decode(&book, &page)).await.unwrap_or_else(|_| failed("decoding crashed"))
     }
+
+    /// The page at `index`, at most this large, if it decodes
+    pub async fn thumbnail(&self, index: usize, width: u32, height: u32) -> Option<DynamicImage> {
+        let (page, book) = (self.pages.get(index)?.clone(), self.book.clone());
+        spawn_blocking(move || Some(decode(&book, &page).image?.thumbnail(width, height))).await.ok()?
+    }
 }
 
 fn decode(book: &Mutex<Cbz>, page: &Page) -> Shown {
@@ -143,6 +149,10 @@ mod tests {
         let shown = peek.page(0).await;
         assert_eq!((shown.info, shown.error), (Some(info), None));
         assert_eq!(shown.image.map(|i| (i.width(), i.height())), Some((90, 140)));
+
+        let small = peek.thumbnail(0, 45, 100).await.map(|i| (i.width(), i.height()));
+        assert_eq!(small, Some((45, 70)));
+        assert!(peek.thumbnail(1, 45, 100).await.is_none() && peek.thumbnail(3, 45, 100).await.is_none());
 
         let cut = peek.page(1).await;
         assert!(cut.info == Some(info) && cut.image.is_none() && cut.error.unwrap().contains("truncated JPEG"));
