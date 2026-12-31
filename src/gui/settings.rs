@@ -1,13 +1,14 @@
 //! The Settings view: a form that is edited apart from the settings in use, checked as it
 //! is typed, and applied once it is saved.
 
+use super::browse::Limits;
 use super::state::{Action, App, Message};
 use super::storage::{self, Target};
 use super::{browse, focus, theme};
 use crate::archive::Extractor;
-use crate::config::{self, AppConfig, NotifyMode, PageFormat, ThemeName, ViewMode};
+use crate::config::{self, AppConfig, Kept, NotifyMode, PageFormat, ThemeName, ViewMode};
 use crate::{download, notify, rsync};
-use iced::widget::{button, column, container, grid, responsive, row, scrollable, space, text, text_input, toggler};
+use iced::widget::{button, column, container, grid, pick_list, responsive, row, scrollable, space, text, text_input, toggler};
 use iced::{Center, Element, Fill, Font, Shrink, Task, system};
 use reqwest::Url;
 use std::fmt::{self, Display};
@@ -221,6 +222,9 @@ pub enum Edit {
     Set(Set),
     /// Shown at once, but like the others kept only once saved
     Theme(ThemeName),
+    /// The most columns of covers, and how many rows are to be on screen. Shown and saved at once.
+    Columns(Option<usize>),
+    Rows(Option<usize>),
     /// Show a secret, or hide it again
     Reveal(Field),
     Save,
@@ -306,6 +310,11 @@ impl SettingsForm {
         self.draft.theme
     }
 
+    /// Those picked, saved or not
+    pub fn limits(&self) -> Limits {
+        Limits::of(&self.draft)
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -336,7 +345,8 @@ impl App {
         let mut asked = None;
         if !matches!(edit, Edit::Reveal(_)) {
             form.note = None;
-            self.folders.saving = false;
+            // Those are saved on their own, which must not take back a save of the rest
+            self.folders.saving &= matches!(edit, Edit::Columns(_) | Edit::Rows(_));
             asked = self.storage.asking.take();
         }
         match edit {
@@ -352,6 +362,14 @@ impl App {
                 }
             }
             Edit::Theme(theme) => form.draft.theme = theme,
+            Edit::Columns(most) => {
+                form.draft.grid_max_columns = most;
+                return self.save_limits();
+            }
+            Edit::Rows(rows) => {
+                form.draft.grid_visible_rows = rows;
+                return self.save_limits();
+            }
             Edit::Reveal(field) if form.is_masked(field) => form.revealed.push(field),
             Edit::Reveal(field) => form.revealed.retain(|f| *f != field),
             Edit::Save => return self.save_settings(),
@@ -425,19 +443,48 @@ impl App {
 
     /// Write `config` to the file and go on with it, or change nothing. `done` says that it worked.
     pub fn use_settings(&mut self, config: AppConfig, done: &str) -> Task<Message> {
-        let saved = match &self.config_path {
-            Some(path) => config::save(path, &config, &self.config).map_err(|e| format!("{e:#}")),
-            None => Err("there is no home directory".into()),
-        };
-        let kept = match saved {
+        let kept = match self.write_settings(&config) {
             Ok(kept) => kept,
-            Err(why) => return self.tell(Err(format!("Settings not saved: {why}"))),
+            Err(why) => return self.tell(Err(why)),
         };
         self.config_warning = None;
         self.settings = SettingsForm::new(&config);
         // An answer that is still to come is about other folders
         self.folders.asked += 1;
-        let over = match kept {
+        let over = self.tell_saved(kept, done);
+        Task::batch([self.reload(config), over])
+    }
+
+    fn write_settings(&self, config: &AppConfig) -> Result<Option<Kept>, String> {
+        let saved = match &self.config_path {
+            Some(path) => config::save(path, config, &self.config).map_err(|e| format!("{e:#}")),
+            None => Err("there is no home directory".into()),
+        };
+        saved.map_err(|why| format!("Settings not saved: {why}"))
+    }
+
+    /// Save the limits of the grid that were picked, without what else was edited. If the file could
+    /// not be read or written, they are an unsaved change like any other.
+    fn save_limits(&mut self) -> Task<Message> {
+        let Limits { columns, rows } = self.settings.limits();
+        let config = AppConfig { grid_max_columns: columns, grid_visible_rows: rows, ..self.config.clone() };
+        let told = if self.config_warning.is_some() || config == self.config {
+            Task::none()
+        } else {
+            match self.write_settings(&config) {
+                Ok(kept) => {
+                    self.config = config;
+                    self.tell_saved(kept, "Grid limits saved")
+                }
+                Err(why) => self.tell(Err(why)),
+            }
+        };
+        self.settings.check(&self.config);
+        told
+    }
+
+    fn tell_saved(&mut self, kept: Option<Kept>, done: &str) -> Task<Message> {
+        match kept {
             // Longer to read, so it stays until the next change
             Some(kept) => {
                 let was = if kept.broken {
@@ -450,8 +497,7 @@ impl App {
                 Task::none()
             }
             None => self.tell(Ok(done.into())),
-        };
-        Task::batch([self.reload(config), over])
+        }
     }
 
     /// Show how something went: for a while, or if it failed until the next change
@@ -641,6 +687,20 @@ fn appearance<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
                     ("List", draft.view == ViewMode::List, |c| c.view = ViewMode::List),
                 ],
             ),
+            limit(
+                "Max columns",
+                "Of covers. Auto fills the width. Saved at once",
+                config::MIN_COLUMNS..=config::MAX_COLUMNS,
+                draft.grid_max_columns,
+                Edit::Columns,
+            ),
+            limit(
+                "Visible rows",
+                "Covers shrink to fit them, down to a least size. Saved at once",
+                config::MIN_ROWS..=config::MAX_ROWS,
+                draft.grid_visible_rows,
+                Edit::Rows,
+            ),
             typed(form, Field::Year, "Filter: from year", "Only comics from this year on", "Any"),
             typed(form, Field::MinIssue, "Filter: lowest issue", "Only issues from this number on", "Any"),
             typed(form, Field::MaxIssue, "Filter: highest issue", "Only issues up to this number", "Any"),
@@ -740,6 +800,36 @@ fn choice<'a, const N: usize>(label: &'a str, hint: &'a str, options: [(&'a str,
         button(text(label).size(13)).padding([6, 10]).style(style).on_press(Action::Settings(Edit::Set(pick))).into()
     });
     line(label, hint, theme::muted, row(options).spacing(2).into())
+}
+
+/// A number to pick, or that there is none
+#[derive(Clone, PartialEq)]
+struct Limit(Option<usize>);
+
+impl Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(limit) => limit.fmt(f),
+            None => f.write_str("Auto"),
+        }
+    }
+}
+
+fn limit<'a>(
+    label: &'a str,
+    hint: &'a str,
+    range: RangeInclusive<usize>,
+    picked: Option<usize>,
+    pick: fn(Option<usize>) -> Edit,
+) -> Element<'a, Action> {
+    let all: Vec<_> = std::iter::once(None).chain(range.map(Some)).map(Limit).collect();
+    let list = pick_list(all, Some(Limit(picked)), move |limit| Action::Settings(pick(limit.0)))
+        .style(theme::picker)
+        .menu_style(theme::picker_menu)
+        .padding([6, 10])
+        .text_size(14)
+        .width(100);
+    line(label, hint, theme::muted, list.into())
 }
 
 pub(super) fn typed<'a>(

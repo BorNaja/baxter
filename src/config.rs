@@ -44,6 +44,12 @@ pub struct AppConfig {
     /// The view that results open in
     #[serde(deserialize_with = "view_mode")]
     pub view: ViewMode,
+    /// The most covers beside each other; None, `"auto"` in the file, is as many as there is room for
+    #[serde(serialize_with = "or_auto", deserialize_with = "grid_columns")]
+    pub grid_max_columns: Option<usize>,
+    /// How many rows of covers the window is to have room for; None as above
+    #[serde(serialize_with = "or_auto", deserialize_with = "grid_rows")]
+    pub grid_visible_rows: Option<usize>,
     /// The colors of the GUI
     #[serde(deserialize_with = "theme_name")]
     pub theme: ThemeName,
@@ -95,6 +101,8 @@ impl Default for AppConfig {
             min: None,
             max: None,
             view: ViewMode::Scroll,
+            grid_max_columns: GRID_COLUMNS,
+            grid_visible_rows: GRID_ROWS,
             theme: ThemeName::Dark,
             max_cover_cache_mb: 100,
             comicvine_enabled: false,
@@ -128,6 +136,41 @@ pub enum ViewMode {
 /// Anything but a known view is the default: a typo here must not cost the other settings
 fn view_mode<'de, D: serde::Deserializer<'de>>(input: D) -> Result<ViewMode, D::Error> {
     Ok(toml::Value::deserialize(input)?.try_into().unwrap_or_default())
+}
+
+const GRID_COLUMNS: Option<usize> = Some(6);
+const GRID_ROWS: Option<usize> = Some(3);
+pub const MIN_COLUMNS: usize = 2;
+pub const MAX_COLUMNS: usize = 12;
+pub const MIN_ROWS: usize = 1;
+pub const MAX_ROWS: usize = 6;
+
+/// A setting that is None has to be in the file too, or it would be the default the next time
+fn or_auto<S: serde::Serializer>(limit: &Option<usize>, out: S) -> Result<S::Ok, S::Error> {
+    match limit {
+        Some(limit) => limit.serialize(out),
+        None => out.serialize_str("auto"),
+    }
+}
+
+/// A number within bounds, or "auto". As for the view, anything else is the default.
+fn limit<'de, D>(input: D, least: usize, most: usize, default: Option<usize>) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match toml::Value::deserialize(input)? {
+        toml::Value::Integer(n) => Some(usize::try_from(n).unwrap_or(0).clamp(least, most)),
+        toml::Value::String(word) if word.trim().eq_ignore_ascii_case("auto") => None,
+        _ => default,
+    })
+}
+
+fn grid_columns<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<usize>, D::Error> {
+    limit(input, MIN_COLUMNS, MAX_COLUMNS, GRID_COLUMNS)
+}
+
+fn grid_rows<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<usize>, D::Error> {
+    limit(input, MIN_ROWS, MAX_ROWS, GRID_ROWS)
 }
 
 /// The colors of the GUI. All after `Light` are those of rustcomic; its `terminal` has no
@@ -546,6 +589,8 @@ pub mod tests {
             min: Some(2),
             max: None,
             view: ViewMode::List,
+            grid_max_columns: Some(8),
+            grid_visible_rows: None,
             theme: ThemeName::Nord,
             max_cover_cache_mb: 5,
             comicvine_enabled: true,
@@ -746,7 +791,8 @@ pub mod tests {
     fn a_rustcomic_config_still_loads() {
         let dir = temp_dir();
         let path = dir.join("config.toml");
-        let shared = toml::to_string_pretty(&changed()).unwrap().replace("view = \"list\"\ntheme = \"nord\"\n", "");
+        let shared =
+            toml::to_string_pretty(&changed()).unwrap().replace("view = \"list\"\n", "").replace("theme = \"nord\"\n", "");
         for (view, theme, ui) in [
             (
                 ViewMode::Grid,
@@ -757,6 +803,39 @@ pub mod tests {
         ] {
             fs::write(&path, format!("{ui}{shared}")).unwrap();
             assert_eq!(load(&path).unwrap(), Some(AppConfig { view, theme, ..changed() }));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn limits_of_the_grid_round_trip_and_never_cost_the_file() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        let limits = |config: &AppConfig| (config.grid_max_columns, config.grid_visible_rows);
+        // A file from before the settings
+        assert_eq!(limits(&toml::from_str("auto_unzip = false").unwrap()), (Some(6), Some(3)));
+        let columns = std::iter::once(None).chain((MIN_COLUMNS..=MAX_COLUMNS).map(Some));
+        for grid_max_columns in columns {
+            for grid_visible_rows in std::iter::once(None).chain((MIN_ROWS..=MAX_ROWS).map(Some)) {
+                let config = AppConfig { grid_max_columns, grid_visible_rows, ..AppConfig::default() };
+                save(&path, &config, &config).unwrap();
+                assert_eq!(load(&path).unwrap(), Some(config));
+                fs::remove_file(&path).unwrap();
+            }
+        }
+        for (written, expected) in [
+            ("\" Auto \"", (None, None)),
+            ("0", (Some(2), Some(1))),
+            ("-3", (Some(2), Some(1))),
+            ("99", (Some(12), Some(6))),
+            ("\"many\"", (Some(6), Some(3))),
+            ("4.5", (Some(6), Some(3))),
+            ("[4]", (Some(6), Some(3))),
+        ] {
+            fs::write(&path, format!("grid_max_columns = {written}\ngrid_visible_rows = {written}\nauto_unzip = false\n"))
+                .unwrap();
+            let config = load(&path).unwrap().unwrap();
+            assert_eq!((limits(&config), config.auto_unzip), (expected, false), "{written}");
         }
         fs::remove_dir_all(dir).unwrap();
     }

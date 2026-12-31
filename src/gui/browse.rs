@@ -20,13 +20,13 @@ use iced::widget::{
     Container, Row, button, center, checkbox, column, container, grid, hover, image, opaque, operation, pick_list, progress_bar,
     responsive, row, scrollable, sensor, space, stack, text, text_input, tooltip,
 };
-use iced::{Center, ContentFit, Element, Fill, FillPortion, Padding, Task, Theme, padding, task};
+use iced::{Center, ContentFit, Element, Fill, FillPortion, Padding, Size, Task, Theme, padding, task};
 use std::collections::HashSet;
 use std::fmt::{self, Display};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-/// Comics on a page of the grid, also the least that scrolling adds
+/// Comics on a page of the grid if its limits do not say, also the least that scrolling adds
 const GRID_PAGE: usize = 12;
 /// Comics on a page of the list
 const LIST_PAGE: usize = 24;
@@ -52,6 +52,13 @@ const STATUS: f32 = 90.0;
 const CARD: f32 = 180.0;
 const GAP: f32 = 14.0;
 const SIDE: f32 = 20.0;
+/// The part of a card that is no cover: beside it, and below it with the title and the facts
+const FRAME: f32 = 16.0;
+const FOOTER: f32 = 86.0;
+/// How wide the space for a cover is, in parts of its height
+const COVER: f32 = 0.67;
+/// The space between two lines of the list
+const LINE_GAP: f32 = 4.0;
 /// The space above and below all of them, and how high the end of the scrolled results is
 const EDGE: f32 = 4.0;
 const MORE: f32 = 56.0;
@@ -63,6 +70,54 @@ pub const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// The earliest year, and the lowest and highest issue
 type Filters = [Option<u32>; 3];
+
+/// How many cards are to be on screen, as far as that is limited
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    pub columns: Option<usize>,
+    pub rows: Option<usize>,
+}
+
+impl Limits {
+    pub fn of(config: &AppConfig) -> Self {
+        Self { columns: config.grid_max_columns, rows: config.grid_visible_rows }
+    }
+}
+
+/// How the cards are laid out
+#[derive(Debug, PartialEq)]
+struct Tiles {
+    columns: usize,
+    /// Of each card, in whole pixels
+    width: f32,
+    height: f32,
+}
+
+impl Tiles {
+    /// For results of this size. The cards are as wide as the columns let them be, unless they are
+    /// then too high for as many rows as asked for. They are never narrower than [`CARD`] for that.
+    /// Without a limit there are as many columns as such cards have room for.
+    fn new(size: Size, limits: Limits) -> Self {
+        let gaps = |n: usize| (n - 1) as f32 * GAP;
+        let fitting = limits.rows.map(|rows| {
+            let height = (size.height - 2.0 * EDGE - gaps(rows)) / rows as f32;
+            ((height - FOOTER) * COVER + FRAME).max(CARD)
+        });
+        let columns = match limits.columns {
+            Some(most) => columns(size.width, CARD).min(most),
+            None => columns(size.width, fitting.unwrap_or(CARD)),
+        };
+        let width = (size.width - 2.0 * SIDE - gaps(columns)) / columns as f32;
+        let width = width.min(fitting.unwrap_or(f32::INFINITY));
+        let width = width.floor().max(FRAME + 1.0);
+        Self { columns, width, height: ((width - FRAME) / COVER + FOOTER).floor() }
+    }
+
+    /// The space beside all of them, which are in the middle
+    fn side(&self, width: f32) -> f32 {
+        ((width - self.columns as f32 * (self.width + GAP) + GAP) / 2.0).max(0.0)
+    }
+}
 
 /// Comics on their way
 pub struct Load {
@@ -175,6 +230,7 @@ impl Selection {
 
 pub struct Browse {
     pub view: ViewMode,
+    limits: Limits,
     /// The feed that is shown, with which filters
     feed: FeedSource,
     filters: Filters,
@@ -210,7 +266,7 @@ pub struct Browse {
     pub uncovered: Option<Instant>,
     /// When a click last opened the comic beside the results, which moves them
     pub opened: Option<Instant>,
-    /// How many comics were beside each other, and how high the results were, when that was last known
+    /// How many comics were beside each other, and how far a row was below the one above it, when that was last known
     laid_out: Option<(usize, f32)>,
     pub menu: Option<Menu>,
     /// Set for a while after a link was copied
@@ -221,6 +277,7 @@ impl Browse {
     pub fn new(config: &AppConfig) -> Self {
         Self {
             view: config.view,
+            limits: Limits::of(config),
             feed: FeedSource::Latest,
             filters: Filters::default(),
             fetched: Vec::new(),
@@ -274,27 +331,22 @@ impl Browse {
         }
     }
 
-    /// How far down to show the results, `height` of all their `content`, now that there are
-    /// `columns`: the comic that was last clicked stays where it is on screen, or else the top one.
-    /// None if there are as many as before.
-    fn reflowed(&self, height: f32, content: f32, columns: usize) -> Option<f32> {
-        let (old, was) = self.laid_out.filter(|(old, _)| *old != columns)?;
-        let (shown, waiting) = self.drawn();
-        let rows = |columns: usize| (shown.len() + waiting).div_ceil(columns).max(1) as f32;
-        // What is above and below the cards, but for the space that the last row lacks
-        let end = if self.view == ViewMode::Scroll && waiting == 0 { MORE } else { 0.0 };
-        let high = |columns: usize, content: f32| (content - 2.0 * EDGE - end + GAP) / rows(columns);
-        let row = |index: usize, columns: usize, content: f32| {
-            EDGE + (index.saturating_sub(shown.start) / columns) as f32 * high(columns, content)
-        };
+    /// How far down to show the results, `height` of all their `content`, now that they are `laid_out`
+    /// like this: the comic that was last clicked stays where it is on screen, or else the top one.
+    /// None if nothing moved.
+    fn reflowed(&self, height: f32, content: f32, laid_out: (usize, f32)) -> Option<f32> {
+        let old = self.laid_out.filter(|old| *old != laid_out)?;
+        let (shown, _) = self.drawn();
+        let row =
+            |index: usize, (columns, pitch): (usize, f32)| EDGE + (index.saturating_sub(shown.start) / columns) as f32 * pitch;
         let clicked = self.selection.anchor.as_ref().and_then(|url| self.comics.iter().position(|c| c.page_url == *url));
         let on_screen = |index: &usize| {
-            let middle = row(*index, old, was) + high(old, was) / 2.0;
+            let middle = row(*index, old) + (old.1 - GAP) / 2.0;
             shown.contains(index) && (self.offset..self.offset + height).contains(&middle)
         };
         let index = clicked.filter(on_screen).unwrap_or(self.top);
         let most = (content - height).max(0.0);
-        Some((row(index, columns, content) - row(index, old, was) + self.offset).clamp(0.0, most))
+        Some((row(index, laid_out) - row(index, old) + self.offset).clamp(0.0, most))
     }
 
     /// The feed on its way, or else the one shown
@@ -312,7 +364,12 @@ impl Browse {
     }
 
     fn page_size(&self) -> usize {
-        if self.view == ViewMode::List { LIST_PAGE } else { GRID_PAGE }
+        match (self.view, self.limits) {
+            (ViewMode::List, _) => LIST_PAGE,
+            // Not as many columns as there are now, as pages would change with the window
+            (ViewMode::Grid, Limits { columns: Some(columns), rows: Some(rows) }) => columns * rows,
+            _ => GRID_PAGE,
+        }
     }
 
     /// The comics of this page, or all of them if they scroll
@@ -368,9 +425,9 @@ impl Browse {
     }
 }
 
-/// How many cards are beside each other in this width
-fn columns(width: f32) -> usize {
-    (((width - 2.0 * SIDE + GAP) / (CARD + GAP)) as usize).max(1)
+/// How many cards that are at least this wide are beside each other in this width
+fn columns(width: f32, card: f32) -> usize {
+    (((width - 2.0 * SIDE + GAP) / (card + GAP)) as usize).max(1)
 }
 
 /// Which of `len` comics in rows of one height are on screen, or up to a screen away.
@@ -503,6 +560,24 @@ impl App {
             return Task::none();
         }
         self.browse.view = view;
+        self.divide()
+    }
+
+    /// Lay the cards out within the limits of the settings, saved or not
+    pub fn limit_grid(&mut self) -> Task<Message> {
+        let (limits, page) = (self.settings.limits(), self.browse.page_size());
+        self.browse.limits = limits;
+        if self.browse.page_size() == page {
+            return Task::none();
+        }
+        // Where the comics were on another page says nothing
+        self.browse.laid_out = None;
+        self.divide()
+    }
+
+    /// Pages have another size, or are no longer there
+    fn divide(&mut self) -> Task<Message> {
+        let view = self.browse.view;
         match self.browse.loading.take() {
             // It was to fill a page of another size
             Some(load) if load.fresh => return self.fetch_feed(load.feed, load.filters, true, 1),
@@ -523,15 +598,15 @@ impl App {
     }
 
     /// The results show from `y` on, `height` of all their `content`
-    pub fn scrolled(&mut self, y: f32, height: f32, content: f32, columns: usize) -> Task<Message> {
+    pub fn scrolled(&mut self, y: f32, height: f32, content: f32, laid_out: (usize, f32)) -> Task<Message> {
         let browse = &mut self.browse;
         let (shown, waiting) = browse.drawn();
         if shown.is_empty() {
             // Only placeholders, or nothing: the comics come back to where they were
             return Task::none();
         }
-        let moved = browse.reflowed(height, content, columns);
-        browse.laid_out = Some((columns, content));
+        let moved = browse.reflowed(height, content, laid_out);
+        browse.laid_out = Some(laid_out);
         let y = moved.unwrap_or(y);
         browse.offset = y;
         let there = if moved.is_some() { browse.scroll_back() } else { Task::none() };
@@ -649,7 +724,9 @@ pub fn view(app: &App) -> Element<'_, Action> {
     responsive(|size| {
         let narrow = size.width < NARROW;
         let beside = if app.detail.is_some() && size.width >= BESIDE { INSPECTOR } else { 0.0 };
-        let results = container(results(app, size.width - beside)).padding(padding::right(beside)).height(Fill);
+        // Without the bars, whose height differs
+        let results = responsive(|size| results(app, size));
+        let results = container(results).padding(padding::right(beside)).height(Fill);
         // On top in any case, so that the results keep their place in the tree, and so how far they are scrolled
         let inspector = app.detail.as_ref().map(|detail| container(opaque(detail::inspector(app, detail))).align_right(Fill));
         let inspector = inspector.map(|inspector| inspector.width(Fill).height(Fill));
@@ -749,8 +826,8 @@ fn filters(browse: &Browse) -> Element<'_, Action> {
     .into()
 }
 
-/// The results in this width
-fn results(app: &App, width: f32) -> Element<'_, Action> {
+/// The results in this space
+fn results(app: &App, size: Size) -> Element<'_, Action> {
     let browse = &app.browse;
     let (shown, waiting) = browse.drawn();
     if browse.comics.is_empty() && waiting == 0 {
@@ -763,28 +840,33 @@ fn results(app: &App, width: f32) -> Element<'_, Action> {
         return center(column![text(note).style(theme::muted)].push(act).spacing(12).align_x(Center)).into();
     }
     let comics = browse.comics.iter().zip(&browse.owned).enumerate().skip(shown.start).take(shown.len());
-    let columns = if browse.view == ViewMode::List { 1 } else { columns(width) };
+    let tiles = Tiles::new(size, browse.limits);
+    let ((columns, pitch), side) = match browse.view {
+        ViewMode::List => ((1, LINE_PADDING.top + LINE + BELOW_LINE + LINE_GAP), SIDE),
+        _ => ((tiles.columns, tiles.height + GAP), tiles.side(size.width)),
+    };
     let mut content = match browse.view {
         ViewMode::List => {
             let lines = comics.map(|(index, (comic, owned))| line(app, index, comic, owned));
-            column![column(lines.chain((0..waiting).map(|_| waiting_line()))).spacing(4)]
+            column![column(lines.chain((0..waiting).map(|_| waiting_line()))).spacing(LINE_GAP)]
         }
         _ => {
             let cards = comics.map(|(index, (comic, owned))| card(app, index, comic, owned));
             let cards = cards.chain((0..waiting).map(|_| waiting_card()));
-            column![grid(cards).columns(columns).spacing(GAP).height(grid::aspect_ratio(220, 390))]
+            column![grid(cards).columns(columns).spacing(GAP).height(grid::aspect_ratio(tiles.width, tiles.height))]
         }
     };
     if browse.view == ViewMode::Scroll && waiting == 0 {
         content = content.push(more(browse));
     }
-    scrollable(Marquee::new(content.padding([EDGE, SIDE]), shown))
+    scrollable(Marquee::new(content.padding([EDGE, side]), shown))
         .id(RESULTS)
         .on_scroll(move |v| Action::Scrolled {
             y: v.absolute_offset().y,
             height: v.bounds().height,
             content: v.content_bounds().height,
             columns,
+            pitch,
         })
         .width(Fill)
         .height(Fill)
@@ -1149,34 +1231,83 @@ mod tests {
 
     #[test]
     fn cards_are_never_squeezed() {
-        assert_eq!([1200.0, 1200.0 - INSPECTOR, 640.0, 200.0].map(columns), [6, 4, 3, 1]);
+        assert_eq!([1200.0, 1200.0 - INSPECTOR, 640.0, 200.0].map(|width| columns(width, CARD)), [6, 4, 3, 1]);
         for width in 220..4000 {
-            let (width, n) = (width as f32, columns(width as f32) as f32);
+            let (width, n) = (width as f32, columns(width as f32, CARD) as f32);
             assert!((width - 2.0 * SIDE - (n - 1.0) * GAP) / n >= CARD, "{width}");
         }
-        assert_eq!(columns(BESIDE - INSPECTOR), 2);
+        assert_eq!(columns(BESIDE - INSPECTOR, CARD), 2);
     }
 
     #[test]
-    fn a_clicked_comic_stays_in_place_as_the_columns_change() {
+    fn cards_are_capped_and_fit_the_rows() {
+        let limits = |columns, rows| Limits { columns, rows };
+        // The window, without the bars above and below the results
+        let of = |width: f32, height: f32, beside: f32, limits| Tiles::new(Size::new(width - beside, height - 146.0), limits);
+        let default = Limits::of(&AppConfig::default());
+        let columns = |width, height, limits| [0.0, INSPECTOR].map(|beside| of(width, height, beside, limits).columns);
+        assert_eq!(columns(1200.0, 820.0, default), [6, 4]);
+        assert_eq!(columns(2560.0, 1440.0, default), [6, 6]);
+        // Without a limit it goes by the rows, or else by the least width
+        assert_eq!(columns(2560.0, 1440.0, limits(None, Some(3))), [10, 8]);
+        assert_eq!(columns(2560.0, 1440.0, limits(None, None)), [13, 11]);
+        assert_eq!(columns(2560.0, 1440.0, limits(Some(12), None)), [12, 11]);
+        // There the open comic is over the results
+        assert_eq!((640.0 < BESIDE, of(640.0, 480.0, 0.0, default).columns), (true, 3));
+
+        for (width, height) in [(640.0, 480.0), (1200.0, 820.0), (2560.0, 1440.0)] {
+            for beside in [0.0, INSPECTOR].into_iter().filter(|beside| *beside == 0.0 || width >= BESIDE) {
+                for most in std::iter::once(None).chain((2..=12).map(Some)) {
+                    for rows in std::iter::once(None).chain((1..=6).map(Some)) {
+                        let tiles = of(width, height, beside, limits(most, rows));
+                        let say = format!("{width}x{height} - {beside}, {most:?} x {rows:?}: {tiles:?}");
+                        assert!(tiles.columns <= most.unwrap_or(99) && tiles.width >= CARD, "{say}");
+                        let (all, side) = (tiles.columns as f32 * (tiles.width + GAP) - GAP, tiles.side(width - beside));
+                        assert!(side >= SIDE && (all + 2.0 * side - (width - beside)).abs() < 0.01, "{say}, {side}");
+                        // What a cover has is always of the same form, but for less than two pixels
+                        let cover = (tiles.width - FRAME, tiles.height - FOOTER);
+                        assert!((cover.0 / COVER - cover.1).abs() < 1.01, "{say}");
+                        // All rows are on screen, unless the cards are as small as they get
+                        if let Some(rows) = rows.filter(|_| tiles.width > CARD) {
+                            let high = rows as f32 * (tiles.height + GAP) - GAP + 2.0 * EDGE;
+                            assert!(high <= height - 146.0, "{say}, {high}");
+                        }
+                    }
+                }
+            }
+        }
+        // In a large window it is the rows that count, and no more of them are there
+        let tiles = of(2560.0, 1440.0, 0.0, default);
+        assert!(4.0 * (tiles.height + GAP) > 1440.0 - 146.0 && tiles.side(2560.0) > 400.0, "{tiles:?}");
+        assert_eq!(tiles, of(2560.0, 1440.0, INSPECTOR, default));
+        // Not even a window of nothing breaks it
+        assert_eq!(Tiles::new(Size::ZERO, default).columns, 1);
+    }
+
+    #[test]
+    fn a_clicked_comic_stays_in_place_as_the_cards_change() {
         let mut browse = Browse::new(&AppConfig::default());
         browse.comics = comics(60);
-        let reflowed = |browse: &Browse, content, columns| browse.reflowed(300.0, content, columns).map(f32::round);
+        let reflowed = |browse: &Browse, content, laid_out| browse.reflowed(300.0, content, laid_out).map(f32::round);
         // 10 rows of 100 pixels, of which 300 show from the sixth on
         let content = |rows: f32| 2.0 * EDGE + rows * 100.0 - GAP + MORE;
-        (browse.offset, browse.top, browse.laid_out) = (EDGE + 500.0, 30, Some((6, content(10.0))));
-        assert_eq!(reflowed(&browse, content(10.0), 6), None);
+        (browse.offset, browse.top, browse.laid_out) = (EDGE + 500.0, 30, Some((6, 100.0)));
+        assert_eq!(reflowed(&browse, content(10.0), (6, 100.0)), None);
+        // Not if more were added below either
+        assert_eq!(reflowed(&browse, content(12.0), (6, 100.0)), None);
         // The top comic is in row 7 of 15 then
-        assert_eq!(reflowed(&browse, content(15.0), 4), Some(EDGE + 700.0));
+        assert_eq!(reflowed(&browse, content(15.0), (4, 100.0)), Some(EDGE + 700.0));
+        // As many beside each other, but twice as high
+        assert_eq!(reflowed(&browse, content(20.0), (6, 200.0)), Some(EDGE + 1000.0));
         // The clicked one was 100 below the top, and is in row 9
         browse.selection.click(&comics(60), 38, PLAIN);
-        assert_eq!(reflowed(&browse, content(15.0), 4), Some(EDGE + 800.0));
+        assert_eq!(reflowed(&browse, content(15.0), (4, 100.0)), Some(EDGE + 800.0));
         // One that is not on screen does not count
         browse.selection.click(&comics(60), 0, PLAIN);
-        assert_eq!(reflowed(&browse, content(15.0), 4), Some(EDGE + 700.0));
+        assert_eq!(reflowed(&browse, content(15.0), (4, 100.0)), Some(EDGE + 700.0));
         // Nor is it scrolled past the end
         browse.selection.click(&comics(60), 59, PLAIN);
         (browse.offset, browse.top) = (content(10.0) - 300.0, 42);
-        assert_eq!(reflowed(&browse, content(3.0), 20), Some(content(3.0) - 300.0));
+        assert_eq!(reflowed(&browse, content(3.0), (20, 100.0)), Some(content(3.0) - 300.0));
     }
 }

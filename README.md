@@ -80,6 +80,8 @@ Data & Storage, in the Settings tab, shows what baxter stores and clears it: the
 
 `theme` sets the colors of the GUI: `system` (follows the desktop), `dark` (the default), `light`, or one of RustComic's: `catppuccin`, `gruvbox`, `tokyo-night`, `nord`, `rose-pine`, `dracula`, `silver-age`, `halftone`, `newsprint`. Anything else, such as RustComic's `terminal`, is `dark`.
 
+`grid_max_columns` (2 to 12, 6 by default) is the most covers beside each other in Browse, and `grid_visible_rows` (1 to 6, 3 by default) how many rows are to fit in the window. Covers get smaller for that, but never narrower than a card of 180 pixels, so that a small window may show fewer rows. `"auto"` rows set no limit, and `"auto"` columns fill the width with covers of the size that the rows ask for. With both set, a page of the Grid view has as many comics as the two make; else it has 12. In Settings, these two are saved as soon as they are picked.
+
 `convert_cbr` needs `unrar`, `7z` or `bsdtar`. RustComic's [CONFIGURATION.md](https://github.com/BorNaja/RustComic/blob/main/CONFIGURATION.md) describes the shared settings.
 
 ## Keyboard

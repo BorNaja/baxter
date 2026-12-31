@@ -68,8 +68,9 @@ pub enum Action {
         y: f32,
         height: f32,
         content: f32,
-        /// How many comics are beside each other
+        /// How many comics are beside each other, and how far a row is below the one above it
         columns: usize,
+        pitch: f32,
     },
     PreviousPage,
     NextPage,
@@ -532,7 +533,9 @@ impl App {
             Action::ToggleActivity => self.activity = !self.activity,
             Action::Sort(sort) => return self.sort_by(sort),
             Action::ViewAs(view) => return self.set_view(view),
-            Action::Scrolled { y, height, content, columns } => return self.scrolled(y, height, content, columns),
+            Action::Scrolled { y, height, content, columns, pitch } => {
+                return self.scrolled(y, height, content, (columns, pitch));
+            }
             Action::PreviousPage => return self.previous_page(),
             Action::NextPage => return self.next_page(),
             Action::Open(index) => return self.open_comic(index),
@@ -585,7 +588,10 @@ impl App {
             Action::Turn(turn) => return self.turn(turn),
             Action::Fit(fit) => self.fit(fit),
             Action::Zoom(zoom) => self.zoom(zoom),
-            Action::Settings(edit) => return self.edit_settings(edit),
+            Action::Settings(edit) => {
+                let task = self.edit_settings(edit);
+                return Task::batch([task, self.limit_grid()]);
+            }
             Action::OpenFolder(folder) => {
                 return Task::future(async move { Message::Opened(process::open_folder(folder).await) });
             }

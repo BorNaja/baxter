@@ -144,8 +144,9 @@ fn bring(app: &mut App, numbers: std::ops::Range<u32>, next: u32, end: bool) {
     let _ = app.update(Message::Feed { id: app.last_id, result: Ok(batch) });
 }
 
+/// With pages of 12 in the grid
 fn config(view: ViewMode) -> AppConfig {
-    AppConfig { view, ..AppConfig::default() }
+    AppConfig { view, grid_max_columns: None, grid_visible_rows: None, ..AppConfig::default() }
 }
 
 #[test]
@@ -205,13 +206,13 @@ fn placeholders_stand_for_the_comics_on_their_way() {
         assert_eq!(a.browse.drawn(), (0..0, page), "{view:?}");
         bring(&mut a, 0..page as u32, 2, false);
         assert_eq!(a.browse.drawn(), (0..page, 0), "{view:?}");
-        let _ = a.update(Message::Action(Action::Scrolled { y: 50.0, height: 100.0, content: 1000.0, columns: 6 }));
+        let _ = a.update(Message::Action(Action::Scrolled { y: 50.0, height: 100.0, content: 1000.0, columns: 6, pitch: 600.0 }));
 
         // Another feed: not under its name what is of the old one, unless it fails
         act(&mut a, Action::Feed(FeedSource::Marvel));
         assert_eq!(a.browse.drawn(), (0..0, page), "{view:?}");
         let top = a.browse.covers().count();
-        act(&mut a, Action::Scrolled { y: 0.0, height: 100.0, content: 100.0, columns: 6 });
+        act(&mut a, Action::Scrolled { y: 0.0, height: 100.0, content: 100.0, columns: 6, pitch: 600.0 });
         assert_eq!(a.browse.covers().count(), top);
         let _ = a.update(Message::Feed { id: a.last_id, result: Err(anyhow::anyhow!("offline")) });
         assert_eq!(a.browse.drawn(), (0..page, 0), "{view:?}");
@@ -272,7 +273,7 @@ fn only_covers_near_the_screen_are_loaded() {
     let mut a = app(&dir, AppConfig::default());
     let comics = (0..100).map(|n| ComicResult { thumbnail_url: Some(n.to_string()), ..comic(n) }).collect();
     let _ = a.update(Message::Feed { id: a.last_id, result: Ok(Batch { comics, next: 2, end: true }) });
-    act(&mut a, Action::Scrolled { y: 5000.0, height: 1000.0, content: 10_000.0, columns: 6 });
+    act(&mut a, Action::Scrolled { y: 5000.0, height: 1000.0, content: 10_000.0, columns: 6, pitch: 600.0 });
     let covers: Vec<&str> = a.browse.covers().collect();
     assert_eq!((covers[0], covers.len()), ("40", 30));
     assert!(a.cover("50").is_some() && a.cover("0").is_none());
@@ -286,10 +287,10 @@ fn only_covers_near_the_screen_are_loaded() {
 #[test]
 fn switching_the_view_stays_near_the_same_comic() {
     let dir = temp_dir();
-    let mut a = app(&dir, AppConfig::default());
+    let mut a = app(&dir, config(ViewMode::Scroll));
     bring(&mut a, 0..50, 5, false);
     // Comic 30 is on top
-    act(&mut a, Action::Scrolled { y: 3000.0, height: 1000.0, content: 5000.0, columns: 6 });
+    act(&mut a, Action::Scrolled { y: 3000.0, height: 1000.0, content: 5000.0, columns: 6, pitch: 600.0 });
     act(&mut a, Action::ViewAs(ViewMode::Grid));
     assert_eq!((a.browse.shown(), a.browse.loading.is_some()), (24..36, false));
     act(&mut a, Action::ViewAs(ViewMode::List));
@@ -302,6 +303,58 @@ fn switching_the_view_stays_near_the_same_comic() {
     let stale = a.last_id;
     act(&mut a, Action::ViewAs(ViewMode::List));
     assert!(a.last_id > stale && a.browse.loading.is_some());
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_limits_of_the_grid_are_saved_and_used_at_once() {
+    let dir = temp_dir();
+    let path = dir.join("config.toml");
+    let saved = || config::load(&path).unwrap().map(|c| (c.grid_max_columns, c.grid_visible_rows, c.convert_cbr));
+    let mut a = app(&dir, AppConfig { view: ViewMode::Grid, ..AppConfig::default() });
+    // Three rows of six
+    assert_eq!(a.browse.drawn(), (0..0, 18));
+    bring(&mut a, 0..60, 7, true);
+    act(&mut a, Action::NextPage);
+    act(&mut a, Action::NextPage);
+    assert_eq!(a.browse.shown(), 36..54);
+    act(&mut a, Action::Show(View::Settings));
+    // Another edit is not saved with it, nor lost
+    edit(&mut a, Edit::Set(|c| c.convert_cbr = true));
+    edit(&mut a, Edit::Columns(Some(4)));
+    assert_eq!((saved(), a.settings.is_dirty(), a.config.convert_cbr), (Some((Some(4), Some(3), false)), true, false));
+    // The page that has the comic that was on top
+    assert_eq!((a.browse.shown(), a.view), (36..48, View::Settings));
+    edit(&mut a, Edit::Rows(Some(5)));
+    assert_eq!((saved(), a.browse.shown()), (Some((Some(4), Some(5), false)), 20..40));
+    edit(&mut a, Edit::Rows(None));
+    assert_eq!((saved(), a.browse.shown()), (Some((Some(4), None, false)), 12..24));
+    edit(&mut a, Edit::Discard);
+    assert_eq!((a.config.grid_max_columns, a.settings.is_dirty()), (Some(4), false));
+
+    // All that was loaded stays if it scrolls
+    act(&mut a, Action::ViewAs(ViewMode::Scroll));
+    edit(&mut a, Edit::Rows(Some(1)));
+    assert_eq!(a.browse.shown(), 0..60);
+    clear_item(&mut a, Item::Settings);
+    assert_eq!(saved(), Some((Some(6), Some(3), false)));
+    act(&mut a, Action::ViewAs(ViewMode::Grid));
+    assert_eq!(a.browse.shown().len(), 18);
+
+    // One that cannot be written is still tried out, and can be taken back
+    a.config_path = Some(dir.clone());
+    edit(&mut a, Edit::Columns(Some(2)));
+    assert!(a.settings.note.as_ref().is_some_and(|(_, note)| note.is_err()) && a.settings.can_save());
+    assert_eq!(a.browse.shown().len(), 6);
+    edit(&mut a, Edit::Discard);
+    assert_eq!(a.browse.shown().len(), 18);
+    // Nor is a broken file replaced without "Save"
+    a.config_path = Some(path.clone());
+    std::fs::write(&path, "[").unwrap();
+    a.config_warning = Some("broken".into());
+    edit(&mut a, Edit::Columns(None));
+    assert_eq!((std::fs::read_to_string(&path).unwrap().as_str(), a.settings.can_save()), ("[", true));
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -2753,12 +2806,23 @@ fn an_answer_about_folders_counts_only_until_they_are_edited() {
     send(&mut a, Edit::Type(Field::Concurrent, "3".into()));
     look_at_folders(&mut a);
     assert!(!path.exists() && a.settings.is_dirty());
+    // The limits of the grid do not, as they are saved on their own
+    send(&mut a, Edit::Save);
+    send(&mut a, Edit::Rows(Some(2)));
+    assert_eq!(a.settings.note.as_ref().unwrap().1.as_deref(), Ok("Grid limits saved"));
+    assert_eq!(config::load(&path).unwrap().unwrap().max_concurrent_downloads, 2);
+    look_at_folders(&mut a);
+    let saved = config::load(&path).unwrap().unwrap();
+    assert_eq!((saved.max_concurrent_downloads, saved.grid_visible_rows, a.settings.is_dirty()), (3, Some(2), false));
+    std::fs::remove_file(&path).unwrap();
+    send(&mut a, Edit::Type(Field::Concurrent, "4".into()));
+    look_at_folders(&mut a);
     // Closing does not wait for it, but does not lose the save either
     send(&mut a, Edit::Save);
     assert!(!path.exists());
     let _ = a.update(Message::Close);
     let saved = config::load(&path).unwrap().unwrap();
-    assert_eq!((saved.output_dir, saved.max_concurrent_downloads), (good, 3));
+    assert_eq!((saved.output_dir, saved.max_concurrent_downloads), (good, 4));
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -3056,7 +3120,7 @@ fn a_menu_closes_with_whatever_else_is_done() {
         Action::CloseMenu,
         Action::Click(1),
         Action::ClickGap,
-        Action::Scrolled { y: 60.0, height: 100.0, content: 1000.0, columns: 6 },
+        Action::Scrolled { y: 60.0, height: 100.0, content: 1000.0, columns: 6, pitch: 600.0 },
         Action::Show(View::Downloads),
         Action::Show(View::Browse),
         Action::Open(0),
