@@ -69,6 +69,7 @@ pub enum Field {
     OutputDir,
     StagingDir,
     Concurrent,
+    Segments,
     CoverCache,
     Year,
     MinIssue,
@@ -84,10 +85,11 @@ pub enum Field {
 
 impl Field {
     /// In the order of the enum, which is also the index of their text
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::OutputDir,
         Self::StagingDir,
         Self::Concurrent,
+        Self::Segments,
         Self::CoverCache,
         Self::Year,
         Self::MinIssue,
@@ -107,7 +109,9 @@ impl Field {
     /// Where it is shown
     fn section(self) -> Section {
         match self {
-            Self::OutputDir | Self::StagingDir | Self::Concurrent | Self::Dimension | Self::Quality => Section::Downloads,
+            Self::OutputDir | Self::StagingDir | Self::Concurrent | Self::Segments | Self::Dimension | Self::Quality => {
+                Section::Downloads
+            }
             Self::Year | Self::MinIssue | Self::MaxIssue => Section::Appearance,
             Self::VineKey | Self::KomgaUrl | Self::KomgaKey | Self::Destination | Self::ExtraArgs => Section::Integrations,
             Self::CoverCache => Section::Data,
@@ -116,8 +120,8 @@ impl Field {
 
     /// Whether it is short, and so typed beside its label
     fn is_number(self) -> bool {
-        use Field::{Concurrent, CoverCache, Dimension, MaxIssue, MinIssue, Quality, Year};
-        matches!(self, Concurrent | CoverCache | Year | MinIssue | MaxIssue | Dimension | Quality)
+        use Field::{Concurrent, CoverCache, Dimension, MaxIssue, MinIssue, Quality, Segments, Year};
+        matches!(self, Concurrent | Segments | CoverCache | Year | MinIssue | MaxIssue | Dimension | Quality)
     }
 
     fn is_secret(self) -> bool {
@@ -135,6 +139,7 @@ impl Field {
             Self::OutputDir => config.output_dir.clone(),
             Self::StagingDir => config.staging_dir.clone(),
             Self::Concurrent => config.max_concurrent_downloads.to_string(),
+            Self::Segments => config.download_segments.to_string(),
             Self::CoverCache => config.max_cover_cache_mb.to_string(),
             Self::Year => number(config.date),
             Self::MinIssue => number(config.min),
@@ -158,6 +163,7 @@ impl Field {
             Self::OutputDir => config.output_dir = directory(typed)?,
             Self::StagingDir => config.staging_dir = directory(typed)?,
             Self::Concurrent => config.max_concurrent_downloads = number(typed, config::MIN_CONCURRENT..=config::MAX_CONCURRENT)?,
+            Self::Segments => config.download_segments = number(typed, config::MIN_SEGMENTS..=config::MAX_SEGMENTS)?,
             Self::CoverCache => config.max_cover_cache_mb = number(typed, 0..=MAX_COVER_CACHE_MB)?,
             Self::Year => config.date = some().map(|n| number(&n, 1900..=2100)).transpose()?,
             Self::MinIssue => config.min = some().map(|n| number(&n, 0..=999_999)).transpose()?,
@@ -729,15 +735,24 @@ fn downloads<'a>(app: &'a App, form: &'a SettingsForm) -> Element<'a, Action> {
     );
     let queue = card(
         "Queue",
-        [typed(form, Field::Concurrent, "Parallel downloads", "From 1 to 5; the others wait", "")]
-            .into_iter()
-            .chain(notify::SUPPORTED.then(notifications))
-            .chain([switch(
-                "Confirm before closing",
-                "Ask before closing during active downloads or sync",
-                draft.confirm_close_active,
-                |c| c.confirm_close_active ^= true,
-            )]),
+        [
+            typed(form, Field::Concurrent, "Parallel downloads", "From 1 to 5; the others wait", ""),
+            typed(
+                form,
+                Field::Segments,
+                "Connections per download",
+                "From 1 to 8, for large files. 1 is a single stream. Applies to running downloads too",
+                "",
+            ),
+        ]
+        .into_iter()
+        .chain(notify::SUPPORTED.then(notifications))
+        .chain([switch(
+            "Confirm before closing",
+            "Ask before closing during active downloads or sync",
+            draft.confirm_close_active,
+            |c| c.confirm_close_active ^= true,
+        )]),
     );
     column![folders, pipeline, checks, queue].spacing(GAP).into()
 }

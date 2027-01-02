@@ -8,16 +8,17 @@ use crate::naming::{self, has_extension, safe_filename};
 use crate::postprocess;
 use crate::rsync::SyncState;
 use crate::scraper::{self, DownloadGroup, DownloadMirror, SourceType};
+use crate::segmented::{self, Sidecar, Transfer, Tuning, Validators};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::{
     Client, Response, StatusCode, Url,
-    header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, RANGE, REFERER},
+    header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, RANGE, REFERER},
 };
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -28,14 +29,14 @@ const USER_AGENT: &str =
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest wait for the next piece of data
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
-const SITE_REFERER: &str = "https://getcomics.org/";
+pub(crate) const SITE_REFERER: &str = "https://getcomics.org/";
 const COMIC_EXTENSIONS: [&str; 6] = ["cb7", "cbr", "cbz", "pdf", "zip", "rar"];
 /// How many leading bytes are kept to detect HTML
-const SNIFF_LEN: usize = 512;
+pub(crate) const SNIFF_LEN: usize = 512;
 /// Each report draws the window anew
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// Progress is reported this often while nothing comes in, so that a stall shows
-const IDLE_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const IDLE_INTERVAL: Duration = Duration::from_secs(1);
 /// How much may be written before it is made sure that it is on disk
 const SYNC_STEP: u64 = if cfg!(test) { 1 } else { 8 * 1024 * 1024 };
 /// How fast old data stops to count for the speed: after this long, by 63%
@@ -124,7 +125,7 @@ impl SpeedLimit {
     }
 
     /// How long to wait after `bytes` came in `now`
-    fn take(&self, bytes: usize, now: Instant) -> Duration {
+    pub(crate) fn take(&self, bytes: usize, now: Instant) -> Duration {
         let rate = self.rate.load(Ordering::Relaxed);
         if rate == 0 {
             return Duration::ZERO;
@@ -159,6 +160,9 @@ pub struct DownloadOptions {
     /// partial file
     pub keep_partial: Arc<AtomicBool>,
     pub limit: Arc<SpeedLimit>,
+    /// How many connections each file may have, also while it downloads; 0 is what `config` says
+    pub segments: Arc<AtomicUsize>,
+    pub tuning: Tuning,
 }
 
 impl DownloadOptions {
@@ -179,6 +183,14 @@ impl DownloadOptions {
         let at_root = folder.is_none() && config.output_path() == settings.output_path();
         let series = lookup.filter(|_| at_root && config.organize_series_folders);
         Self { config, extractor, tag, series, folder, ..Self::default() }
+    }
+
+    /// How many connections a file may have by now
+    fn connections(&self) -> usize {
+        match self.segments.load(Ordering::Relaxed) {
+            0 => self.config.segments(),
+            n => n,
+        }
     }
 }
 
@@ -208,6 +220,12 @@ impl Resume {
         }
     }
 
+    /// How many bytes of the file are there, or None without the partial file
+    pub fn there(&self) -> Option<u64> {
+        let length = self.part.metadata().ok()?.len();
+        Some(Sidecar::load(&self.part).map_or(length, |noted| noted.map_or(0, |noted| noted.there())))
+    }
+
     /// Whether a download with these settings can go on with it
     pub fn fits(&self, config: &AppConfig) -> bool {
         self.staged(config).is_some() && self.part.is_file()
@@ -235,7 +253,12 @@ impl Resume {
     pub fn discard(&self, config: &AppConfig) {
         let _ = match (self.staged(config), self.part.parent()) {
             (Some(true), Some(dir)) => std::fs::remove_dir_all(dir),
-            (Some(false), _) => std::fs::remove_file(&self.part),
+            (Some(false), _) => {
+                // The file first: with holes, it must not be there without the sidecar
+                let removed = std::fs::remove_file(&self.part);
+                Sidecar::remove(&self.part);
+                removed
+            }
             _ => Ok(()),
         };
     }
@@ -526,7 +549,7 @@ impl DownloadTask {
                 self.error = None;
                 self.forget_missing_partial();
                 // The last progress may be of a mirror that was only just tried
-                let partial = self.options.resume.as_ref().and_then(|r| Some((r.part.metadata().ok()?.len(), r.total)));
+                let partial = self.options.resume.as_ref().and_then(|r| Some((r.there()?, r.total)));
                 (self.bytes_downloaded, self.total_bytes) = partial.unwrap_or_default();
             }
             DownloadEvent::Finished(Ok(Outcome::Cancelled)) => {
@@ -703,14 +726,17 @@ struct Failure {
 
 /// HTTP client shared by searches and downloads
 pub fn http_client() -> Result<Client> {
+    Ok(client_builder().build()?)
+}
+
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     // No total timeout: large files may take long as long as data keeps flowing.
-    Ok(Client::builder()
+    Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         // Keeps our own Referer across redirects
         .referer(false)
-        .build()?)
 }
 
 /// Download a comic from its page into the output directory, trying each mirror of
@@ -1026,10 +1052,11 @@ fn restore(entry: &Entry) {
     }
 }
 
-/// Remove all in a staging directory but the partial file: the next run would take its own
-/// half-done files there for other comics
+/// Remove all in a staging directory but the partial file and what tells of its holes: the next
+/// run would take its own half-done files there for other comics
 fn clear_beside(dir: &Path, part: &Path) {
-    let kept = |e: &std::fs::DirEntry| e.path() == part || e.file_name() == LOCK;
+    let sidecar = Sidecar::path(part);
+    let kept = |e: &std::fs::DirEntry| e.path() == part || e.path() == sidecar || e.file_name() == LOCK;
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| !kept(e)) {
         let _ = match entry.file_type() {
             Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
@@ -1072,6 +1099,7 @@ impl Staging {
     fn cancelled(&mut self, file: &Path) {
         if !self.keep_partial.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(&self.part);
+            Sidecar::remove(&self.part);
         } else if self.part.is_file() || config::replace(file, &self.part).is_ok() {
             self.keep_part();
         }
@@ -1129,18 +1157,36 @@ async fn try_mirror(
     cancel: &mut oneshot::Receiver<()>,
     report: &(impl Fn(DownloadEvent) + Sync),
 ) -> Result<Attempt> {
-    // How much is there, and the size the whole must still have
-    let partial = resume.as_ref().and_then(|r| {
-        let len = std::fs::metadata(&r.part).ok()?.len();
-        // Without a size to compare, only the same link is sure to be the same file
-        (len > 0 && (r.total > 0 || r.url == url)).then_some((len, r.total))
-    });
+    // What is there if it has holes. One that is whole needs no sidecar any more.
+    let mut noted = resume.as_ref().and_then(|r| Sidecar::load(&r.part));
+    if let (Some(Ok(sidecar)), Some(r)) = (&noted, &*resume)
+        && sidecar.first_hole().is_none()
+    {
+        Sidecar::remove(&r.part);
+        noted = None;
+    }
+    // Where to go on, and the size the whole must still have
+    let partial = match &noted {
+        None => resume.as_ref().and_then(|r| {
+            let len = std::fs::metadata(&r.part).ok()?.len();
+            // Without a size to compare, only the same link is sure to be the same file
+            let known = len > 0 && (r.total > 0 || r.url == url);
+            known.then_some(Partial { at: len, total: r.total, validators: None })
+        }),
+        Some(Ok(sidecar)) if sidecar.there() > 0 => sidecar.first_hole().map(|at| {
+            // Another server has its own
+            let validators = if sidecar.url == url { sidecar.validators.clone() } else { Validators::default() };
+            Partial { at, total: sidecar.total, validators: Some(validators) }
+        }),
+        // Nobody knows what is there
+        Some(_) => None,
+    };
     let opened = tokio::select! {
         biased;
         _ = &mut *cancel => return Ok(Attempt::Cancelled),
         opened = open_download(client, url, partial) => opened,
     };
-    let (response, browser_url, offset) = match opened {
+    let Opened { response, browser_url, link, goes_on, offset } = match opened {
         Ok(opened) => opened,
         // Nothing was written, so a partial file is still good for the next mirror
         Err(failure) => return Ok(Attempt::Failed(failure)),
@@ -1174,10 +1220,37 @@ async fn try_mirror(
     let temp_path = resumed.map_or_else(|| dest.with_extension("part"), |r| r.part);
     let mut staging =
         Staging { path: dir, keep: false, part: temp_path.clone(), keep_partial: options.keep_partial.clone(), lock };
-    let total = if whole { offset } else { response.content_length().map_or(0, |length| offset + length) };
+    let holed = noted.as_ref().and_then(|noted| noted.as_ref().ok()).filter(|_| goes_on);
+    let total = match holed {
+        Some(sidecar) => sidecar.total,
+        None if whole => offset,
+        None => response.content_length().map_or(0, |length| offset + length),
+    };
+    let validators = Validators::of(response.headers());
+    let sidecar = match holed {
+        // By now from this mirror
+        Some(sidecar) => Some(sidecar.from_now(url.into(), validators)),
+        None if !goes_on && options.connections() > 1 && total >= options.tuning.min_size && may_have_parts(&response) => {
+            Some(Sidecar::new(url.into(), total, validators))
+        }
+        None => None,
+    };
     let from = Resume { part: temp_path.clone(), url: url.into(), total };
-    report(DownloadEvent::Started { resume: from.clone(), offset });
-    let written = match write_body(response, &temp_path, offset, &options.limit, cancel, report).await {
+    let there = sidecar.as_ref().map_or(offset, Sidecar::there);
+    report(DownloadEvent::Started { resume: from.clone(), offset: there });
+    let body = match sidecar {
+        Some(sidecar) => {
+            let wanted = || options.connections();
+            let (part, limit, tuning) = (temp_path.as_path(), &*options.limit, options.tuning);
+            Transfer { link, part, limit, wanted: &wanted, tuning, sidecar }.run(response, offset, cancel, report).await
+        }
+        // Not if it goes on: then it has no holes, whatever a sidecar says that could not be removed
+        None => match if goes_on { Ok(()) } else { Sidecar::start_over(&temp_path) }.context("Failed to create temp file") {
+            Ok(()) => write_body(response, &temp_path, offset, &options.limit, cancel, report).await,
+            Err(e) => Err(e),
+        },
+    };
+    let written = match body {
         Ok(Some(size)) => tokio::fs::rename(&temp_path, &dest).await.map(|()| Some(size)).context("Failed to finalize download"),
         stopped => stopped,
     };
@@ -1187,7 +1260,7 @@ async fn try_mirror(
         Ok(Some(_)) => {}
         Ok(None) => staging.cancelled(&temp_path),
         // The connection broke, but what came through is good: the next mirror may go on
-        Err(e) if e.downcast_ref::<reqwest::Error>().is_some() => {
+        Err(e) if is_broken_off(e) => {
             staging.keep_part();
             *resume = Some(from);
         }
@@ -1197,6 +1270,7 @@ async fn try_mirror(
         }
         Err(_) => {
             let _ = tokio::fs::remove_file(&temp_path).await;
+            Sidecar::remove(&temp_path);
         }
     }
     match written {
@@ -1257,7 +1331,7 @@ async fn try_mirror(
         Err(e) => {
             let network = e.downcast_ref::<reqwest::Error>();
             let reason = network.map_or_else(|| e.to_string(), |e| network_reason(e).to_string());
-            Ok(Attempt::Failed(Failure { reason, browser_url, offline: network.is_some() }))
+            Ok(Attempt::Failed(Failure { reason, browser_url, offline: is_broken_off(&e) }))
         }
     }
 }
@@ -1489,6 +1563,11 @@ fn folder_name(file: &Path) -> String {
     if stem == "." || stem == ".." { "download".to_string() } else { stem }
 }
 
+/// Whether it is the connection or the server that ended a transfer, and what came in is good
+fn is_broken_off(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some() || error.downcast_ref::<segmented::Refused>().is_some()
+}
+
 fn network_reason(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
         "timed out"
@@ -1499,17 +1578,41 @@ fn network_reason(error: &reqwest::Error) -> &'static str {
     }
 }
 
+/// What is there of a file that is to be gone on with
+struct Partial {
+    /// Where to go on
+    at: u64,
+    /// The size of the whole, 0 if it is not known
+    total: u64,
+    /// Set if it has holes: what the file must still be told by
+    validators: Option<Validators>,
+}
+
+/// The answer to a request for a file
+struct Opened {
+    response: Response,
+    /// The page to open in a browser if the body turns out to be unusable
+    browser_url: Option<Url>,
+    /// What was requested, before redirects
+    link: Url,
+    /// Whether the body is the rest of a partial file, from `offset` on. If not, it is the whole.
+    goes_on: bool,
+    offset: u64,
+}
+
+/// Whether it makes sense to ask for parts of the file that this is all of
+fn may_have_parts(response: &Response) -> bool {
+    let is =
+        |name, value: &str| response.headers().get(name).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(value.as_bytes()));
+    let encoded = response.headers().contains_key(CONTENT_ENCODING) && !is(CONTENT_ENCODING, "identity");
+    response.status() == StatusCode::OK && !encoded && !is(ACCEPT_RANGES, "none")
+}
+
 /// Request the file, rejecting error responses and web pages. A Pixeldrain file
 /// page is swapped for its API URL, whether it is the link or a redirect leads there.
-/// Also returns the page to open in a browser if the body turns out to be unusable,
-/// and where in the file the body starts: `partial` is how much is already there
-/// and the size of the whole, and a server that cannot go on from there sends 0.
+/// A server that cannot go on with the `partial` file sends all of it.
 /// If all of it is there already, the response is a 416 without any of the file.
-async fn open_download(
-    client: &Client,
-    url: &str,
-    mut partial: Option<(u64, u64)>,
-) -> Result<(Response, Option<Url>, u64), Failure> {
+async fn open_download(client: &Client, url: &str, mut partial: Option<Partial>) -> Result<Opened, Failure> {
     let mut url = Url::parse(url).map_err(|_| Failure { reason: "invalid link".into(), browser_url: None, offline: false })?;
     let requested_host = url.host_str().map(String::from);
     let mut viewer: Option<Url> = None;
@@ -1518,8 +1621,8 @@ async fn open_download(
             viewer = Some(std::mem::replace(&mut url, api));
         }
         let mut request = client.get(url.clone()).header(REFERER, SITE_REFERER);
-        if let Some((len, _)) = partial {
-            request = request.header(RANGE, format!("bytes={len}-"));
+        if let Some(Partial { at, .. }) = partial {
+            request = request.header(RANGE, format!("bytes={at}-"));
         }
         let sent = request.send().await;
         let response = sent.map_err(|e| Failure {
@@ -1531,11 +1634,10 @@ async fn open_download(
             url = response.url().clone();
             continue;
         }
-        if let Some((len, total)) = partial {
-            let status = response.status();
-            let fits = match status {
-                StatusCode::PARTIAL_CONTENT => continues(&response, len, total),
-                StatusCode::RANGE_NOT_SATISFIABLE => is_whole(&response, len, total),
+        if let Some(known) = &partial {
+            let fits = match response.status() {
+                StatusCode::PARTIAL_CONTENT => continues(&response, known),
+                StatusCode::RANGE_NOT_SATISFIABLE => known.validators.is_none() && is_whole(&response, known.at, known.total),
                 _ => true,
             };
             if !fits {
@@ -1552,26 +1654,31 @@ async fn open_download(
     let landing_page =
         is_html && response.url().host_str() != requested_host.as_deref() && !scraper::is_file_server(response.url());
     let browser_url = viewer.or_else(|| Some(response.url().clone()).filter(|u| landing_page || scraper::needs_browser(u)));
-    if let Some((len, _)) = partial.filter(|_| response.status() == StatusCode::RANGE_NOT_SATISFIABLE) {
-        return Ok((response, browser_url, len));
+    if let Some(Partial { at, .. }) = partial.as_ref().filter(|_| response.status() == StatusCode::RANGE_NOT_SATISFIABLE) {
+        return Ok(Opened { response, browser_url, link: url, goes_on: true, offset: *at });
     }
     let reason = if !response.status().is_success() {
         format!("HTTP {}", response.status().as_u16())
     } else if is_html {
         "web page instead of a comic".to_string()
     } else {
-        let partly = response.status() == StatusCode::PARTIAL_CONTENT;
-        let offset = partial.filter(|_| partly).map_or(0, |(len, _)| len);
-        return Ok((response, browser_url, offset));
+        let rest = partial.filter(|_| response.status() == StatusCode::PARTIAL_CONTENT);
+        let (goes_on, offset) = (rest.is_some(), rest.map_or(0, |known| known.at));
+        return Ok(Opened { response, browser_url, link: url, goes_on, offset });
     };
     Err(Failure { reason, browser_url, offline: false })
 }
 
-/// Whether a 206 answer is the rest of a file of `total` bytes, from `len` on
-fn continues(response: &Response, len: u64, total: u64) -> bool {
-    let range = response.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok());
-    let Some((range, size)) = range.and_then(|r| r.strip_prefix("bytes ")?.split_once('/')) else { return false };
-    range.starts_with(&format!("{len}-")) && (total == 0 || size.parse() == Ok(total))
+/// Whether a 206 answer is the rest of the partial file that is `known`
+fn continues(response: &Response, known: &Partial) -> bool {
+    let Some((start, last, size)) = segmented::content_range(response) else { return false };
+    let same = start == known.at && (known.total == 0 || size == Some(known.total)) && size.is_none_or(|size| last < size);
+    same && match &known.validators {
+        // What is missing behind it is asked for anew
+        Some(validators) => validators.agree(&Validators::of(response.headers())),
+        // Some servers send less than they were asked for, which would pass for the whole
+        None => size.is_none_or(|size| last + 1 == size),
+    }
 }
 
 /// Whether a 416 answer says that the `len` bytes there are the whole file, which
@@ -1698,7 +1805,7 @@ async fn write_body(
 }
 
 /// Whether a file's first bytes are the start of an HTML document
-fn looks_like_html(head: &[u8]) -> bool {
+pub(crate) fn looks_like_html(head: &[u8]) -> bool {
     let head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
     let head = head.trim_ascii_start().to_ascii_lowercase();
     head.starts_with(b"<!doctype") || head.starts_with(b"<html")
@@ -3506,7 +3613,7 @@ pub mod tests {
 
     thread_local! {
         /// How long a file may get on the disk of this thread, before that is full
-        static DISK: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+        pub static DISK: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
     }
 
     /// Fails if a file of `length` does not fit on the disk

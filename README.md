@@ -64,7 +64,7 @@ Without one, the window does not open, so baxter does not set this itself. If a 
 
 ## Settings
 
-The GUI has a Settings tab, with the parts Downloads, Appearance, Integrations, and Data & storage. What was edited in one stays while another is shown, and all is saved together. Saving applies at once, except to downloads that are already queued or running. A paused one takes the new settings when it is resumed, but keeps its download directory.
+The GUI has a Settings tab, with the parts Downloads, Appearance, Integrations, and Data & storage. What was edited in one stays while another is shown, and all is saved together. Saving applies at once, except to downloads that are already queued or running; these take only the speed limit and the number of connections. A paused one takes the new settings when it is resumed, but keeps its download directory.
 
 Settings are kept in `~/.config/baxter/config.toml`; every key is optional. A `config.toml` from RustComic works as it is: keys that only its terminal UI used are ignored, and kept when the GUI saves. Comments are not kept. A file that is broken, or whose settings were changed while baxter ran, is first copied to `config.corrupt-*.toml` or `config.backup-*.toml` beside it.
 
@@ -85,6 +85,8 @@ Data & storage, in the Settings tab, shows what baxter stores and clears it: the
 `touchpad_scroll_speed` (0.5 to 4, 1.6 by default, or 1 on macOS) is how fast a touchpad scrolls. In Settings, under Appearance, it is tried out at once and kept once saved. The wheel of a mouse stays as it is. On Windows and X11 touchpads count as one.
 
 `speed_limit_kib` is how fast all downloads together may be, in KiB per second; `0`, the default, is no limit. It is picked in the Downloads tab, and applies and is saved at once.
+
+`download_segments` (1 to 8, 4 by default) is over how many connections one file downloads at once, if it has at least 16 MiB and its server sends parts of files; `1` is a single stream. A server that refuses so many gets fewer. In Settings it is `Connections per download`, and once saved it applies to running downloads too. What is there of a paused download is noted in a `.part.ranges` file beside its `.part` file; both belong together.
 
 `convert_cbr` needs `unrar`, `7z` or `bsdtar`. RustComic's [CONFIGURATION.md](https://github.com/BorNaja/RustComic/blob/main/CONFIGURATION.md) describes the shared settings.
 

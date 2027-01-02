@@ -34,6 +34,7 @@ use reqwest::Client;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tokio::task::spawn_blocking;
 
@@ -339,6 +340,8 @@ pub struct App {
     pub downloads: Vec<DownloadTask>,
     /// Shared by all downloads
     pub speed_limit: Arc<SpeedLimit>,
+    /// [`AppConfig::segments`], also for downloads that run
+    pub segments: Arc<AtomicUsize>,
     pub active: Vec<Active>,
     /// Set until the downloads of earlier sessions can go on
     pub recovery: Option<Recovery>,
@@ -405,6 +408,7 @@ impl App {
             dashboard: Dashboard::default(),
             downloads: Vec::new(),
             speed_limit: Arc::default(),
+            segments: Arc::default(),
             active: Vec::new(),
             recovery: None,
             syncing: None,
@@ -426,6 +430,7 @@ impl App {
             client,
         };
         app.speed_limit.set(app.config.speed_limit());
+        app.segments.store(app.config.segments(), Ordering::Relaxed);
         app.recover_downloads(has_settings);
         let feed = app.open_feed(FeedSource::Latest);
         let system = system::theme().map(Message::SystemTheme);
@@ -767,6 +772,7 @@ impl App {
         let old = std::mem::replace(&mut self.config, config);
         self.vine = self.comicvine.enabled(&self.config);
         self.speed_limit.set(self.config.speed_limit());
+        self.segments.store(self.config.segments(), Ordering::Relaxed);
         if self.config.max_cover_cache_mb != old.max_cover_cache_mb {
             self.covers.limit_disk(self.config.cover_cache_bytes());
         }
