@@ -284,6 +284,7 @@ dependencies = [
  "image",
  "regex",
  "reqwest",
+ "ring",
  "scraper",
  "serde",
  "serde_json",

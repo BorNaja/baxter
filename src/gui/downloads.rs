@@ -75,7 +75,7 @@ impl Found {
         let resume = entry.resume().and_then(|r| r.recover(&mut config));
         Self {
             id: entry.id,
-            bytes: resume.as_ref().and_then(|r| r.part.metadata().ok()).map_or(0, |m| m.len()),
+            bytes: resume.as_ref().and_then(Resume::there).unwrap_or_default(),
             resume,
             staging_dir: config.staging_dir,
             to_sync: matches!(entry.sync, SyncState::Queued | SyncState::Syncing).then(|| entry.files.iter().any(|f| f.exists())),

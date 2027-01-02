@@ -25,6 +25,10 @@ pub struct AppConfig {
     pub use_local_staging: bool,
     /// How many comics download at once
     pub max_concurrent_downloads: usize,
+    /// Over how many connections one large file downloads at once, from 1 to 8, each fetching another
+    /// part of it. 1 is a single stream from start to end, as is any file that is small, or whose
+    /// server does not send parts. The speed limit is for all connections together.
+    pub download_segments: usize,
     /// How fast all downloads together may be, in KiB per second; 0 is no limit
     pub speed_limit_kib: u64,
     /// Decode every page of a downloaded `.cbz`, check that a `.cbr` or `.cb7` is
@@ -96,6 +100,7 @@ impl Default for AppConfig {
             organize_series_folders: true,
             use_local_staging: true,
             max_concurrent_downloads: 2,
+            download_segments: 4,
             speed_limit_kib: 0,
             verify_archives: true,
             strip_junk_files: true,
@@ -282,6 +287,8 @@ pub enum NotifyMode {
 
 pub const MIN_CONCURRENT: usize = 1;
 pub const MAX_CONCURRENT: usize = 5;
+pub const MIN_SEGMENTS: usize = 1;
+pub const MAX_SEGMENTS: usize = 8;
 pub const MIN_DIMENSION: u32 = 512;
 pub const MAX_DIMENSION: u32 = 8192;
 pub const MIN_QUALITY: u8 = 50;
@@ -291,6 +298,11 @@ impl AppConfig {
     /// The download limit, within bounds whatever the file says
     pub fn concurrent_downloads(&self) -> usize {
         self.max_concurrent_downloads.clamp(MIN_CONCURRENT, MAX_CONCURRENT)
+    }
+
+    /// The connections for one file, within bounds whatever the file says
+    pub fn segments(&self) -> usize {
+        self.download_segments.clamp(MIN_SEGMENTS, MAX_SEGMENTS)
     }
 
     /// The page size limit, within bounds whatever the file says
@@ -606,6 +618,7 @@ pub mod tests {
             organize_series_folders: false,
             use_local_staging: false,
             max_concurrent_downloads: 4,
+            download_segments: 6,
             speed_limit_kib: 512,
             verify_archives: false,
             strip_junk_files: false,

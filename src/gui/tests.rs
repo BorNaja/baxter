@@ -3378,6 +3378,23 @@ fn space_pauses_and_resumes_the_selected_download() {
 }
 
 #[test]
+fn the_connections_per_download_reach_those_that_run() {
+    let dir = temp_dir();
+    let mut a = app(&dir, AppConfig::default());
+    let options = a.options_for("u", String::new(), None);
+    let now = || options.segments.load(Ordering::Relaxed);
+    assert_eq!(now(), 4);
+    for (typed, used) in [("8", 8), ("9", 8), ("0", 8), ("1", 1)] {
+        type_in(&mut a, Field::Segments, typed);
+        edit(&mut a, Edit::Save);
+        look_at_folders(&mut a);
+        assert_eq!((now(), a.config.segments()), (used, used), "{typed}");
+    }
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn the_speed_limit_is_saved_at_once_and_alone() {
     let dir = temp_dir();
     let saved = || config::load(&dir.join("config.toml")).unwrap().map(|c| (c.speed_limit_kib, c.convert_cbr));
