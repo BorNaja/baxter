@@ -513,7 +513,8 @@ async fn a_cancelled_download_leaves_neither_file() {
             let to = dir.join("x.part");
             std::fs::rename(Sidecar::path(&resume.part), Sidecar::path(&to)).unwrap();
             std::fs::rename(&resume.part, &to).unwrap();
-            std::fs::remove_dir(resume.part.parent().unwrap()).unwrap();
+            // Windows has a lock file in there
+            std::fs::remove_dir_all(resume.part.parent().unwrap()).unwrap();
             resume.part = to;
         }
         resume.discard(&options.config);
@@ -610,7 +611,7 @@ async fn a_startup_keeps_the_sidecar_of_a_partial_file() {
     std::fs::rename(&resume.part, &part).unwrap();
     std::fs::rename(Sidecar::path(&resume.part), Sidecar::path(&part)).unwrap();
     std::fs::write(work.join("junk"), "x").unwrap();
-    std::fs::remove_dir(resume.part.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(resume.part.parent().unwrap()).unwrap();
     let total_bytes = resume.total;
     let entry = Entry {
         state: State::Downloading,
